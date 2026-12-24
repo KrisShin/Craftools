@@ -21,8 +21,9 @@ use craftools_icons::Icon;
 
 /// 文本预览最多读取的字节数。
 pub const MAX_TEXT_BYTES: u64 = 64 * 1024;
-/// 送入 GPU 的纹理最大边长。
-pub(crate) const MAX_TEX_DIM: u32 = 2048;
+/// 送入 GPU 的纹理最大边长：预览面板通常不超过约 500 逻辑像素，1024 在 2× 缩放下仍足够清晰，
+/// 同时把大图/视频帧/PDF 预览的 ColorImage 与纹理峰值限制在约 4 MB（RGBA）级别。
+pub(crate) const MAX_TEX_DIM: u32 = 1024;
 
 pub fn extension_lower(path: &Path) -> String {
     path.extension()

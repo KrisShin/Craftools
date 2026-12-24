@@ -429,7 +429,6 @@ struct Overlay {
     w: i32,
     h: i32,
     screen: Vec<u8>,
-    dark: Vec<u8>,
     // 字段声明顺序即 Drop 顺序：先释放 DC，再释放 DIB。
     back_dc: MemDc,
     back_dib: Dib,
@@ -480,6 +479,18 @@ struct Overlay {
     pointer_released_at: Option<Instant>,
     /// 当前光标在浮层客户区的位置（用于绘制批注画笔粗细/颜色预览圆）。
     cursor: Option<(i32, i32)>,
+}
+
+/// 把原图整屏写入后台缓冲并压暗（选区外遮罩）；直接复用背景缓冲，避免长期保留第三份全屏内存。
+fn dim_screen_into(back: &mut [u8], screen: &[u8]) {
+    let n = back.len().min(screen.len()) & !3;
+    for off in (0..n).step_by(4) {
+        let src = &screen[off..off + 4];
+        back[off] = (src[0] as u32 * 118 / 255) as u8;
+        back[off + 1] = (src[1] as u32 * 118 / 255) as u8;
+        back[off + 2] = (src[2] as u32 * 126 / 255) as u8;
+        back[off + 3] = 255;
+    }
 }
 
 impl Drop for Overlay {
@@ -722,14 +733,6 @@ impl Overlay {
                 make_font(ui_px, FW_HEAVY.0 as i32),
             )
         };
-        // 预计算变暗版整屏（只做一次），拖动时直接 memcpy。
-        let mut dark = screen.bgra.clone();
-        for px in dark.chunks_exact_mut(4) {
-            px[0] = (px[0] as u32 * 118 / 255) as u8;
-            px[1] = (px[1] as u32 * 118 / 255) as u8;
-            px[2] = (px[2] as u32 * 126 / 255) as u8;
-            px[3] = 255;
-        }
         Some(Overlay {
             hwnd,
             opts,
@@ -739,7 +742,6 @@ impl Overlay {
             w: screen.width,
             h: screen.height,
             screen: screen.bgra,
-            dark,
             back_dc,
             back_dib,
             old_back_obj,
@@ -833,7 +835,7 @@ impl Overlay {
             let _ = GdiFlush();
             {
                 let back = std::slice::from_raw_parts_mut(back_ptr, back_len);
-                back.copy_from_slice(&self.dark);
+                dim_screen_into(back, &self.screen);
                 if let Some(sel) = self.sel {
                     let sx = sel.x.clamp(0, self.w) as usize;
                     let sy = sel.y.clamp(0, self.h) as usize;
@@ -3255,6 +3257,19 @@ mod tests {
             outside[0] < 80 && outside[1] < 80 && outside[2] < 80,
             "outside preview must stay background: {outside:?}"
         );
+    }
+
+    #[test]
+    fn overlay_buffer_reuses_dimmed_pixels_without_extra_fullscreen_copy() {
+        let screen = [10u8, 20, 30, 0, 200, 100, 50, 128];
+        let mut back = [0u8; 8];
+        dim_screen_into(&mut back, &screen);
+        assert_eq!(back[0], (10u32 * 118 / 255) as u8);
+        assert_eq!(back[1], (20u32 * 118 / 255) as u8);
+        assert_eq!(back[2], (30u32 * 126 / 255) as u8);
+        assert_eq!(back[3], 255);
+        assert_eq!(back[4], (200u32 * 118 / 255) as u8);
+        assert_eq!(back[7], 255);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! Foundation），完成后经 `AppEvent::RecordExportFinished` 回到 UI 线程更新结果，
 //! 避免阻塞界面。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -32,6 +32,9 @@ const REORDER_BAND_HEIGHT: f32 = 16.0;
 const MIN_SEGMENT_SECS: f32 = 0.05;
 const THUMB_MAX_W: u32 = 160;
 const THUMB_MAX_H: u32 = 90;
+/// 胶片条缩略图缓存最多保留的源视频数：每源 10 张 160×90 RGBA 纹理约 0.56 MB，
+/// 长时间连续追加大量源视频时按最近最少使用淘汰，避免显存/内存无上限增长。
+const FILMSTRIP_CACHE_MAX_SOURCES: usize = 32;
 static FILMSTRIP_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_CLIP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -126,6 +129,7 @@ pub(crate) struct RecordManagerState {
     preview_req: Option<(f32, FrameReceiver)>,
     preview_wanted: Option<f32>,
     filmstrips: HashMap<PathBuf, Vec<egui::TextureHandle>>,
+    filmstrip_order: VecDeque<PathBuf>,
     filmstrip_rx: Option<Receiver<FilmstripResult>>,
     filmstrip_pending: Vec<PathBuf>,
     filmstrip_generation: u64,
@@ -172,6 +176,23 @@ fn frame_to_thumbnail(w: u32, h: u32, bgra: &[u8]) -> Option<egui::ColorImage> {
 
 fn placeholder_thumbnail() -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied([1, 1], &[42, 46, 58, 255])
+}
+
+/// 记录一次胶片条源视频加载并返回超出上限时最久未用的源路径。
+fn filmstrip_lru_touch(
+    order: &mut VecDeque<PathBuf>,
+    path: PathBuf,
+    cap: usize,
+) -> Option<PathBuf> {
+    if let Some(pos) = order.iter().position(|p| *p == path) {
+        order.remove(pos);
+    }
+    order.push_back(path);
+    if order.len() > cap {
+        order.pop_front()
+    } else {
+        None
+    }
 }
 
 /// 时间轴位置比例（0..=1）：裁剪手柄与当前时间指针共用同一映射，越界时间夹到端点。
@@ -595,6 +616,7 @@ impl RecordManagerState {
             preview_req: None,
             preview_wanted: None,
             filmstrips: HashMap::new(),
+            filmstrip_order: VecDeque::new(),
             filmstrip_rx: None,
             filmstrip_pending: Vec::new(),
             filmstrip_generation: 0,
@@ -754,6 +776,10 @@ impl RecordManagerState {
 
     /// 为尚未生成缩略图的源视频排队（同一源文件只采样一次，供其所有裁剪/剪断片段复用）。
     fn start_filmstrip(&mut self) {
+        // 丢弃已不在时间轴上的源视频纹理，避免替换/追加大量视频后缓存持续增长。
+        let active: HashSet<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
+        self.filmstrips.retain(|path, _| active.contains(path));
+        self.filmstrip_order.retain(|path| active.contains(path));
         for clip in &self.clips {
             if self.filmstrips.contains_key(&clip.path)
                 || self.filmstrip_pending.contains(&clip.path)
@@ -834,7 +860,14 @@ impl RecordManagerState {
                                 )
                             })
                             .collect();
-                        self.filmstrips.insert(path, textures);
+                        self.filmstrips.insert(path.clone(), textures);
+                        if let Some(evicted) = filmstrip_lru_touch(
+                            &mut self.filmstrip_order,
+                            path,
+                            FILMSTRIP_CACHE_MAX_SOURCES,
+                        ) {
+                            self.filmstrips.remove(&evicted);
+                        }
                     }
                     self.spawn_filmstrip_if_idle();
                 }
@@ -1683,6 +1716,20 @@ impl CraftoolsApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filmstrip_cache_evicts_least_recently_used_source_beyond_cap() {
+        let mut order = VecDeque::new();
+        let a = PathBuf::from("a.mp4");
+        let b = PathBuf::from("b.mp4");
+        let c = PathBuf::from("c.mp4");
+        assert_eq!(filmstrip_lru_touch(&mut order, a.clone(), 2), None);
+        assert_eq!(filmstrip_lru_touch(&mut order, b.clone(), 2), None);
+        // 重新加载 a 后 b 成为最久未用，再加载 c 应淘汰 b。
+        assert_eq!(filmstrip_lru_touch(&mut order, a.clone(), 2), None);
+        assert_eq!(filmstrip_lru_touch(&mut order, c, 2), Some(b));
+        assert_eq!(order.len(), 2);
+    }
 
     #[test]
     fn playhead_and_trim_handles_share_clamped_timeline_mapping() {

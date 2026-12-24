@@ -1819,12 +1819,53 @@ fn cleanup_chunks_dir(data_dir: &Path, manifest: &Manifest) {
     let Ok(rd) = fs::read_dir(&dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !(name.ends_with(".craftoolsc") || name.ends_with(".tmp")) {
+        // 兼容更名前的 `.t10c` 旧索引文件：新 manifest 不会引用它们，启动对账时一并清理。
+        if !(name.ends_with(".craftoolsc") || name.ends_with(".t10c") || name.ends_with(".tmp")) {
             continue;
         }
         let rel = format!("chunks/{}", name);
         if !referenced.contains(&rel) {
             let _ = fs::remove_file(e.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn stale_legacy_chunk_files_are_removed_while_referenced_chunks_survive() {
+        let base = std::env::temp_dir().join(format!("craftools_cleanup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let chunks = base.join("chunks");
+        fs::create_dir_all(&chunks).unwrap();
+        fs::write(chunks.join("old.t10c"), b"legacy").unwrap();
+        fs::write(chunks.join("active.craftoolsc"), b"active").unwrap();
+        fs::write(chunks.join("partial.tmp"), b"tmp").unwrap();
+        fs::write(chunks.join("notes.txt"), b"keep").unwrap();
+        let manifest = Manifest {
+            format: FORMAT_VERSION,
+            config_hash: String::new(),
+            created_at: 0,
+            chunks: vec![ChunkManifestEntry {
+                id: "c1".into(),
+                root: "C:\\".into(),
+                top: String::new(),
+                file: "chunks/active.craftoolsc".into(),
+                entry_count: 1,
+                name_bytes: 0,
+                file_size: 6,
+                crc32: String::new(),
+                complete: true,
+                built_at: 0,
+            }],
+        };
+        cleanup_chunks_dir(&base, &manifest);
+        assert!(!chunks.join("old.t10c").exists(), "legacy .t10c must be removed");
+        assert!(!chunks.join("partial.tmp").exists(), "orphan .tmp must be removed");
+        assert!(chunks.join("active.craftoolsc").exists(), "referenced chunk must survive");
+        assert!(chunks.join("notes.txt").exists(), "unrelated files must be left alone");
+        let _ = fs::remove_dir_all(&base);
     }
 }

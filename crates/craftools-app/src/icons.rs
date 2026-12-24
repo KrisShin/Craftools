@@ -1,7 +1,7 @@
 //! egui 侧 SVG 图标缓存与按钮构造辅助。
 
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use craftools_icons::Icon;
 
@@ -28,10 +28,28 @@ fn pick_brand_frame_px(target_px: f32) -> u32 {
         .unwrap_or(64)
 }
 
+/// Shell 图标缓存上限：每个 32×32 纹理约 4 KB，限制条目数避免长时间搜索大量
+/// exe/lnk 文件后纹理与系统图标句柄无限增长。
+const SHELL_ICON_CACHE_MAX: usize = 256;
+
+/// 标记一次最近使用并返回因超出上限被淘汰的最久未用键。
+fn lru_touch<K: Eq + Clone>(order: &mut VecDeque<K>, key: K, cap: usize) -> Option<K> {
+    if let Some(pos) = order.iter().position(|k| *k == key) {
+        order.remove(pos);
+    }
+    order.push_back(key);
+    if order.len() > cap {
+        order.pop_front()
+    } else {
+        None
+    }
+}
+
 /// 图标纹理缓存：首次使用时把内置 SVG 光栅化为 64px 预乘白色纹理并复用。
 pub struct IconCache {
     textures: HashMap<Icon, egui::TextureHandle>,
     shell: HashMap<String, Option<egui::TextureHandle>>,
+    shell_order: VecDeque<String>,
     brand: HashMap<u32, egui::TextureHandle>,
 }
 
@@ -40,6 +58,7 @@ impl IconCache {
         Self {
             textures: HashMap::new(),
             shell: HashMap::new(),
+            shell_order: VecDeque::new(),
             brand: HashMap::new(),
         }
     }
@@ -130,8 +149,9 @@ impl IconCache {
         is_app: bool,
     ) -> Option<egui::TextureId> {
         let key = crate::shell_icons::icon_key(path, is_dir, is_app);
-        if let Some(existing) = self.shell.get(&key) {
-            return existing.as_ref().map(|t| t.id());
+        if self.shell.contains_key(&key) {
+            let _ = lru_touch(&mut self.shell_order, key.clone(), SHELL_ICON_CACHE_MAX);
+            return self.shell.get(&key).and_then(|t| t.as_ref()).map(|t| t.id());
         }
         let loaded = crate::shell_icons::load_shell_icon(path, is_dir, is_app).map(|img| {
             let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -145,7 +165,10 @@ impl IconCache {
             )
         });
         let id = loaded.as_ref().map(|t| t.id());
-        self.shell.insert(key, loaded);
+        self.shell.insert(key.clone(), loaded);
+        if let Some(evicted) = lru_touch(&mut self.shell_order, key, SHELL_ICON_CACHE_MAX) {
+            self.shell.remove(&evicted);
+        }
         id
     }
 }
@@ -153,6 +176,17 @@ impl IconCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_icon_cache_evicts_least_recently_used_entries_beyond_cap() {
+        let mut order = VecDeque::new();
+        assert_eq!(lru_touch(&mut order, "a".to_string(), 2), None);
+        assert_eq!(lru_touch(&mut order, "b".to_string(), 2), None);
+        // 命中 a 后 b 变为最久未用，再插入 c 应淘汰 b。
+        assert_eq!(lru_touch(&mut order, "a".to_string(), 2), None);
+        assert_eq!(lru_touch(&mut order, "c".to_string(), 2), Some("b".to_string()));
+        assert_eq!(order.len(), 2);
+    }
 
     #[test]
     fn brand_logo_picks_frame_matching_rendered_pixel_size() {
