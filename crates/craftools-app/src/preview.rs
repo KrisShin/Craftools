@@ -1,5 +1,13 @@
-//! 右侧预览面板：图片缩略图、文本前 64 KB、视频/其他文件信息。
-//! 解码结果按 (路径, 修改时间) 缓存，选中项变化时按需重新加载。
+//! 右侧预览面板：按文件类型选择离线预览方式。
+//!
+//! 设计取舍：
+//! - 图片与纯文本读取快，保持在 UI 线程同步加载；其余类型（视频首帧、PDF 首页、
+//!   Office 文档、音频标签/封面、压缩包目录以及依赖系统 Shell 缩略图处理器的格式）
+//!   交给后台线程，通过 channel 回传结果，避免第三方缩略图处理器或大文件解析卡住界面。
+//! - 背景线程结果只对应发起请求时的 (路径, 修改时间)；切换选中项后旧结果直接丢弃，
+//!   纹理名称带递增序号，避免异步回包复用到过期或已释放的纹理。
+//! - 文件类型能力全部依赖本机已安装的 Windows 组件（Media Foundation、Windows.Data.Pdf、
+//!   Shell 缩略图处理器）；不引入 WebView2，也不联网拉取外部转换服务。
 
 use crate::glass;
 use crate::icons::IconCache;
@@ -7,12 +15,14 @@ use crate::util;
 use eframe::egui;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 use craftools_icons::Icon;
 
 /// 文本预览最多读取的字节数。
 pub const MAX_TEXT_BYTES: u64 = 64 * 1024;
 /// 送入 GPU 的纹理最大边长。
-const MAX_TEX_DIM: u32 = 2048;
+pub(crate) const MAX_TEX_DIM: u32 = 2048;
 
 pub fn extension_lower(path: &Path) -> String {
     path.extension()
@@ -34,46 +44,123 @@ pub fn is_text_ext(ext: &str) -> bool {
         "txt" | "md"
             | "rs"
             | "cpp"
+            | "cc"
+            | "cxx"
             | "h"
             | "hpp"
             | "c"
             | "cs"
             | "js"
+            | "mjs"
+            | "cjs"
             | "ts"
             | "jsx"
             | "tsx"
+            | "vue"
+            | "svelte"
             | "json"
+            | "jsonc"
             | "toml"
             | "yaml"
             | "yml"
             | "xml"
+            | "svg"
             | "html"
+            | "htm"
             | "css"
+            | "scss"
+            | "less"
             | "py"
             | "java"
+            | "kt"
+            | "kts"
             | "go"
+            | "rb"
+            | "php"
+            | "lua"
+            | "dart"
+            | "swift"
+            | "gradle"
+            | "properties"
             | "sh"
             | "bat"
+            | "cmd"
             | "ps1"
             | "log"
             | "ini"
             | "cfg"
+            | "conf"
             | "csv"
+            | "tsv"
             | "sql"
+            | "tex"
     )
 }
 
 pub fn is_video_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v"
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "3gp"
+    )
+}
+
+pub(crate) fn file_type_label(ext: &str) -> String {
+    match ext {
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "3gp" => {
+            "视频".to_string()
+        }
+        "pdf" => "PDF 文档".to_string(),
+        "docx" | "docm" | "dotx" | "dotm" => "Word 文档".to_string(),
+        "xlsx" | "xlsm" | "xltx" | "xltm" => "Excel 表格".to_string(),
+        "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => {
+            "PowerPoint 演示文稿".to_string()
+        }
+        "odt" | "ods" | "odp" => "OpenDocument 文档".to_string(),
+        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma" => {
+            "音频".to_string()
+        }
+        "zip" | "jar" | "apk" => "ZIP 压缩包".to_string(),
+        "" => "文件".to_string(),
+        _ => format!("{} 文件", ext.to_ascii_uppercase()),
+    }
+}
+
+pub(crate) fn base_file_info(ext: &str, size: u64, mtime: &str) -> String {
+    format!(
+        "{} · {}\n修改时间: {mtime}",
+        file_type_label(ext),
+        util::format_size(size)
     )
 }
 
 pub enum PreviewKind {
     Empty,
+    Loading {
+        info: String,
+    },
     Image {
         texture: Option<egui::TextureHandle>,
+        info: String,
+        error: Option<String>,
+        openable: bool,
+    },
+    Text {
+        content: String,
+        truncated: bool,
+        omitted: u64,
+        info: String,
+        error: Option<String>,
+        openable: bool,
+    },
+    Info {
+        info: String,
+    },
+}
+
+/// 后台线程返回的原始预览数据（纹理需回到 UI 线程再创建）。
+pub(crate) enum PreviewPayload {
+    Image {
+        image: Option<egui::ColorImage>,
         info: String,
         error: Option<String>,
     },
@@ -84,10 +171,7 @@ pub enum PreviewKind {
         info: String,
         error: Option<String>,
     },
-    Video {
-        info: String,
-    },
-    Other {
+    Info {
         info: String,
     },
 }
@@ -96,6 +180,8 @@ pub struct PreviewState {
     /// (路径, 修改时间)：缓存键。
     key: Option<(PathBuf, u32)>,
     pub kind: PreviewKind,
+    pending: Option<Receiver<PreviewPayload>>,
+    tex_seq: u64,
 }
 
 impl Default for PreviewState {
@@ -109,15 +195,18 @@ impl PreviewState {
         Self {
             key: None,
             kind: PreviewKind::Empty,
+            pending: None,
+            tex_seq: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.key = None;
         self.kind = PreviewKind::Empty;
+        self.pending = None;
     }
 
-    /// 若选中项（路径或修改时间）变化则重新加载预览内容。
+    /// 若选中项（路径或修改时间）变化则重新加载预览内容；后台任务未完成时注册重绘。
     pub fn sync(
         &mut self,
         ctx: &egui::Context,
@@ -128,55 +217,123 @@ impl PreviewState {
     ) {
         let key = (path.to_path_buf(), modified);
         if self.key.as_ref() == Some(&key) {
+            self.poll(ctx);
             return;
         }
         self.key = Some(key);
-        self.kind = load(ctx, path, is_dir, size, modified);
-    }
-}
-
-fn load(
-    ctx: &egui::Context,
-    path: &Path,
-    is_dir: bool,
-    size: u64,
-    modified: u32,
-) -> PreviewKind {
-    let mtime = util::format_unix_time(modified);
-    if is_dir {
-        return PreviewKind::Other {
-            info: format!(
-                "目录\n类型: 文件夹\n修改时间: {mtime}\n路径: {}",
-                path.display()
-            ),
-        };
-    }
-    let ext = extension_lower(path);
-    if is_image_ext(&ext) {
-        load_image(ctx, path, size, &mtime)
-    } else if is_text_ext(&ext) {
-        load_text(path, size, &mtime)
-    } else if is_video_ext(&ext) {
-        PreviewKind::Video {
-            info: format!(
-                "视频文件\n格式: {}\n大小: {}\n修改时间: {mtime}\n路径: {}",
-                ext.to_ascii_uppercase(),
-                util::format_size(size),
-                path.display()
-            ),
+        self.pending = None;
+        let mtime = util::format_unix_time(modified);
+        if is_dir {
+            self.kind = PreviewKind::Info {
+                info: format!(
+                    "目录\n类型: 文件夹\n修改时间: {mtime}\n路径: {}",
+                    path.display()
+                ),
+            };
+            return;
         }
-    } else {
-        let kind = if ext.is_empty() {
-            "文件".to_string()
-        } else {
-            format!("{} 文件", ext.to_ascii_uppercase())
+        let ext = extension_lower(path);
+        if is_image_ext(&ext) {
+            self.kind = load_image(ctx, path, size, &mtime);
+            return;
+        }
+        if is_text_ext(&ext) {
+            self.kind = load_text(path, size, &mtime);
+            return;
+        }
+        let base_info = base_file_info(&ext, size, &mtime);
+        self.kind = PreviewKind::Loading {
+            info: base_info.clone(),
         };
-        PreviewKind::Other {
-            info: format!(
-                "类型: {kind}\n大小: {}\n修改时间: {mtime}\n路径: {}",
-                util::format_size(size),
-                path.display()
-            ),
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        let worker_info = base_info.clone();
+        let path_owned = path.to_path_buf();
+        let ext_owned = ext.clone();
+        let mtime_owned = mtime.clone();
+        let spawned = std::thread::Builder::new()
+            .name("craftools-preview-load".to_string())
+            .spawn(move || {
+                let payload = crate::preview_heavy::load_heavy(
+                    &path_owned,
+                    &ext_owned,
+                    size,
+                    &mtime_owned,
+                    &worker_info,
+                );
+                let _ = tx.send(payload);
+            });
+        if spawned.is_err() {
+            self.pending = None;
+            self.kind = PreviewKind::Info { info: base_info };
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.pending.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(payload) => {
+                self.kind = self.payload_to_kind(ctx, payload);
+            }
+            Err(TryRecvError::Empty) => {
+                self.pending = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
+            Err(TryRecvError::Disconnected) => {
+                if let PreviewKind::Loading { info } = &self.kind {
+                    self.kind = PreviewKind::Info {
+                        info: format!("{info}\n预览加载失败"),
+                    };
+                }
+            }
+        }
+    }
+
+    fn payload_to_kind(
+        &mut self,
+        ctx: &egui::Context,
+        payload: PreviewPayload,
+    ) -> PreviewKind {
+        match payload {
+            PreviewPayload::Image {
+                image,
+                info,
+                error,
+            } => {
+                let texture = image.map(|image| {
+                    self.tex_seq = self.tex_seq.wrapping_add(1);
+                    ctx.load_texture(
+                        format!("craftools-preview-tex:{}", self.tex_seq),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                PreviewKind::Image {
+                    texture,
+                    info,
+                    error,
+                    openable: true,
+                }
+            }
+            PreviewPayload::Text {
+                content,
+                truncated,
+                omitted,
+                info,
+                error,
+            } => PreviewKind::Text {
+                content,
+                truncated,
+                omitted,
+                info,
+                error,
+                openable: true,
+            },
+            PreviewPayload::Info { info } => PreviewKind::Info { info },
         }
     }
 }
@@ -210,12 +367,14 @@ fn load_image(ctx: &egui::Context, path: &Path, size: u64, mtime: &str) -> Previ
                     util::format_size(size)
                 ),
                 error: None,
+                openable: false,
             }
         }
         Err(e) => PreviewKind::Image {
             texture: None,
             info: format!("图片 · {}\n修改时间: {mtime}", util::format_size(size)),
             error: Some(format!("无法解码图片: {e}")),
+            openable: false,
         },
     }
 }
@@ -234,6 +393,7 @@ fn load_text(path: &Path, size: u64, mtime: &str) -> PreviewKind {
                 omitted: 0,
                 info,
                 error: Some(format!("无法打开文件: {e}")),
+                openable: false,
             };
         }
     };
@@ -245,6 +405,7 @@ fn load_text(path: &Path, size: u64, mtime: &str) -> PreviewKind {
             omitted: 0,
             info,
             error: Some(format!("读取失败: {e}")),
+            openable: false,
         };
     }
     let truncated = buf.len() as u64 > MAX_TEXT_BYTES;
@@ -265,10 +426,34 @@ fn load_text(path: &Path, size: u64, mtime: &str) -> PreviewKind {
         omitted,
         info,
         error: None,
+        openable: false,
     }
 }
 
-/// 绘制预览面板；返回需要打开的路径（用户点击“用系统播放器打开/打开”按钮时）。
+fn open_row(
+    ui: &mut egui::Ui,
+    icons: &mut IconCache,
+    path: Option<&Path>,
+    p: &crate::theme::Palette,
+    open_request: &mut Option<PathBuf>,
+) {
+    if let Some(path) = path {
+        if crate::theme::accent_button(
+            ui,
+            icons,
+            Icon::ExternalLink,
+            "用系统程序打开",
+            p,
+            true,
+        )
+        .clicked()
+        {
+            *open_request = Some(path.to_path_buf());
+        }
+    }
+}
+
+/// 绘制预览面板；返回需要打开的路径（用户点击“用系统程序打开”按钮时）。
 pub fn show(
     ui: &mut egui::Ui,
     state: &PreviewState,
@@ -289,10 +474,24 @@ pub fn show(
                 );
             });
         }
+        PreviewKind::Loading { info } => {
+            ui.add(
+                egui::Label::new(egui::RichText::new(info).size(11.5).color(p.text_muted)),
+            );
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("正在生成预览…")
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+            });
+        }
         PreviewKind::Image {
             texture,
             info,
             error,
+            openable,
         } => {
             ui.add(
                 egui::Label::new(egui::RichText::new(info).size(11.5).color(p.text_muted)),
@@ -300,12 +499,18 @@ pub fn show(
             if let Some(err) = error {
                 ui.colored_label(p.danger, err);
             }
+            let reserve = if *openable && path.is_some() {
+                38.0
+            } else {
+                0.0
+            };
             if let Some(tex) = texture {
                 let avail = ui.available_size();
+                let max_h = (avail.y - reserve).max(32.0);
                 let tex_size = tex.size_vec2();
-                if tex_size.x > 0.0 && tex_size.y > 0.0 && avail.x > 16.0 && avail.y > 16.0 {
+                if tex_size.x > 0.0 && tex_size.y > 0.0 && avail.x > 16.0 && max_h > 16.0 {
                     let scale = (avail.x / tex_size.x)
-                        .min(avail.y / tex_size.y)
+                        .min(max_h / tex_size.y)
                         .clamp(0.01, 1.0);
                     let size = tex_size * scale;
                     ui.add_space(6.0);
@@ -318,6 +523,10 @@ pub fn show(
                     });
                 }
             }
+            if *openable {
+                ui.add_space(8.0);
+                open_row(ui, icons, path, p, &mut open_request);
+            }
         }
         PreviewKind::Text {
             content,
@@ -325,6 +534,7 @@ pub fn show(
             omitted,
             info,
             error,
+            openable,
         } => {
             ui.add(
                 egui::Label::new(egui::RichText::new(info).size(11.5).color(p.text_muted)),
@@ -343,6 +553,12 @@ pub fn show(
                 ui.colored_label(p.danger, err);
             }
             ui.add_space(6.0);
+            let reserve = if *openable && path.is_some() {
+                76.0
+            } else {
+                0.0
+            };
+            let scroll_h = (ui.available_height() - reserve).max(80.0);
             egui::Frame::default()
                 .fill(glass::premul(0, 0, 0, 26))
                 .stroke(egui::Stroke::new(1.0_f32, glass::scale_alpha(p.text_muted, 0.35)))
@@ -357,6 +573,7 @@ pub fn show(
                             egui::ScrollArea::both()
                                 .id_salt("craftools_preview_text_scroll")
                                 .auto_shrink([false, false])
+                                .max_height(scroll_h)
                                 .show(ui, |ui| {
                                     ui.add(
                                         egui::Label::new(
@@ -370,8 +587,12 @@ pub fn show(
                                 });
                         });
                 });
+            if *openable {
+                ui.add_space(8.0);
+                open_row(ui, icons, path, p, &mut open_request);
+            }
         }
-        PreviewKind::Video { info } | PreviewKind::Other { info } => {
+        PreviewKind::Info { info } => {
             ui.add_space(8.0);
             crate::theme::glass_card(
                 ui,
@@ -391,20 +612,7 @@ pub fn show(
                 },
             );
             ui.add_space(12.0);
-            if let Some(path) = path {
-                if crate::theme::accent_button(
-                    ui,
-                    icons,
-                    Icon::ExternalLink,
-                    "用系统程序打开",
-                    p,
-                    true,
-                )
-                .clicked()
-                {
-                    open_request = Some(path.to_path_buf());
-                }
-            }
+            open_row(ui, icons, path, p, &mut open_request);
         }
     }
     open_request

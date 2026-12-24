@@ -23,6 +23,7 @@ craftools-index = { path = "../craftools-index" }
 craftools-capture = { path = "../craftools-capture" }
 craftools-record = { path = "../craftools-record" }
 craftools-packs = { path = "../craftools-packs" }
+zip = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
@@ -40,4 +41,9 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_Storage_Packaging_Appx",
+    "Foundation",
+    "Storage",
+    "Storage_Streams",
+    "Data",
+    "Data_Pdf",
 ] }

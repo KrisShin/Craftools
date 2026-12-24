@@ -9,6 +9,7 @@ mod icons;
 mod launcher;
 mod notes;
 mod preview;
+mod preview_heavy;
 mod record_manager;
 mod record_ui;
 mod settings;
