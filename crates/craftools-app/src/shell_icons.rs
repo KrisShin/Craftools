@@ -180,36 +180,59 @@ fn manifest_logo_path(manifest: &str) -> Option<String> {
     None
 }
 
-/// 选择徽标资产中适合 32px 显示的变体：优先 48px 无底板透明版本，其次原始路径。
+/// 选择徽标资产中适合 32px 显示的变体：应用清单里的 `Square44x44Logo.png` 往往没有
+/// 裸文件，而是只提供 `Square44x44Logo.targetsize-48_altform-unplated.png` 这类变体。
+/// 优先无底板/浅色无底板（透明背景）且尺寸接近 48px 的 targetsize 变体，其次普通
+/// targetsize、scale 变体与裸文件。
 fn pick_packaged_logo_variant(asset: &Path) -> Option<PathBuf> {
-    if asset.is_file() {
-        let dir = asset.parent()?;
-        let stem = asset.file_stem()?.to_string_lossy().to_ascii_lowercase();
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            let mut best: Option<(u32, PathBuf)> = None;
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                let Some(rest) = name.strip_prefix(&format!("{stem}.targetsize-")) else {
-                    continue;
-                };
+    let dir = asset.parent()?;
+    let stem = asset.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    let mut best_unplated: Option<(u32, PathBuf)> = None;
+    let mut best_target: Option<(u32, PathBuf)> = None;
+    let mut best_scale: Option<(u32, PathBuf)> = None;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with(&format!("{stem}.")) || name.contains("contrast-") {
+                continue;
+            }
+            if let Some(rest) = name.strip_prefix(&format!("{stem}.targetsize-")) {
                 let Some(size_str) = rest.split(['.', '_']).next() else {
                     continue;
                 };
                 let Ok(px) = size_str.parse::<u32>() else {
                     continue;
                 };
-                if px < 32 || !name.contains("_altform-unplated.") {
-                    continue;
-                }
                 let score = px.abs_diff(48);
-                if best.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
-                    best = Some((score, entry.path()));
+                if rest.contains("altform-unplated") || rest.contains("altform-lightunplated") {
+                    if best_unplated.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
+                        best_unplated = Some((score, entry.path()));
+                    }
+                } else if best_target.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
+                    best_target = Some((score, entry.path()));
                 }
-            }
-            if let Some((_, path)) = best {
-                return Some(path);
+            } else if let Some(rest) = name.strip_prefix(&format!("{stem}.scale-")) {
+                let Some(scale_str) = rest.split(['.', '_']).next() else {
+                    continue;
+                };
+                let Ok(scale) = scale_str.parse::<u32>() else {
+                    continue;
+                };
+                let score = scale.abs_diff(100);
+                if best_scale.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
+                    best_scale = Some((score, entry.path()));
+                }
             }
         }
+    }
+    if let Some((_, path)) = best_unplated {
+        return Some(path);
+    }
+    if let Some((_, path)) = best_target {
+        return Some(path);
+    }
+    if let Some((_, path)) = best_scale {
+        return Some(path);
     }
     asset.is_file().then(|| asset.to_path_buf())
 }
@@ -217,6 +240,19 @@ fn pick_packaged_logo_variant(asset: &Path) -> Option<PathBuf> {
 /// 获取路径的默认 Shell 图标（32x32 RGBA，未预乘）。必须在拥有桌面会话的线程调用。
 pub fn load_shell_icon(path: &Path, is_dir: bool, is_app: bool) -> Option<ShellIcon> {
     if is_app {
+        if let Some(aumid) = crate::launcher::aumid_from_path(path) {
+            let family = aumid.split('!').next().unwrap_or(aumid);
+            if let Some(dir) = package_path_for_family(family) {
+                if let Some(icon) = load_packaged_app_icon(&dir) {
+                    return Some(icon);
+                }
+            }
+            let shell_path = PathBuf::from(format!("shell:AppsFolder\\{aumid}"));
+            if let Some(icon) = load_shell_icon_from_shell(&shell_path, false, true, true) {
+                return Some(icon);
+            }
+            return None;
+        }
         let target = resolve_app_target(path);
         let package_dir = if target.is_dir() || target != path {
             Some(target.clone())

@@ -317,17 +317,15 @@ fn ui_search_bar(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
                         } else {
                             6.0
                         };
-                        let chip_w = 26.0;
+                        let chip_w = 18.0;
                         let edit_w = (row_w - chip_w - gaps - trailing - 2.0).max(60.0);
-                        // 搜索图标底座：小型强调色玻璃块，建立输入区内的视觉锚点。
-                        let chip_spec = p.glass.control_active.clone();
+                        // 搜索图标：无背景，仅保留简洁图标本身。
                         let (chip_rect, _) =
                             ui.allocate_exact_size(egui::vec2(chip_w, chip_w), egui::Sense::empty());
-                        glass::paint_glass(ui.painter(), chip_rect, 8.0, &chip_spec);
                         let icon_rect =
-                            egui::Rect::from_center_size(chip_rect.center(), egui::vec2(15.0, 15.0));
+                            egui::Rect::from_center_size(chip_rect.center(), egui::vec2(16.0, 16.0));
                         app.icons
-                            .image_tinted(ctx, Icon::Search, 15.0, p.accent)
+                            .image_tinted(ctx, Icon::Search, 16.0, p.accent)
                             .paint_at(ui, icon_rect);
                         let te = egui::TextEdit::singleline(&mut app.query)
                             .id(id)
@@ -350,7 +348,7 @@ fn ui_search_bar(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
                         }
                         if has_text
                             && theme::glass_pill(ui, None, None, "+笔记", false, p, 24.0)
-                                .on_hover_text("将当前搜索内容保存为笔记")
+                                .on_hover_text("将当前搜索内容保存为置顶笔记")
                                 .clicked()
                         {
                             app.save_query_as_note();
@@ -412,8 +410,13 @@ fn category_tabs(app: &mut CraftoolsApp, ui: &mut egui::Ui, p: &Palette) {
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !app.query.trim().is_empty() {
-                let count_text = format!("{} 条结果", app.items.len());
+            let notes_listing = app.category == Category::Notes && app.query.trim().is_empty();
+            if !app.query.trim().is_empty() || notes_listing {
+                let count_text = if notes_listing {
+                    format!("{} 条笔记", app.items.len())
+                } else {
+                    format!("{} 条结果", app.items.len())
+                };
                 ui.label(egui::RichText::new(count_text).size(11.5).color(p.text_muted));
                 if app.last_search_us > 0 {
                     let ms = app.last_search_us as f64 / 1000.0;
@@ -443,8 +446,16 @@ fn ui_launcher(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p
             ui.set_min_width(ui.available_width());
             ui.set_min_height(ui.available_height());
             category_tabs(app, ui, p);
+            pinned_notes_strip(app, ui, p);
 
-            if app.query.trim().is_empty() {
+            // 笔记内嵌编辑：直接在搜索面板内编辑正文与详细内容，不跳转设置页。
+            if app.note_inline_editor.is_some() {
+                ui_note_editor_panel(app, ui, p);
+                return;
+            }
+
+            let notes_listing = app.category == Category::Notes && app.query.trim().is_empty();
+            if app.query.trim().is_empty() && !notes_listing {
                 // 置顶笔记较多或窗口较矮时允许滚动，避免空状态底部快捷按钮被状态栏裁切。
                 egui::ScrollArea::vertical()
                     .id_salt("craftools_empty_scroll")
@@ -486,6 +497,130 @@ fn ui_launcher(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p
     );
 }
 
+/// 搜索面板内嵌的笔记编辑器：编辑正文与可选详细内容，Ctrl+Enter 保存、Esc 取消。
+fn ui_note_editor_panel(app: &mut CraftoolsApp, ui: &mut egui::Ui, p: &Palette) {
+    let Some(mut editor) = app.note_inline_editor.take() else {
+        return;
+    };
+    let pinned = app
+        .notes
+        .iter()
+        .find(|n| n.id == editor.id)
+        .map(|n| n.pinned);
+    let Some(pinned) = pinned else {
+        // 笔记已被删除：关闭编辑器回到结果列表。
+        app.cancel_note_editor();
+        return;
+    };
+    let mut save = false;
+    let mut cancel = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        theme::centered_row(ui, 24.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (chip, _) =
+                ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::empty());
+            let tile_spec = p.glass.control_active.clone();
+            glass::paint_glass(ui.painter(), chip, 7.0, &tile_spec);
+            let icon_rect =
+                egui::Rect::from_center_size(chip.center(), egui::vec2(12.0, 12.0));
+            let ictx = ui.ctx().clone();
+            app.icons
+                .image_tinted(&ictx, Icon::Text, 12.0, p.accent)
+                .paint_at(ui, icon_rect);
+            ui.label(egui::RichText::new("编辑笔记").strong().size(13.0).color(p.text));
+            if pinned {
+                theme::badge(ui, "置顶笔记", p.accent, p.accent_soft);
+            } else {
+                theme::badge(ui, "快捷笔记", p.warning, p.warning_soft);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new("Ctrl+Enter 保存 · Esc 取消")
+                        .size(10.0)
+                        .color(p.text_muted),
+                );
+            });
+        });
+        ui.add_space(2.0);
+        hairline(ui, p);
+        ui.add_space(4.0);
+        let field_w = (ui.available_width() - 20.0).max(160.0);
+
+        ui.label(egui::RichText::new("正文").size(11.0).color(p.text_secondary));
+        let text_resp = theme::glass_text_edit(
+            ui,
+            p,
+            "craftools_note_inline_text",
+            &mut editor.text,
+            "笔记正文（必填）",
+            field_w,
+            2,
+        );
+        if editor.focus_text {
+            text_resp.request_focus();
+            editor.focus_text = false;
+        }
+        ui.add_space(3.0);
+
+        ui.label(
+            egui::RichText::new("详细内容（可选，支持多行，参与搜索匹配）")
+                .size(11.0)
+                .color(p.text_secondary),
+        );
+        theme::glass_text_edit(
+            ui,
+            p,
+            "craftools_note_inline_desc",
+            &mut editor.description,
+            "补充说明、步骤、链接等（可留空）",
+            field_w,
+            3,
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let can_save = !editor.text.trim().is_empty();
+            if theme::accent_button_enabled(
+                ui,
+                &mut app.icons,
+                Icon::Save,
+                "保存笔记",
+                p,
+                true,
+                can_save,
+            )
+            .clicked()
+                && can_save
+            {
+                save = true;
+            }
+            if theme::text_button(ui, "取消", p, crate::theme::ButtonKind::Ghost).clicked() {
+                cancel = true;
+            }
+            if !can_save {
+                ui.label(egui::RichText::new("正文不能为空").size(11.0).color(p.danger));
+            }
+        });
+    });
+    if save {
+        app.note_inline_editor = Some(editor);
+        let _ = app.commit_inline_note_editor();
+    } else if cancel {
+        app.cancel_note_editor();
+    } else {
+        app.note_inline_editor = Some(editor);
+    }
+}
+
+/// 结果行的 hover 判定：除父响应外还查看整行矩形是否包含指针。
+/// 行尾操作按钮是同一层里更靠上的子控件，只用 `resp.hovered()` 会在指针移到按钮上时
+/// 让父行失去 hover，导致按钮被条件渲染移除后又出现，表现为鼠标掠过列表时抽动；
+/// `rect_contains_pointer` 不检查同层子控件遮挡，整行（含按钮）内保持稳定悬停。
+pub(crate) fn row_hover_active(ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect) -> bool {
+    resp.hovered() || ui.rect_contains_pointer(rect)
+}
+
 /// 单行截断文本（超宽以省略号结尾），避免结果行名称/路径压到右侧大小与时间列。
 fn elided_text(
     ui: &egui::Ui,
@@ -523,10 +658,58 @@ fn hairline(ui: &mut egui::Ui, p: &Palette) {
     glass::paint_rounded_gradient(ui.painter(), half2, 0.0, line, glass::CLEAR, false);
 }
 
+/// 搜索框下方的固定笔记标签条：置顶笔记以强调高亮固定在此处展示，点击标签解除固定。
+fn pinned_notes_strip(app: &mut CraftoolsApp, ui: &mut egui::Ui, p: &Palette) {
+    let pinned: Vec<(u64, String, String, String)> = app
+        .notes
+        .iter()
+        .filter(|n| n.pinned)
+        .map(|n| {
+            (
+                n.id,
+                crate::notes::note_summary(n, 24),
+                n.text.clone(),
+                n.description.clone(),
+            )
+        })
+        .collect();
+    if pinned.is_empty() {
+        return;
+    }
+    let mut unpin_id: Option<u64> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for (id, summary, full, description) in &pinned {
+            let resp = theme::glass_pill(
+                ui,
+                Some(&mut app.icons),
+                Some(Icon::Pin),
+                summary,
+                true,
+                p,
+                26.0,
+            );
+            let mut tip = format!("点击解除固定\n{full}");
+            let desc = description.trim();
+            if !desc.is_empty() {
+                tip.push_str("\n\n");
+                tip.push_str(desc);
+            }
+            if resp.on_hover_text(tip).clicked() {
+                unpin_id = Some(*id);
+            }
+        }
+    });
+    if let Some(id) = unpin_id {
+        app.toggle_note_pin(id);
+    }
+    ui.add_space(8.0);
+}
+
 fn ui_empty_state(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
     ui.vertical_centered(|ui| {
         ui.add_space(18.0);
-        let (chip, _) = ui.allocate_exact_size(egui::vec2(50.0, 50.0), egui::Sense::empty());
+        let (chip, _) = ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::empty());
         if p.liquid {
             theme::soft_glow(
                 ui.painter(),
@@ -535,12 +718,16 @@ fn ui_empty_state(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context
                 glass::premul(p.accent.r(), p.accent.g(), p.accent.b(), 34),
             );
         }
-        let spec = p.glass.control_active.clone();
-        glass::paint_glass(ui.painter(), chip, 18.0, &spec);
-        let icon_rect = egui::Rect::from_center_size(chip.center(), egui::vec2(24.0, 24.0));
-        app.icons
-            .image_tinted(ctx, Icon::Sparkles, 24.0, p.accent)
-            .paint_at(ui, icon_rect);
+        if let Some(logo) = app.icons.brand_logo(ctx, 52.0) {
+            logo.paint_at(ui, chip);
+        } else {
+            let spec = p.glass.control_active.clone();
+            glass::paint_glass(ui.painter(), chip, 18.0, &spec);
+            let icon_rect = egui::Rect::from_center_size(chip.center(), egui::vec2(24.0, 24.0));
+            app.icons
+                .image_tinted(ctx, Icon::Sparkles, 24.0, p.accent)
+                .paint_at(ui, icon_rect);
+        }
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new("秒搜 · 预览 · 截图 · 录屏")
@@ -582,42 +769,6 @@ fn ui_empty_state(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context
                 }
             }
         });
-        let pinned_notes: Vec<(String, String)> = app
-            .notes
-            .iter()
-            .filter(|n| n.pinned)
-            .map(|n| (crate::notes::note_summary(n, 36), n.text.clone()))
-            .collect();
-        if !pinned_notes.is_empty() {
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new("置顶笔记（常显，点击复制）")
-                    .size(11.5)
-                    .color(p.text_muted),
-            );
-            ui.add_space(2.0);
-            let mut copy_text: Option<String> = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                for (summary, text) in &pinned_notes {
-                    let resp = theme::glass_pill(
-                        ui,
-                        Some(&mut app.icons),
-                        Some(Icon::Pin),
-                        summary,
-                        false,
-                        p,
-                        28.0,
-                    );
-                    if resp.on_hover_text(text.as_str()).clicked() {
-                        copy_text = Some(text.clone());
-                    }
-                }
-            });
-            if let Some(text) = copy_text {
-                app.copy_text_value(&text, "已复制笔记");
-            }
-        }
         ui.add_space(10.0);
         // 分隔线限制宽度，保持居中与空状态的留白节奏。
         ui.allocate_ui_with_layout(
@@ -664,8 +815,23 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                 .image_tinted(ctx, Icon::Search, 22.0, p.text_muted)
                 .paint_at(ui, icon_rect);
             ui.add_space(10.0);
-            if let Some(err) = &app.engine_error {
-                ui.colored_label(p.danger, format!("索引引擎不可用: {err}"));
+            if app.engine_error.is_some() && app.category != Category::Notes {
+                ui.colored_label(
+                    p.danger,
+                    format!("索引引擎不可用: {}", app.engine_error.as_deref().unwrap_or("")),
+                );
+            } else if app.category == Category::Notes && app.query.trim().is_empty() {
+                ui.label(
+                    egui::RichText::new("还没有笔记")
+                        .strong()
+                        .color(p.text_secondary),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("在搜索框输入 note:内容 回车或点击「+笔记」创建笔记")
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
             } else {
                 ui.label(
                     egui::RichText::new("没有找到匹配的结果")
@@ -719,6 +885,8 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
     let mut action: Option<(usize, &'static str)> = None;
     let selected_idx = app.selected;
     let scroll_flag = app.scroll_to_selected;
+    let now = ctx.input(|i| i.time);
+    let mut raw_hover_row: Option<usize> = None;
 
     egui::ScrollArea::vertical()
         .id_salt("craftools_results_scroll")
@@ -735,35 +903,29 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                     scroll_to = Some(rect);
                 }
                 let selected = i == selected_idx;
-                let hovered = resp.hovered();
-                let sel_t = ctx.animate_bool_with_time(
-                    resp.id.with("sel"),
-                    selected,
-                    tokens::MOTION_BASE,
-                );
-                let hov_t = ctx.animate_bool_with_time(
-                    resp.id.with("hov"),
-                    hovered && !selected,
-                    tokens::MOTION_FAST,
-                );
-                let row_rect = rect.shrink2(egui::vec2(2.0, 1.5));
-                if sel_t > 0.01 || hov_t > 0.01 {
-                    let hover_spec = theme::fade_spec(&p.glass.control_hover, hov_t);
-                    let spec = hover_spec.mix(&p.glass.control_active, sel_t);
-                    glass::paint_glass(ui.painter(), row_rect, 10.0, &spec);
-                    // 选中项左侧强调色指示条（克制、不带霓虹光）。
-                    if sel_t > 0.02 {
+                // 原始命中先记录，经过防抖确认后才切换视觉悬停行，避免鼠标快速上下滑动时
+                // 逐行底色与操作区频繁弹出/消失造成列表抽动。
+                if row_hover_active(ui, &resp, rect) {
+                    raw_hover_row = Some(i);
+                }
+                let hovered = app.result_hover_debounced == Some(i);
+                // 悬停/选中只切换固定行矩形内的静态底色，不做尺寸或透明度动画，
+                // 也不使用带外投影的玻璃材质，避免视觉上向外扩张与列表抽动。
+                let active = selected || hovered;
+                let row_rect = rect.shrink2(egui::vec2(1.0, 1.0));
+                if active {
+                    let fill = if selected {
+                        p.glass.control_active.top
+                    } else {
+                        p.glass.control_hover.top
+                    };
+                    ui.painter().rect_filled(row_rect, egui::CornerRadius::same(10), fill);
+                    if selected {
                         let bar = egui::Rect::from_min_size(
                             egui::pos2(row_rect.min.x + 4.0, row_rect.center().y - 9.0),
                             egui::vec2(3.0, 18.0),
                         );
-                        let c = glass::premul(
-                            p.accent.r(),
-                            p.accent.g(),
-                            p.accent.b(),
-                            (255.0 * sel_t).round() as u8,
-                        );
-                        ui.painter().rect_filled(bar, egui::CornerRadius::same(2), c);
+                        ui.painter().rect_filled(bar, egui::CornerRadius::same(2), p.accent);
                     }
                 }
 
@@ -771,12 +933,14 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                     egui::pos2(rect.min.x + 14.0, rect.center().y - 14.0),
                     egui::vec2(28.0, 28.0),
                 );
-                let tile_spec = p
-                    .glass
-                    .control
-                    .hovered(hov_t * 0.6)
-                    .mix(&p.glass.control_active, sel_t * 0.8);
-                glass::paint_glass(ui.painter(), icon_rect, 8.0, &tile_spec);
+                let tile_fill = if selected {
+                    p.glass.control_active.bottom
+                } else if hovered {
+                    p.glass.control_hover.bottom
+                } else {
+                    p.glass.control.bottom
+                };
+                ui.painter().rect_filled(icon_rect, egui::CornerRadius::same(8), tile_fill);
                 let ictx = ui.ctx().clone();
                 let shell_tex = item.shell_icon_path.as_ref().and_then(|path| {
                     app.icons
@@ -799,11 +963,12 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                 }
 
                 let text_x = icon_rect.max.x + 10.0;
-                // 操作区固定占据行尾 78px，元数据列在其左侧排布，互不覆盖：
-                // 行尾 8px 内边距 → 3 个 26px 图标按钮 → 12px 间隔 → 修改时间 → 104px → 大小。
+                // 操作区固定占据行尾 78px（笔记多一个「编辑」按钮占 104px），元数据列在其左侧排布，
+                // 互不覆盖：行尾 8px 内边距 → 图标按钮 → 12px 间隔 → 修改时间 → 104px → 大小。
                 // 这样悬停/选中时右侧列不跳动，也与表头“大小/修改时间”右对齐位置一致。
                 let actions_right = rect.max.x - 8.0;
-                let actions_left = actions_right - 78.0;
+                let actions_left =
+                    actions_right - if item.kind == ItemKind::Note { 104.0 } else { 78.0 };
                 let cy = rect.center().y;
                 let time_right = actions_left - 12.0;
                 let size_right = time_right - 104.0;
@@ -818,11 +983,7 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                     p.text,
                     name_max_w,
                 );
-                let detail_color = glass::lerp_color(
-                    p.text_muted,
-                    p.text_secondary,
-                    sel_t.max(hov_t * 0.6),
-                );
+                let detail_color = if active { p.text_secondary } else { p.text_muted };
                 elided_text(
                     ui,
                     egui::pos2(text_x, cy + 8.0),
@@ -854,7 +1015,7 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                     );
                 }
 
-                if selected || hovered {
+                if active {
                     let actions_rect = egui::Rect::from_min_max(
                         egui::pos2(actions_left, cy - 13.0),
                         egui::pos2(actions_right, cy + 13.0),
@@ -869,6 +1030,7 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                             let actions: &[(Icon, &str, &str)] = match item.kind {
                                 ItemKind::Note => &[
                                     (Icon::Copy, "复制笔记", "open"),
+                                    (Icon::Text, "编辑笔记", "edit"),
                                     (Icon::Pin, pin_tip, "pin"),
                                     (Icon::Trash, "删除笔记", "delete"),
                                 ],
@@ -907,6 +1069,10 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                     double_clicked = Some(i);
                 }
             }
+            app.update_result_hover(raw_hover_row, now);
+            if app.result_hover_pending.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(20));
+            }
         });
 
     if let Some(rect) = scroll_to {
@@ -923,6 +1089,11 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
             "pin" => {
                 if let Some(crate::launcher::NoteAction::Copy(id)) = item.note_action {
                     app.toggle_note_pin(id);
+                }
+            }
+            "edit" => {
+                if let Some(crate::launcher::NoteAction::Copy(id)) = item.note_action {
+                    app.open_note_editor(id);
                 }
             }
             "delete" => {
@@ -1020,8 +1191,8 @@ fn ui_status_bar(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
     let alpha = app.window_alpha.clamp(0.0, 1.0);
     let memory_bytes = app.memory_bytes();
     let frame = egui::Frame::NONE.inner_margin(Margin {
-        left: 10,
-        right: 10,
+        left: 14,
+        right: 14,
         top: 2,
         bottom: 5,
     });
@@ -1029,102 +1200,94 @@ fn ui_status_bar(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_opacity(alpha);
-            theme::glass_card(
-                ui,
-                p,
-                Material::Panel,
-                10.0,
-                Margin::symmetric(10, 3),
-                |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let bar_rect = ui.available_rect_before_wrap();
-                    let bar_drag = ui.interact(
-                        bar_rect,
-                        ui.id().with("craftools_status_bar_drag"),
-                        egui::Sense::click_and_drag(),
-                    );
-                    if bar_drag.drag_started() {
-                        winutil::begin_window_drag();
-                    }
-                    theme::centered_row(ui, 20.0, |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let stats = app.engine.as_ref().map(|e| e.stats()).unwrap_or_default();
-                        let engine_present = app.engine.is_some();
-                        if engine_present {
-                            theme::badge_small(
-                                ui,
-                                &format!("{} 条目", stats.entries),
-                                p.text_secondary,
-                                p.surface_alt,
-                            );
-                            theme::badge_small(
-                                ui,
-                                &format!("缓存 {}", util::format_mb(stats.cache_bytes)),
-                                p.text_muted,
-                                p.surface_alt,
-                            );
-                            if memory_bytes > 0 {
-                                theme::badge_small(
-                                    ui,
-                                    &format!("内存 {}", util::format_mb(memory_bytes)),
-                                    p.text_muted,
-                                    p.surface_alt,
-                                );
-                            }
-                            if stats.excluded_entries > 0 {
-                                theme::badge_small(
-                                    ui,
-                                    &format!("已排除 {}", stats.excluded_entries),
-                                    p.text_muted,
-                                    p.surface_alt,
-                                );
-                            }
-                            if stats.scanning {
-                                let txt = if stats.progress_total > 0 {
-                                    format!("扫描中 {}/{}", stats.progress_scanned, stats.progress_total)
-                                } else {
-                                    "索引中…".to_string()
-                                };
-                                theme::badge_small(ui, &txt, p.warning, p.warning_soft);
-                                let ratio = if stats.progress_total > 0 {
-                                    stats.progress_scanned as f32 / stats.progress_total as f32
-                                } else {
-                                    0.0
-                                };
-                                theme::progress_bar(ui, ratio, 96.0, true, p);
-                            } else if !stats.ready {
-                                theme::badge_small(ui, "加载中…", p.warning, p.warning_soft);
-                            } else {
-                                theme::badge_small(ui, "索引就绪", p.success, p.success_soft);
-                            }
-                        } else {
-                            theme::badge_small(ui, "索引不可用", p.danger, p.danger_soft);
-                        }
-
-                        if app.recorder.is_some() {
-                            theme::badge_small(ui, "● 录屏中", p.danger, p.danger_soft);
-                        }
-                        let awake = app.awake.status();
-                        if awake.is_on() {
-                            // 保持唤醒不再展示倒计时；定时模式按系统空闲时间自动到期。
-                            theme::badge_small(ui, "保持唤醒", p.success, p.success_soft);
-                        }
-
-                        // 最小窗口宽度下左侧徽章会占满整行，此时不再挤出被截断的操作提示。
-                        if ui.available_width() >= 260.0 {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Enter 打开 · Ctrl+Enter 定位 · Ctrl+Shift+C 复制路径 · Tab 预览",
-                                    )
-                                    .size(10.0)
-                                    .color(p.text_muted),
-                                );
-                            });
-                        }
-                    });
-                },
+            // 底部状态栏不再绘制独立背景/边框/阴影，直接固定在窗口最外层容器底部。
+            ui.set_min_width(ui.available_width());
+            let bar_rect = ui.available_rect_before_wrap();
+            let bar_drag = ui.interact(
+                bar_rect,
+                ui.id().with("craftools_status_bar_drag"),
+                egui::Sense::click_and_drag(),
             );
+            if bar_drag.drag_started() {
+                winutil::begin_window_drag();
+            }
+            theme::centered_row(ui, 20.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let stats = app.engine.as_ref().map(|e| e.stats()).unwrap_or_default();
+                let engine_present = app.engine.is_some();
+                if engine_present {
+                    theme::badge_small(
+                        ui,
+                        &format!("{} 条目", stats.entries),
+                        p.text_secondary,
+                        p.surface_alt,
+                    );
+                    theme::badge_small(
+                        ui,
+                        &format!("缓存 {}", util::format_mb(stats.cache_bytes)),
+                        p.text_muted,
+                        p.surface_alt,
+                    );
+                    if memory_bytes > 0 {
+                        theme::badge_small(
+                            ui,
+                            &format!("内存 {}", util::format_mb(memory_bytes)),
+                            p.text_muted,
+                            p.surface_alt,
+                        );
+                    }
+                    if stats.excluded_entries > 0 {
+                        theme::badge_small(
+                            ui,
+                            &format!("已排除 {}", stats.excluded_entries),
+                            p.text_muted,
+                            p.surface_alt,
+                        );
+                    }
+                    if stats.scanning {
+                        let txt = if stats.progress_total > 0 {
+                            format!("扫描中 {}/{}", stats.progress_scanned, stats.progress_total)
+                        } else {
+                            "索引中…".to_string()
+                        };
+                        theme::badge_small(ui, &txt, p.warning, p.warning_soft);
+                        let ratio = if stats.progress_total > 0 {
+                            stats.progress_scanned as f32 / stats.progress_total as f32
+                        } else {
+                            0.0
+                        };
+                        theme::progress_bar(ui, ratio, 96.0, true, p);
+                    } else if !stats.ready {
+                        theme::badge_small(ui, "加载中…", p.warning, p.warning_soft);
+                    } else {
+                        theme::badge_small(ui, "索引就绪", p.success, p.success_soft);
+                    }
+                } else {
+                    theme::badge_small(ui, "索引不可用", p.danger, p.danger_soft);
+                }
+
+                if app.recorder.is_some() {
+                    theme::badge_small(ui, "● 录屏中", p.danger, p.danger_soft);
+                }
+                let awake = app.awake.status();
+                if awake.is_on() {
+                    // 保持唤醒不再展示倒计时；定时模式按系统空闲时间自动到期。
+                    theme::badge_small(ui, "保持唤醒", p.success, p.success_soft);
+                }
+
+                // 最小窗口宽度下左侧徽章会占满整行，此时不再挤出被截断的操作提示。
+                if ui.available_width() >= 260.0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "Enter 打开 · Ctrl+Enter 定位 · Ctrl+Shift+C 复制路径 · Tab 预览",
+                            )
+                            .size(10.0)
+                            .color(p.text_muted),
+                        );
+                    });
+                }
+            });
         });
 }
 

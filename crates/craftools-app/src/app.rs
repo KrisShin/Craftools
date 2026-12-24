@@ -54,6 +54,11 @@ pub struct CraftoolsApp {
     pub(crate) notes: Vec<Note>,
     pub(crate) selected: usize,
     pub(crate) scroll_to_selected: bool,
+    /// 结果列表经过防抖后的当前悬停行；用于避免鼠标快速划过时逐行闪烁/抽动。
+    pub(crate) result_hover_debounced: Option<usize>,
+    /// 正在等待防抖确认的候选悬停行与开始时间（egui 秒）。
+    pub(crate) result_hover_pending: Option<usize>,
+    pub(crate) result_hover_pending_since: f64,
     pub(crate) last_search_us: u64,
     pub(crate) focus_search: bool,
     pub(crate) list_mode: bool,
@@ -73,6 +78,8 @@ pub struct CraftoolsApp {
     pub(crate) record_manager: Option<crate::record_manager::RecordManagerState>,
     /// 主动选择视频载入失败时的错误信息，显示在视频编辑页空状态中。
     pub(crate) video_editor_error: Option<String>,
+    /// 正在搜索结果面板内编辑的笔记（正文与详细描述缓冲区）；不跳转设置页。
+    pub(crate) note_inline_editor: Option<NoteInlineEditor>,
     pub(crate) settings: SettingsState,
     pub(crate) settings_tab: SettingsTab,
 
@@ -101,6 +108,15 @@ pub struct CraftoolsApp {
 }
 
 pub const SEARCH_INPUT_ID: &str = "craftools_search_input";
+
+/// 搜索面板内嵌笔记编辑器状态：与 `note_edit_id/text/desc` 类似，但不离开启动器页面。
+pub(crate) struct NoteInlineEditor {
+    pub id: u64,
+    pub text: String,
+    pub description: String,
+    /// 首次渲染时把键盘焦点交给正文输入框。
+    pub focus_text: bool,
+}
 
 impl CraftoolsApp {
     pub fn new(
@@ -150,6 +166,9 @@ impl CraftoolsApp {
             notes,
             selected: 0,
             scroll_to_selected: false,
+            result_hover_debounced: None,
+            result_hover_pending: None,
+            result_hover_pending_since: 0.0,
             last_search_us: 0,
             focus_search: false,
             list_mode: false,
@@ -163,6 +182,7 @@ impl CraftoolsApp {
             recording_ui: None,
             record_manager: None,
             video_editor_error: None,
+            note_inline_editor: None,
             settings: SettingsState::default(),
             settings_tab: SettingsTab::Index,
             icons: IconCache::new(),
@@ -360,6 +380,7 @@ impl CraftoolsApp {
     }
 
     pub(crate) fn open_settings(&mut self) {
+        self.note_inline_editor = None;
         self.view = View::Settings;
         self.sync_settings_buffers();
     }
@@ -390,6 +411,7 @@ impl CraftoolsApp {
         }
         self.window_visible = false;
         self.window_focused = false;
+        self.note_inline_editor = None;
         if !self.config.keep_last_results {
             self.clear_last_search();
         }
@@ -403,6 +425,7 @@ impl CraftoolsApp {
 
     /// 清空上一次的查询与结果（关闭“保留上一次搜索结果”时在隐藏窗口时调用）。
     pub(crate) fn clear_last_search(&mut self) {
+        self.note_inline_editor = None;
         if self.query.is_empty() && self.items.is_empty() {
             return;
         }
@@ -413,6 +436,10 @@ impl CraftoolsApp {
         self.last_search_us = 0;
         self.preview.clear();
         self.preview_open = false;
+        // 「笔记」分类在空查询下也展示全部笔记；清空搜索后需要立即恢复列表。
+        if self.category == Category::Notes {
+            self.run_search();
+        }
     }
 
     pub(crate) fn show_window(&mut self, ctx: &egui::Context) {
@@ -424,12 +451,33 @@ impl CraftoolsApp {
         ctx.request_repaint();
     }
 
+    pub(crate) fn reset_result_hover(&mut self) {
+        self.result_hover_debounced = None;
+        self.result_hover_pending = None;
+        self.result_hover_pending_since = 0.0;
+    }
+
+    /// 结果行悬停防抖：指针在新行停留 `RESULT_HOVER_DWELL_SECS` 后才切换悬停行；
+    /// 离开列表后稍作延迟再清除，避免鼠标划过行间隙或快速上下移动时按钮/底色反复切换。
+    pub(crate) fn update_result_hover(&mut self, raw: Option<usize>, now: f64) {
+        step_result_hover(
+            &mut self.result_hover_debounced,
+            &mut self.result_hover_pending,
+            &mut self.result_hover_pending_since,
+            raw,
+            now,
+        );
+    }
+
     pub(crate) fn run_search(&mut self) {
+        // 新的搜索/分类切换会关闭内嵌笔记编辑器，回到结果列表。
+        self.note_inline_editor = None;
         let q = self.query.trim().to_string();
         self.selected = 0;
         self.list_mode = false;
         self.scroll_to_selected = true;
-        if q.is_empty() {
+        self.reset_result_hover();
+        if q.is_empty() && self.category != Category::Notes {
             self.items.clear();
             self.last_search_us = 0;
             self.preview.clear();
@@ -547,6 +595,18 @@ impl CraftoolsApp {
             }
             return;
         }
+        if item.kind == launcher::ItemKind::App {
+            if let Some(aumid) = launcher::aumid_from_path(&item.path) {
+                match winutil::activate_aumid(aumid) {
+                    Ok(()) => {
+                        self.set_status(format!("已启动应用: {}", item.name), true);
+                        self.hide_window(ctx);
+                    }
+                    Err(e) => self.set_status(format!("启动应用失败: {e:#}"), false),
+                }
+                return;
+            }
+        }
         self.open_path(ctx, &item.path);
     }
 
@@ -564,9 +624,9 @@ impl CraftoolsApp {
         }
     }
 
-    /// 新建快捷笔记并写入应用数据 notes.json。
+    /// 新建快捷笔记并写入应用数据 notes.json（新笔记默认置顶）。
     pub(crate) fn create_quick_note(&mut self, text: &str) -> bool {
-        self.create_quick_note_with(text, false, true)
+        self.create_quick_note_with(text, true, true)
     }
 
     /// 新建笔记并写盘；`pinned` 为置顶，`clear_query` 控制保存后是否清空搜索框。
@@ -576,7 +636,12 @@ impl CraftoolsApp {
         pinned: bool,
         clear_query: bool,
     ) -> bool {
-        let Some(id) = notes::add_note_with_pin(&mut self.notes, text, pinned) else {
+        let id = if pinned {
+            notes::add_note(&mut self.notes, text)
+        } else {
+            notes::add_note_with_pin(&mut self.notes, text, false)
+        };
+        let Some(id) = id else {
             self.set_status("笔记内容为空", false);
             return false;
         };
@@ -598,7 +663,7 @@ impl CraftoolsApp {
         }
     }
 
-    /// 搜索框「+笔记」：把当前输入（去掉 `note:` 前缀）保存为普通笔记，保留搜索内容。
+    /// 搜索框「+笔记」：把当前输入（去掉 `note:` 前缀）保存为新笔记（默认置顶），保留搜索内容。
     pub(crate) fn save_query_as_note(&mut self) {
         let raw = self.query.trim().to_string();
         let text = raw
@@ -614,7 +679,7 @@ impl CraftoolsApp {
             self.set_status("该笔记已存在", true);
             return;
         }
-        self.create_quick_note_with(&text, false, false);
+        self.create_quick_note_with(&text, true, false);
     }
 
     /// 搜索框快捷保存：把当前输入（去掉 `note:` 前缀）保存为置顶笔记，不清空搜索。
@@ -643,15 +708,89 @@ impl CraftoolsApp {
         };
         match notes::save_notes(&self.notes) {
             Ok(()) => {
-                if !self.query.trim().is_empty() {
+                if !self.query.trim().is_empty() || self.category == Category::Notes {
                     self.run_search();
                 }
-                self.set_status(if pinned { "已置顶笔记" } else { "已取消置顶" }, true);
+                self.set_status(if pinned { "已置顶笔记" } else { "已解除固定" }, true);
                 true
             }
             Err(e) => {
                 // 写盘失败时恢复内存状态，避免与缓存文件不一致。
                 notes::toggle_note_pin(&mut self.notes, id);
+                self.set_status(format!("保存笔记失败: {e:#}"), false);
+                false
+            }
+        }
+    }
+
+    /// 在搜索结果面板内直接打开指定笔记的内嵌编辑器（不再跳转设置页）。
+    pub(crate) fn open_note_editor(&mut self, id: u64) {
+        let Some(note) = self.notes.iter().find(|n| n.id == id) else {
+            return;
+        };
+        self.note_inline_editor = Some(NoteInlineEditor {
+            id,
+            text: note.text.clone(),
+            description: note.description.clone(),
+            focus_text: true,
+        });
+        self.view = View::Launcher;
+        self.focus_search = false;
+        self.list_mode = false;
+        self.preview_open = false;
+    }
+
+    /// 提交搜索面板内嵌的笔记编辑；正文为空或写盘失败时保留编辑器与输入内容。
+    pub(crate) fn commit_inline_note_editor(&mut self) -> bool {
+        let Some(editor) = self.note_inline_editor.take() else {
+            return false;
+        };
+        if editor.text.trim().is_empty() {
+            self.note_inline_editor = Some(editor);
+            self.set_status("笔记内容不能为空", false);
+            return false;
+        }
+        if self.update_note(editor.id, &editor.text, &editor.description) {
+            self.focus_search = true;
+            self.list_mode = false;
+            true
+        } else {
+            self.note_inline_editor = Some(editor);
+            false
+        }
+    }
+
+    /// 取消内嵌笔记编辑并回到搜索结果输入状态。
+    pub(crate) fn cancel_note_editor(&mut self) {
+        self.note_inline_editor = None;
+        self.focus_search = true;
+        self.list_mode = false;
+    }
+
+    /// 更新指定笔记的正文与详细描述并写盘；失败时恢复旧内容，保持内存与缓存一致。
+    pub(crate) fn update_note(&mut self, id: u64, text: &str, description: &str) -> bool {
+        if text.trim().is_empty() {
+            self.set_status("笔记内容不能为空", false);
+            return false;
+        }
+        let Some((old_text, old_desc)) =
+            notes::update_note_content(&mut self.notes, id, text, description)
+        else {
+            return false;
+        };
+        match notes::save_notes(&self.notes) {
+            Ok(()) => {
+                if !self.query.trim().is_empty() || self.category == Category::Notes {
+                    self.run_search();
+                }
+                if !self.query.trim().is_empty() {
+                    self.scroll_to_selected = false;
+                }
+                self.set_status("已更新笔记", true);
+                true
+            }
+            Err(e) => {
+                let _ = notes::update_note_content(&mut self.notes, id, &old_text, &old_desc);
                 self.set_status(format!("保存笔记失败: {e:#}"), false);
                 false
             }
@@ -665,7 +804,7 @@ impl CraftoolsApp {
         }
         match notes::save_notes(&self.notes) {
             Ok(()) => {
-                if !self.query.trim().is_empty() {
+                if !self.query.trim().is_empty() || self.category == Category::Notes {
                     self.run_search();
                 }
                 self.set_status("已删除快捷笔记", true);
@@ -1152,6 +1291,21 @@ impl CraftoolsApp {
     }
 
     pub(crate) fn handle_launcher_keys(&mut self, ctx: &egui::Context) {
+        if self.note_inline_editor.is_some() {
+            // 笔记内嵌编辑期间键盘输入完全交给编辑框：仅响应 Ctrl+Enter 保存与 Esc 取消，
+            // 不触发结果导航、打开或隐藏窗口。
+            let (save, cancel) = ctx.input_mut(|i| {
+                let save = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
+                let cancel = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                (save, cancel)
+            });
+            if save {
+                let _ = self.commit_inline_note_editor();
+            } else if cancel {
+                self.cancel_note_editor();
+            }
+            return;
+        }
         let search_id = egui::Id::new(SEARCH_INPUT_ID);
         let input_focused = ctx.memory(|m| m.has_focus(search_id));
         // 中文 IME 组合期间：空格用于选词、回车用于上屏，绝不能被启动器当作快捷键消费。
@@ -1546,6 +1700,41 @@ pub(crate) fn setup_fonts(ctx: &egui::Context) {
         None => {
             craftools_core::log_warn!("未找到可用的系统 CJK 字体，中文可能显示为方块");
         }
+    }
+}
+
+/// 悬停进入新行需停留的防抖时长（秒）。
+pub(crate) const RESULT_HOVER_DWELL_SECS: f64 = 0.045;
+/// 指针离开结果区域后延迟清除悬停的时长（秒）。
+pub(crate) const RESULT_HOVER_LEAVE_SECS: f64 = 0.09;
+
+/// 结果列表悬停防抖状态推进（纯函数，方便单测）：
+/// 同一行需连续命中 `DWELL` 秒才成为视觉悬停行；离开后延迟 `LEAVE` 秒清除，
+/// 快速上下滑动时不会逐行触发扩张底色与操作按钮抖动。
+pub(crate) fn step_result_hover(
+    debounced: &mut Option<usize>,
+    pending: &mut Option<usize>,
+    pending_since: &mut f64,
+    raw: Option<usize>,
+    now: f64,
+) {
+    if raw == *debounced {
+        *pending = None;
+        return;
+    }
+    if *pending == raw {
+        let delay = if raw.is_some() {
+            RESULT_HOVER_DWELL_SECS
+        } else {
+            RESULT_HOVER_LEAVE_SECS
+        };
+        if now - *pending_since >= delay {
+            *debounced = raw;
+            *pending = None;
+        }
+    } else {
+        *pending = raw;
+        *pending_since = now;
     }
 }
 

@@ -8,9 +8,92 @@ use craftools_core::Bookmark;
 use crate::notes::{self, Note};
 use craftools_icons::Icon;
 use craftools_index::{SearchEngine, SearchResult};
+use windows::core::PCWSTR;
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHCreateItemInKnownFolder,
+    KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+};
 
 use crate::theme::{self, Palette};
 use crate::util;
+
+/// 打包应用（UWP/MSIX）在 `AppEntry::path` 中的前缀，后面紧跟 AUMID（`包族名!AppId`）。
+pub const AUMID_PREFIX: &str = "aumid:";
+
+/// 从应用条目路径中取出打包应用 AUMID；普通快捷方式/可执行文件返回 None。
+pub fn aumid_from_path(path: &Path) -> Option<&str> {
+    path.to_str().and_then(|s| s.strip_prefix(AUMID_PREFIX))
+}
+
+/// 是否为打包应用 AUMID（`Family_hash!AppId`），用于过滤 AppsFolder 里的 Win32 条目。
+fn is_packaged_aumid(aumid: &str) -> bool {
+    let mut parts = aumid.splitn(2, '!');
+    let Some(family) = parts.next() else {
+        return false;
+    };
+    let Some(app_id) = parts.next() else {
+        return false;
+    };
+    !family.is_empty()
+        && family.contains('_')
+        && !app_id.is_empty()
+        && !aumid.contains(['\\', '/'])
+        && !aumid.starts_with('{')
+}
+
+/// 常见系统打包应用的中英文别名，确保中文系统下用英文（如 sticky / terminal）也能搜到。
+fn app_keywords_for_aumid(aumid: &str) -> String {
+    let family = aumid
+        .split('!')
+        .next()
+        .unwrap_or(aumid)
+        .to_ascii_lowercase();
+    let keywords = if family.starts_with("microsoft.microsoftstickynotes_") {
+        "Sticky Notes sticky notes 便笺 便笺本 便签 便签纸 随手记"
+    } else if family.starts_with("microsoft.windowsterminal") {
+        "Windows Terminal terminal wt 终端 终端机 命令行 命令提示符"
+    } else if family.starts_with("microsoft.windowscalculator_") {
+        "Calculator calc 计算器"
+    } else if family.starts_with("microsoft.windowsnotepad_") {
+        "Notepad 记事本"
+    } else if family.starts_with("microsoft.paint_") || family.starts_with("microsoft.windowsmspaint") {
+        "Paint mspaint 画图 画图板"
+    } else if family.starts_with("microsoft.windows.photos_") {
+        "Photos 照片 相册"
+    } else if family.starts_with("microsoft.windowstore_") || family.starts_with("microsoft.windowsstore_") {
+        "Microsoft Store Store 应用商店 商店"
+    } else if family.starts_with("microsoft.windowscamera_") {
+        "Camera 相机"
+    } else if family.starts_with("microsoft.windowssoundrecorder_") {
+        "Sound Recorder 录音机 录音"
+    } else if family.starts_with("microsoft.windowsalarms_") || family.starts_with("microsoft.windowsclock_") {
+        "Clock alarms 时钟 闹钟"
+    } else if family.starts_with("microsoft.screensketch_") {
+        "Snipping Tool snip 截图工具 截图"
+    } else if family.starts_with("microsoft.zunemusic_") {
+        "Media Player 媒体播放器 播放器"
+    } else if family.starts_with("microsoft.zunevideo_") {
+        "Movies TV 电影和电视 电影"
+    } else if family.starts_with("windows.immersivecontrolpanel_")
+        || family.starts_with("microsoft.windowsimmersivecontrolpanel_")
+    {
+        "Settings 设置"
+    } else {
+        ""
+    };
+    keywords.to_string()
+}
+
+/// 执行别名对应的小写文件名特例（AppsFolder 枚举失败时仍可按英文/中文别名搜索）。
+fn app_keywords_for_alias(stem: &str) -> String {
+    match stem.to_ascii_lowercase().as_str() {
+        "wt" => "Windows Terminal terminal 终端 命令行".to_string(),
+        _ => String::new(),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemKind {
@@ -227,19 +310,31 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
-/// 开始菜单应用条目（.lnk / .url）。
+/// 开始菜单应用条目（.lnk / .url / WindowsApps 别名 / AppsFolder 打包应用）。
 #[derive(Clone, Debug)]
 pub struct AppEntry {
     pub name: String,
+    /// 普通应用为快捷方式/别名/可执行文件路径；打包应用为 `aumid:<AUMID>`。
     pub path: PathBuf,
     pub group: String,
+    /// 搜索别名（中英文同义词、旧称或执行别名），不直接展示。
+    pub keywords: String,
 }
 
-/// 扫描开始菜单快捷方式与 Windows Store 应用执行别名作为应用搜索源。
+impl AppEntry {
+    fn matches(&self, needle: &str) -> bool {
+        contains_case_insensitive(&self.name, needle)
+            || contains_case_insensitive(&self.keywords, needle)
+    }
+}
+
+/// 扫描开始菜单快捷方式、Windows Store 执行别名与 AppsFolder 打包应用作为应用搜索源。
 ///
-/// 仅扫描开始菜单会漏掉 Microsoft Store 打包应用（如 Claude Desktop）：它们不创建
-/// `.lnk`，而是在 `%LOCALAPPDATA%\Microsoft\WindowsApps` 下以 exe 执行别名暴露。
-/// 这些别名通过 `ShellExecuteW` 可直接启动对应打包应用，因此作为 `App` 条目收录。
+/// 仅扫描开始菜单会漏掉 Microsoft Store / UWP 打包应用（如便笺、Windows Terminal）：
+/// 它们不创建 `.lnk`，部分也没有 exe 执行别名；用 Shell 的 `AppsFolder`（开始菜单
+/// 全部应用视图）枚举可得到系统本地化名称与 AUMID，从而支持按「便笺 / 终端」及英文
+/// 别名搜索。AppsFolder 中与 WindowsApps 执行别名指向同一包族的条目会合并，避免出现
+/// “Wt”和“终端”两个重复结果。
 pub fn load_app_entries() -> Vec<AppEntry> {
     let mut dirs = Vec::new();
     if let Ok(appdata) = std::env::var("APPDATA") {
@@ -252,13 +347,69 @@ pub fn load_app_entries() -> Vec<AppEntry> {
     for root in dirs {
         collect_apps(&root, None, &mut out, 0);
     }
+    let mut aliases = Vec::new();
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let alias_dir = PathBuf::from(local).join("Microsoft/WindowsApps");
-        collect_app_execution_aliases(&alias_dir, &mut out);
+        collect_app_execution_aliases(&alias_dir, &mut aliases);
     }
-    out.sort_by_key(|a| a.name.to_lowercase());
+    let mut packaged = Vec::new();
+    collect_packaged_apps(&mut packaged);
+    merge_mirrored_aliases(&mut aliases, &mut packaged);
+    out.extend(aliases);
+    out.extend(packaged);
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| {
+                let pa = aumid_from_path(&a.path).is_some();
+                let pb = aumid_from_path(&b.path).is_some();
+                pb.cmp(&pa)
+            })
+    });
     out.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
     out
+}
+
+/// 如果 WindowsApps 执行别名在某个已收录打包应用的包族镜像目录中存在同名文件，
+/// 说明两者是同一应用：把别名显示名/关键词并入打包应用后移除别名条目。
+fn merge_mirrored_aliases(aliases: &mut Vec<AppEntry>, packaged: &mut [AppEntry]) {
+    if aliases.is_empty() || packaged.is_empty() {
+        return;
+    }
+    aliases.retain(|alias| {
+        let Some(file_name) = alias.path.file_name() else {
+            return true;
+        };
+        let Some(parent) = alias.path.parent() else {
+            return true;
+        };
+        let Some(target) = packaged.iter_mut().find(|app| {
+            let Some(aumid) = aumid_from_path(&app.path) else {
+                return false;
+            };
+            let Some(family) = aumid.split('!').next() else {
+                return false;
+            };
+            parent.join(family).join(file_name).is_file()
+        }) else {
+            return true;
+        };
+        for token in alias
+            .keywords
+            .split_whitespace()
+            .chain(std::iter::once(alias.name.as_str()))
+        {
+            if token.is_empty() || contains_case_insensitive(&target.keywords, token) {
+                continue;
+            }
+            if !target.keywords.is_empty() {
+                target.keywords.push(' ');
+            }
+            target.keywords.push_str(token);
+        }
+        false
+    });
 }
 
 /// 收集 WindowsApps 目录下的执行别名（`.exe` 符号链接/占位文件），
@@ -293,8 +444,72 @@ fn collect_app_execution_aliases(dir: &Path, out: &mut Vec<AppEntry>) {
             name,
             path,
             group: "Windows 应用".to_string(),
+            keywords: app_keywords_for_alias(&stem),
         });
     }
+}
+
+/// 枚举 Shell `AppsFolder` 中的打包应用（UWP/MSIX），本地化名称 + AUMID。
+/// 失败时只记录 WARN，不影响开始菜单与执行别名扫描结果。
+fn collect_packaged_apps(out: &mut Vec<AppEntry>) {
+    match collect_apps_folder_items() {
+        Ok(items) => out.extend(items),
+        Err(e) => {
+            craftools_core::logging::write("WARN", &format!("apps folder enumeration failed: {e}"));
+        }
+    }
+}
+
+fn collect_apps_folder_items() -> windows::core::Result<Vec<AppEntry>> {
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = init.is_ok();
+        let result = collect_apps_folder_inner();
+        if need_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+unsafe fn collect_apps_folder_inner() -> windows::core::Result<Vec<AppEntry>> {
+    let folder: IShellItem =
+        SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, PCWSTR::null())?;
+    let enumerator: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+    let mut out = Vec::new();
+    loop {
+        let mut items: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        if enumerator.Next(&mut items, Some(&mut fetched)).is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = items[0].take() else {
+            continue;
+        };
+        let name = shell_item_display_name(&item, SIGDN_NORMALDISPLAY).unwrap_or_default();
+        let aumid =
+            shell_item_display_name(&item, SIGDN_PARENTRELATIVEPARSING).unwrap_or_default();
+        if name.trim().is_empty() || !is_packaged_aumid(&aumid) {
+            continue;
+        }
+        out.push(AppEntry {
+            name: name.trim().to_string(),
+            path: PathBuf::from(format!("{AUMID_PREFIX}{aumid}")),
+            group: "Windows 应用".to_string(),
+            keywords: app_keywords_for_aumid(&aumid),
+        });
+    }
+    Ok(out)
+}
+
+unsafe fn shell_item_display_name(item: &IShellItem, sigdn: SIGDN) -> Option<String> {
+    let raw = item.GetDisplayName(sigdn).ok()?;
+    if raw.0.is_null() {
+        return None;
+    }
+    let text = raw.to_string().ok();
+    CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
+    text
 }
 
 /// `claude-desktop-msstore` → `Claude Desktop`；去掉 `-msstore` 后缀并把分隔符转空格。
@@ -348,6 +563,7 @@ fn collect_apps(dir: &Path, group: Option<&str>, out: &mut Vec<AppEntry>, depth:
                         name,
                         path,
                         group: group.unwrap_or("开始菜单").to_string(),
+                        keywords: String::new(),
                     });
                 }
             }
@@ -449,7 +665,8 @@ pub fn query_items(
     limit: usize,
 ) -> Vec<LauncherItem> {
     let q = query.trim();
-    if q.is_empty() {
+    // 点击「笔记」分类时即使搜索框为空也展示全部笔记（置顶优先）；其他分类空查询不展示。
+    if q.is_empty() && category != Category::Notes {
         return Vec::new();
     }
     let lower = q.to_ascii_lowercase();
@@ -540,7 +757,7 @@ pub fn query_items(
         || (prefix_mode.is_none() && matches!(category, Category::All | Category::Apps))
     {
         for app in apps {
-            if needle.is_empty() || contains_case_insensitive(&app.name, needle) {
+            if needle.is_empty() || app.matches(needle) {
                 items.push(LauncherItem {
                     kind: ItemKind::App,
                     name: app.name.clone(),
@@ -598,21 +815,25 @@ pub fn query_items(
         }
     }
 
-    // 快捷笔记：`note:` 前缀搜索/新建；普通搜索与「全部 / 笔记」分类匹配正文，
-    // 置顶笔记不要求命中关键词，始终排在最顶部。
+    // 快捷笔记：`note:` 前缀搜索/新建；「笔记」分类空查询列出全部笔记（置顶在前）。
+    // 普通搜索与「全部 / 笔记」分类只展示匹配关键词的笔记；置顶笔记仅固定为搜索框下方
+    // 标签，不再无条件插入搜索结果首项，避免搜索文件时被无关笔记占用并默认选中。
     if prefix_mode == Some("note:")
         || (prefix_mode.is_none() && matches!(category, Category::All | Category::Notes))
     {
+        let listing_all_notes =
+            prefix_mode.is_none() && category == Category::Notes && needle.is_empty();
         for note in notes {
-            let matched = prefix_mode == Some("note:") && needle.is_empty()
+            let matched = (prefix_mode == Some("note:") && needle.is_empty())
                 || notes::note_matches(note, needle);
-            let visible = note.pinned || matched && (prefix_mode == Some("note:") || !needle.is_empty());
+            let visible = listing_all_notes
+                || (matched && (prefix_mode == Some("note:") || !needle.is_empty()));
             if visible {
                 let tag = if note.pinned { "置顶笔记" } else { "快捷笔记" };
                 items.push(LauncherItem {
                     kind: ItemKind::Note,
                     name: notes::note_summary(note, 42),
-                    detail: format!("{tag} · {} · Enter 复制", note.text.replace('\n', " ")),
+                    detail: format!("{tag} · {} · Enter 复制", notes::note_detail(note)),
                     path: PathBuf::new(),
                     is_dir: false,
                     size: 0,
@@ -753,6 +974,7 @@ mod tests {
             name: "Claude Desktop".into(),
             path: PathBuf::from("C:/fake/Claude.exe"),
             group: "Windows 应用".into(),
+            keywords: String::new(),
         }];
         let p = Palette::dark();
         let all = query_items("claude", Category::All, None, &apps, &[], &[], &p, 50);
@@ -790,8 +1012,8 @@ mod tests {
     fn quick_notes_are_searchable_and_filtered_by_notes_category() {
         let p = Palette::dark();
         let notes = vec![
-            Note { id: 2, text: "下午三点开会".into(), created_at: 200, pinned: false },
-            Note { id: 1, text: "Release checklist".into(), created_at: 100, pinned: false },
+            Note { id: 2, text: "下午三点开会".into(), created_at: 200, pinned: false, pin_explicit: true, description: String::new() },
+            Note { id: 1, text: "Release checklist".into(), created_at: 100, pinned: false, pin_explicit: true, description: String::new() },
         ];
         let all = query_items("开会", Category::All, None, &[], &[], &notes, &p, 50);
         assert!(all.iter().any(|i| i.kind == ItemKind::Note && i.name.contains("下午三点开会")));
@@ -810,6 +1032,7 @@ mod tests {
             text: "买牛奶".into(),
             created_at: 100,
             pinned: false,
+            pin_explicit: true, description: String::new(),
         }];
         let list = query_items("note:", Category::All, None, &[], &[], &notes, &p, 50);
         assert_eq!(list.len(), 1);
@@ -822,20 +1045,80 @@ mod tests {
     }
 
     #[test]
-    fn pinned_note_stays_at_top_of_results_even_when_keyword_does_not_match() {
+    fn pinned_note_is_not_injected_into_unrelated_search_results_but_matching_note_is_found() {
         let p = Palette::dark();
         let notes = vec![
-            Note { id: 2, text: "普通会议记录".into(), created_at: 200, pinned: false },
-            Note { id: 1, text: "置顶口令".into(), created_at: 100, pinned: true },
+            Note { id: 2, text: "普通会议记录".into(), created_at: 200, pinned: false, pin_explicit: true, description: String::new() },
+            Note { id: 1, text: "置顶口令".into(), created_at: 100, pinned: true, pin_explicit: true, description: String::new() },
         ];
+        // 搜索「会议」只应命中匹配的普通笔记，置顶但无关的笔记不得占据结果首项。
         let all = query_items("会议", Category::All, None, &[], &[], &notes, &p, 50);
-        assert_eq!(all.first().map(|i| i.kind), Some(ItemKind::Note));
-        assert_eq!(all.first().and_then(|i| i.clipboard_text.as_deref()), Some("置顶口令"));
-        assert!(all.first().is_some_and(|i| i.pinned));
-        let notes_only = query_items("claude", Category::Notes, None, &[], &[], &notes, &p, 50);
-        assert_eq!(notes_only.len(), 1);
-        assert!(notes_only[0].pinned);
-        assert!(query_items("claude", Category::Files, None, &[], &[], &notes, &p, 50).is_empty());
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].clipboard_text.as_deref(), Some("普通会议记录"));
+        assert!(!all[0].pinned);
+        // 「全部」与「笔记」分类搜索无关关键词时，不再强行显示未命中的置顶笔记。
+        let all_pdf = query_items("pdf", Category::All, None, &[], &[], &notes, &p, 50);
+        assert!(all_pdf.is_empty(), "unrelated pinned note must not hijack search: {all_pdf:?}");
+        let notes_pdf = query_items("pdf", Category::Notes, None, &[], &[], &notes, &p, 50);
+        assert!(notes_pdf.is_empty());
+        // 命中关键词时置顶笔记仍正常出现并排在前面。
+        let matched = query_items("口令", Category::All, None, &[], &[], &notes, &p, 50);
+        assert_eq!(matched.len(), 1);
+        assert!(matched[0].pinned);
+        // 空查询的「笔记」分类仍列出全部笔记且置顶在前。
+        let listed = query_items("", Category::Notes, None, &[], &[], &notes, &p, 50);
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].pinned);
+        assert!(query_items("pdf", Category::Files, None, &[], &[], &notes, &p, 50).is_empty());
+    }
+
+    #[test]
+    fn localized_packaged_apps_match_english_and_chinese_aliases() {
+        let sticky_id = "Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App";
+        let terminal_id = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+        let apps = vec![
+            AppEntry {
+                name: "便笺".into(),
+                path: PathBuf::from(format!("{AUMID_PREFIX}{sticky_id}")),
+                group: "Windows 应用".into(),
+                keywords: app_keywords_for_aumid(sticky_id),
+            },
+            AppEntry {
+                name: "终端".into(),
+                path: PathBuf::from(format!("{AUMID_PREFIX}{terminal_id}")),
+                group: "Windows 应用".into(),
+                keywords: app_keywords_for_aumid(terminal_id),
+            },
+        ];
+        let p = Palette::dark();
+        for query in ["sticky", "Sticky Notes", "便笺", "便签"] {
+            let items = query_items(query, Category::Apps, None, &apps, &[], &[], &p, 50);
+            assert!(
+                items.iter().any(|i| i.name == "便笺" && i.kind == ItemKind::App),
+                "query {query:?} should find 便笺: {items:?}"
+            );
+        }
+        for query in ["terminal", "Windows Terminal", "wt", "终端"] {
+            let items = query_items(query, Category::Apps, None, &apps, &[], &[], &p, 50);
+            assert!(
+                items.iter().any(|i| i.name == "终端" && i.kind == ItemKind::App),
+                "query {query:?} should find 终端: {items:?}"
+            );
+        }
+        assert!(items_path_is_aumid(&apps[1]));
+    }
+
+    fn items_path_is_aumid(app: &AppEntry) -> bool {
+        aumid_from_path(&app.path) == Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+    }
+
+    #[test]
+    fn apps_folder_filter_accepts_packaged_aumids_and_drops_win32_entries() {
+        assert!(is_packaged_aumid("Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App"));
+        assert!(is_packaged_aumid("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"));
+        assert!(!is_packaged_aumid("{6D809377-6AF0-444B-8957-A3773F02200E}\\Microsoft\\Edge\\msedge.exe"));
+        assert!(!is_packaged_aumid("Microsoft.AutoGenerated.{1234}"));
+        assert!(!is_packaged_aumid("C:\\Windows\\notepad.exe"));
     }
 
     #[test]
@@ -845,11 +1128,34 @@ mod tests {
             name: "Claude Desktop".into(),
             path: PathBuf::from("C:/fake/Claude.exe"),
             group: "Windows 应用".into(),
+            keywords: String::new(),
         }];
-        let notes = vec![Note { id: 1, text: "Claude 笔记".into(), created_at: 1, pinned: true }];
+        let notes = vec![Note {
+            id: 1,
+            text: "Claude 笔记".into(),
+            created_at: 1,
+            pinned: true,
+            pin_explicit: true, description: String::new(),
+        }];
         let items = query_items("app:", Category::All, None, &apps, &[], &notes, &p, 50);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, ItemKind::App);
+    }
+
+    #[test]
+    fn notes_category_with_empty_query_lists_all_notes_with_pinned_first() {
+        let p = Palette::dark();
+        let notes = vec![
+            Note { id: 2, text: "普通笔记".into(), created_at: 200, pinned: false, pin_explicit: true, description: String::new() },
+            Note { id: 1, text: "固定笔记".into(), created_at: 100, pinned: true, pin_explicit: true, description: String::new() },
+        ];
+        let listed = query_items("", Category::Notes, None, &[], &[], &notes, &p, 50);
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].pinned, "pinned note should be listed first");
+        assert_eq!(listed[0].clipboard_text.as_deref(), Some("固定笔记"));
+        assert!(!listed[1].pinned);
+        assert!(query_items("", Category::All, None, &[], &[], &notes, &p, 50).is_empty());
+        assert!(query_items("", Category::Files, None, &[], &[], &notes, &p, 50).is_empty());
     }
 
 }

@@ -1,7 +1,7 @@
 //! Windows 平台辅助：ShellExecute 打开、资源管理器定位、剪贴板文本、本地时间转换。
 
-use anyhow::{anyhow, bail, Result};
-use std::path::Path;
+use anyhow::{anyhow, bail, Context, Result};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -37,7 +37,13 @@ use windows::core::w;
 /// 剪贴板 Unicode 文本格式（windows crate 未导出该常量）。
 const CF_UNICODETEXT: u32 = 13;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::{
+    ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW, AO_NONE,
+};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -495,6 +501,45 @@ pub fn shell_open(path: &Path) -> Result<()> {
             bail!("ShellExecuteW 打开失败（返回码 {code}）");
         }
     }
+}
+
+/// 启动打包应用（UWP/MSIX）：优先用 `IApplicationActivationManager` 按 AUMID 激活，
+/// 失败时回退 `explorer.exe shell:AppsFolder\<AUMID>`。调用线程无需预先初始化 COM。
+pub fn activate_aumid(aumid: &str) -> Result<()> {
+    let wide = to_wide(aumid);
+    let empty_args = to_wide("");
+    let com_result = unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+        let result = (|| -> Result<()> {
+            let manager: IApplicationActivationManager =
+                CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
+                    .context("创建 ApplicationActivationManager 失败")?;
+            manager
+                .ActivateApplication(
+                    PCWSTR(wide.as_ptr()),
+                    PCWSTR(empty_args.as_ptr()),
+                    AO_NONE,
+                )
+                .context("ActivateApplication 失败")?;
+            Ok(())
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        result
+    };
+    if com_result.is_ok() {
+        return Ok(());
+    }
+    let explorer = std::env::var("WINDIR")
+        .map(|w| PathBuf::from(w).join("explorer.exe"))
+        .unwrap_or_else(|_| PathBuf::from("explorer.exe"));
+    std::process::Command::new(explorer)
+        .arg(format!("shell:AppsFolder\\{aumid}"))
+        .spawn()
+        .context("启动资源管理器打开应用失败")?;
+    Ok(())
 }
 
 /// 用系统默认浏览器打开 URL。

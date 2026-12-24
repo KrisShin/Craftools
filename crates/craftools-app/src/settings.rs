@@ -58,11 +58,19 @@ pub(crate) struct SettingsState {
     pub update: UpdateUi,
     pub awake_mode: AwakeMode,
     pub awake_minutes: Option<u32>,
+    /// 新增托盘保持唤醒选项的「天 / 小时 / 分」输入缓冲。
+    pub awake_new_days: String,
+    pub awake_new_hours: String,
+    pub awake_new_mins: String,
     pub bookmarks: Vec<(String, String)>,
     pub new_bm_name: String,
     pub new_bm_url: String,
     pub import_pack_id: String,
     pub import_pack_path: String,
+    /// 正在编辑的笔记 id（None 表示未展开编辑器）。
+    pub note_edit_id: Option<u64>,
+    pub note_edit_text: String,
+    pub note_edit_desc: String,
 }
 
 impl Default for SettingsState {
@@ -76,11 +84,17 @@ impl Default for SettingsState {
             update: UpdateUi::Idle,
             awake_mode: AwakeMode::SystemAndDisplay,
             awake_minutes: None,
+            awake_new_days: String::new(),
+            awake_new_hours: String::new(),
+            awake_new_mins: String::new(),
             bookmarks: Vec::new(),
             new_bm_name: String::new(),
             new_bm_url: String::new(),
             import_pack_id: String::new(),
             import_pack_path: String::new(),
+            note_edit_id: None,
+            note_edit_text: String::new(),
+            note_edit_desc: String::new(),
         }
     }
 }
@@ -668,7 +682,7 @@ fn ui_launcher_settings(
         card_header(ui, &mut app.icons, Icon::Doc, "快捷笔记（note:）", p);
         ui.label(
             egui::RichText::new(
-                "在启动器输入 note:内容 回车即可新建笔记；点击搜索框右侧图钉可将当前输入保存为置顶笔记。置顶笔记常显在搜索结果顶部；笔记缓存在应用数据 notes.json。",
+                "在启动器输入 note:内容 回车或点击「+笔记」即可新建笔记（新建默认置顶，固定为搜索框下方标签）；点击搜索框右侧图钉可显式置顶当前输入。点击笔记右侧的文字图标或搜索结果行的「编辑」按钮，会直接在搜索面板内编辑正文与详细内容（描述支持多行，参与搜索匹配；Ctrl+Enter 保存、Esc 取消）。点击固定标签可解除固定；「笔记」分类会列出全部笔记（固定优先）。笔记缓存在应用数据 notes.json。",
             )
             .size(11.5)
             .color(p.text_muted),
@@ -683,14 +697,19 @@ fn ui_launcher_settings(
         }
         let mut delete_id: Option<u64> = None;
         let mut toggle_pin_id: Option<u64> = None;
+        let mut edit_note: Option<u64> = None;
+        let mut save_note: Option<(u64, String, String)> = None;
+        let edit_id = app.settings.note_edit_id;
         for i in 0..app.notes.len() {
-            let (id, summary, detail, pinned) = {
+            let (id, summary, detail, pinned, editing, has_desc) = {
                 let n = &app.notes[i];
                 (
                     n.id,
                     crate::notes::note_summary(n, 48),
-                    n.text.replace('\n', " "),
+                    crate::notes::note_detail(n),
                     n.pinned,
+                    edit_id == Some(n.id),
+                    !n.description.is_empty(),
                 )
             };
             theme::centered_row(ui, 28.0, |ui| {
@@ -709,14 +728,106 @@ fn ui_launcher_settings(
                     {
                         delete_id = Some(id);
                     }
-                    let tip = if pinned { "取消置顶" } else { "置顶笔记" };
+                    let tip = if pinned { "解除固定" } else { "置顶笔记" };
                     if theme::icon_button(ui, &mut app.icons, Icon::Pin, 12.0, p, tip).clicked() {
                         toggle_pin_id = Some(id);
                     }
+                    let edit_tip = if has_desc { "编辑笔记" } else { "编辑笔记/添加描述" };
+                    if theme::icon_button(ui, &mut app.icons, Icon::Text, 12.0, p, edit_tip)
+                        .clicked()
+                    {
+                        edit_note = Some(id);
+                    }
                 });
             });
+            if editing {
+                let mut text_buf = std::mem::take(&mut app.settings.note_edit_text);
+                let mut desc_buf = std::mem::take(&mut app.settings.note_edit_desc);
+                let mut save = false;
+                let mut cancel = false;
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    theme::glass_text_edit(
+                        ui,
+                        p,
+                        &format!("note_edit_text_{id}"),
+                        &mut text_buf,
+                        "笔记正文（必填）",
+                        (ui.available_width() - 24.0).max(160.0),
+                        2,
+                    );
+                    ui.add_space(4.0);
+                    theme::glass_text_edit(
+                        ui,
+                        p,
+                        &format!("note_edit_desc_{id}"),
+                        &mut desc_buf,
+                        "详细描述（可选，支持多行）",
+                        (ui.available_width() - 24.0).max(160.0),
+                        3,
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let can_save = !text_buf.trim().is_empty();
+                        if theme::accent_button(ui, &mut app.icons, Icon::Save, "保存笔记", p, can_save)
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                        if theme::text_button(ui, "取消", p, ButtonKind::Ghost).clicked() {
+                            cancel = true;
+                        }
+                        if !can_save {
+                            ui.label(
+                                egui::RichText::new("正文不能为空").size(11.0).color(p.danger),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                if save {
+                    save_note = Some((id, text_buf, desc_buf));
+                } else if cancel {
+                    app.settings.note_edit_id = None;
+                    app.settings.note_edit_text.clear();
+                    app.settings.note_edit_desc.clear();
+                } else {
+                    app.settings.note_edit_text = text_buf;
+                    app.settings.note_edit_desc = desc_buf;
+                }
+            }
+        }
+        if let Some(id) = edit_note {
+            let current = app
+                .notes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| (n.text.clone(), n.description.clone()))
+                .unwrap_or_default();
+            if edit_id == Some(id) {
+                app.settings.note_edit_id = None;
+                app.settings.note_edit_text.clear();
+                app.settings.note_edit_desc.clear();
+            } else {
+                app.settings.note_edit_id = Some(id);
+                app.settings.note_edit_text = current.0;
+                app.settings.note_edit_desc = current.1;
+            }
+        }
+        if let Some((id, text, desc)) = save_note {
+            if app.update_note(id, &text, &desc) {
+                app.settings.note_edit_id = None;
+                app.settings.note_edit_text.clear();
+                app.settings.note_edit_desc.clear();
+            }
         }
         if let Some(id) = delete_id {
+            if app.settings.note_edit_id == Some(id) {
+                app.settings.note_edit_id = None;
+                app.settings.note_edit_text.clear();
+                app.settings.note_edit_desc.clear();
+            }
             app.delete_quick_note(id);
         }
         if let Some(id) = toggle_pin_id {
