@@ -26,6 +26,7 @@ craftools-packs = { path = "../craftools-packs" }
 zip = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

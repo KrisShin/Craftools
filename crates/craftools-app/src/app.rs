@@ -1714,21 +1714,64 @@ pub fn build_engine(config: &AppConfig) -> anyhow::Result<Arc<SearchEngine>> {
     Ok(engine)
 }
 
+/// 将系统字体文件只读映射为 `'static` 字节切片：字体数据属于文件后备页，不计入任务管理器
+/// 的专用工作集；映射视图在进程生命周期内不解除（退出时系统自动回收）。`FontData::from_static`
+/// 让 epaint 走 `FontRef` 借用路径，避免 `FontData::from_owned` 再克隆一份 `FontVec`
+/// 造成字体内存翻倍（实测 msyh.ttc 约 18.8 MB → 原实现约 37.6 MB 私有常驻）。
+fn map_font_static(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+    unsafe {
+        let mapping = CreateFileMappingW(
+            HANDLE(file.as_raw_handle()),
+            None,
+            PAGE_READONLY,
+            0,
+            0,
+            windows::core::PCWSTR::null(),
+        )
+        .ok()?;
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+        let _ = CloseHandle(mapping);
+        if view.Value.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(view.Value as *const u8, len))
+    }
+}
+
+/// 优先使用只读文件映射；映射失败时回退为读取到内存并泄漏为 `'static`（仍只保留一份字节）。
+fn load_static_font(path: &std::path::Path) -> Option<&'static [u8]> {
+    if let Some(mapped) = map_font_static(path) {
+        return Some(mapped);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(Box::leak(bytes.into_boxed_slice()))
+}
+
 pub(crate) fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let candidates = ["msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc"];
     let mut loaded_name: Option<&str> = None;
     for name in candidates {
         let path = std::path::Path::new("C:\\Windows\\Fonts").join(name);
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Some(bytes) = load_static_font(&path) else {
             continue;
         };
-        if !looks_like_font(&bytes) {
+        if !looks_like_font(bytes) {
             continue;
         }
         fonts.font_data.insert(
             "cjk".to_owned(),
-            Arc::new(egui::FontData::from_owned(bytes)),
+            Arc::new(egui::FontData::from_static(bytes)),
         );
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             fonts
@@ -1795,4 +1838,64 @@ fn looks_like_font(bytes: &[u8]) -> bool {
         || tag == b"OTTO"
         || tag == b"true"
         || (bytes[0] == 0x00 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_font_is_mapped_readonly_as_static_slice() {
+        let path = std::path::Path::new("C:\\Windows\\Fonts\\msyh.ttc");
+        if !path.exists() {
+            return;
+        }
+        let len = std::fs::metadata(path).expect("font metadata").len() as usize;
+        let mapped = map_font_static(path).expect("mmap system font");
+        assert_eq!(mapped.len(), len);
+        assert!(looks_like_font(mapped), "mapped bytes must keep the font header");
+    }
+
+    #[test]
+    fn result_hover_switches_only_after_dwell_and_leave_is_delayed() {
+        let mut debounced: Option<usize> = None;
+        let mut pending: Option<usize> = None;
+        let mut since = 0.0f64;
+        // 快速扫过 0 → 1 → 2：任何一行都没停留足够久，不应切换视觉悬停。
+        step_result_hover(&mut debounced, &mut pending, &mut since, Some(0), 0.00);
+        step_result_hover(&mut debounced, &mut pending, &mut since, Some(1), 0.02);
+        step_result_hover(&mut debounced, &mut pending, &mut since, Some(2), 0.04);
+        assert_eq!(debounced, None);
+        assert_eq!(pending, Some(2));
+        // 在第 2 行停留满 45ms 后才生效。
+        step_result_hover(&mut debounced, &mut pending, &mut since, Some(2), 0.085);
+        assert_eq!(debounced, Some(2));
+        assert_eq!(pending, None);
+        // 离开瞬间不立即清除；短暂划过间隙又回到同一行时保持稳定。
+        step_result_hover(&mut debounced, &mut pending, &mut since, None, 0.10);
+        assert_eq!(debounced, Some(2));
+        step_result_hover(&mut debounced, &mut pending, &mut since, Some(2), 0.13);
+        assert_eq!(debounced, Some(2));
+        assert_eq!(pending, None);
+        // 真正离开超过 90ms 才清除。
+        step_result_hover(&mut debounced, &mut pending, &mut since, None, 0.20);
+        step_result_hover(&mut debounced, &mut pending, &mut since, None, 0.29);
+        assert_eq!(debounced, None);
+    }
+
+    #[test]
+    fn tray_duration_selection_falls_back_to_an_active_mode_when_config_is_off() {
+        assert_eq!(
+            resolve_awake_start_mode(AwakeMode::Off, AwakeMode::Off),
+            AwakeMode::SystemAndDisplay
+        );
+        assert_eq!(
+            resolve_awake_start_mode(AwakeMode::Off, AwakeMode::System),
+            AwakeMode::System
+        );
+        assert_eq!(
+            resolve_awake_start_mode(AwakeMode::System, AwakeMode::SystemAndDisplay),
+            AwakeMode::System
+        );
+    }
 }
