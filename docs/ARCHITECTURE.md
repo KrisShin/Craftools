@@ -226,21 +226,21 @@ pub fn rasterize(icon: Icon, size: u32) -> Option<Bitmap>; // resvg，无文本/
 1. `Alt+Space` → 热键线程 → 事件通道 → 主线程显示窗口并聚焦输入框。
 2. 每次文本变化调用 `engine.search(query, limit)`（已建索引部分即时返回）。
 3. 引擎内部：解析查询为词项/过滤条件 → 多线程扫描各 chunk 的热区（`name_meta`/`name_off` + 名字池）→ 命中后用冷区字段排序/过滤 → 重建完整路径 → 返回前 limit 条。
-4. 应用层合成结果：快捷算术表达式（`calc::evaluate`）置顶为首条计算结果；`note:` 前缀查询/保存快捷笔记（`%LOCALAPPDATA%\Craftools\notes.json` 原子持久化），普通查询与「笔记」分类匹配笔记正文；置顶笔记（`Note.pinned`）在 `note:` 以及「全部/笔记」分类中无条件加入并排在所有结果前，空查询时在空状态展示为可点击复制的胶囊，搜索框图钉按钮保存当前输入为置顶笔记；`app:`/`cmd:`/`bm:`/`note:` 前缀互斥过滤；结果图标经 `shell_icons`（`SHGetFileInfoW` + `GetIconInfo/GetDIBits`，文件优先真实路径再回退扩展名，Store 应用经 Appx 清单读取徽标资产）缓存为纹理，失败回退内置 SVG。
+4. 应用层合成结果：快捷算术表达式（`calc::evaluate`）置顶为首条计算结果；`note:` 前缀查询/保存快捷笔记（`%LOCALAPPDATA%\Craftools\notes.json` 原子持久化），普通查询与「笔记」分类匹配笔记正文与详细描述，新建笔记默认置顶；置顶笔记（`Note.pinned`）固定为搜索框下方的可点击复制胶囊，普通搜索仅在关键词匹配时进入候选（匹配时优先于普通笔记），不再无条件占用结果首项；`app:`/`cmd:`/`bm:`/`note:` 前缀互斥过滤；结果图标经 `shell_icons`（`SHGetFileInfoW` + `GetIconInfo/GetDIBits`，文件优先真实路径再回退扩展名，Store 应用经 Appx 清单读取徽标资产）缓存为纹理，失败回退内置 SVG。结果行悬停经 `step_result_hover` 防抖（停留 45ms 生效、离开 90ms 清除）后在固定行高矩形内以静态底色高亮（`rect_filled`，无动画、无外投影、不改变行矩形高度/位置）；笔记结果行「编辑」在搜索面板内展开正文+详细内容内嵌编辑器（`NoteInlineEditor`，紧凑布局，Ctrl+Enter 保存、Esc 取消，不跳转设置页）。
 5. 状态栏显示 `stats()`：已索引条目数、是否正在扫描、缓存大小。
 6. `Enter` 的打开/定位动作由 app 通过 `ShellExecuteW` / `explorer /select,` 完成；计算结果复制数值到剪贴板，笔记项复制正文或写入新笔记；隐藏窗口时按 `keep_last_results` 决定是否清空上一次查询与结果。
 
 ### 4.2 截图 / 贴图
 
 1. `F1` → 热键线程 → `craftools-capture::start_region_capture` → 独立线程截取虚拟桌面位图、显示全屏置顶浮层。
-2. 拖拽选区 → 工具条（矩形/圆形/箭头/自由画笔/文字、5 色、1–24 粗细滑动条+滚轮、撤销/Delete、复制/保存/贴图/录屏/OCR/取消）→ 标注完成后可点击选中并移动、拖动角手柄缩放（Alt 中心缩放、Shift 等比，文字不显示手柄）、改色/改粗细，编辑时随命中目标切换鼠标指针（对角缩放/十字箭头/文本光标），文字可再编辑并在提交或失焦后锁定 → 结果写入剪贴板（CF_DIB + PNG）并/或保存 PNG 到 save_dir；「录屏」经 `on_action(CaptureAction::Record(rect))` 复用当前选区进入录制倒计时；点击「复制」成功、「保存」成功或「取消」后均关闭截图面板，`OCR` 用选区无标注原图调用 `Windows.Media.Ocr` 并将文本复制到剪贴板（不可用时按钮不显示）。
+2. 拖拽选区 → 工具条（矩形/圆形/箭头/自由画笔/文字、5 色、1–24 粗细滑动条+滚轮、撤销/Delete、复制/保存/贴图/录屏/OCR/取消）→ 标注完成后可点击选中并移动、拖动角手柄缩放（Alt 中心缩放、Shift 等比，文字不显示手柄）、改色/改粗细，编辑时随命中目标切换鼠标指针（对角缩放/十字箭头/文本光标），文字可再编辑并在提交或失焦后锁定；矩形/椭圆/箭头/自由画笔由 `paint::Canvas` 的抗锯齿 SDF 直接合成到 BGRA 缓冲（`draw_annotation_aa`，浮层预览与导出共用），文字仍由 GDI 绘制；箭头三角形几何随标注线宽相对默认 4px 逻辑线宽等比缩放；批注工具下十字光标中心显示画笔预览圆（`paint_brush_cursor`，整圆面填充当前画笔颜色、半径对应线宽并按明暗作对比描边，悬停工具条/已有标注/手柄及文字工具时隐藏；粗细、颜色或工具变化时 `invalidate_brush_preview` 立即重绘，无需移动鼠标）；结果写入剪贴板（CF_DIB + PNG）并/或保存 PNG 到 save_dir；「录屏」经 `on_action(CaptureAction::Record(rect))` 复用当前选区进入录制倒计时；点击「复制」成功、「保存」成功或「取消」后均关闭截图面板，`OCR` 用选区无标注原图调用 `Windows.Media.Ocr` 并将文本复制到剪贴板（不可用时按钮不显示）。
 3. `F3`/贴图按钮 → 读取剪贴板图片 → 创建置顶贴图窗口（滚轮缩放，拖动移动，Esc/双击关闭，右键菜单）。
 
 ### 4.3 录屏
 
 1. `F9`（或截图工具条「录屏」）→ 未录制时先通过 `craftools-capture::start_region_select_for_record` 进入选区浮层（不展示标注工具，松手回传 `CaptureAction::Record(rect)`），随后 `craftools-app::record_ui::start_countdown` 创建分层叠加窗：选区外侧 4px 状态色边框（倒计时琥珀 / 录制红 / 暂停橙）、居中 3 秒倒计时（`Esc` 或右键取消）与悬浮控制条（停止/暂停继续/麦克风/系统声音/点击标记；无 waveIn 录音设备时隐藏麦克风按钮，WASAPI loopback 默认开启，无播放设备时置为不可用）。
 2. 倒计时结束经 `AppEvent::RecordCountdownDone` 回到主线程调用 `Recorder::start`（线程：GDI 采集帧 → 可选点击圆环叠加 → Media Foundation SinkWriter H.264 + 可选麦克风 PCM 与 WASAPI loopback 系统声音混音 AAC → MP4）；控制条与 `F9` 通过事件切换暂停/麦克风/系统声音/点击标记或停止保存，`AppEvent::RecordStopRequested` 结束录制后销毁叠加窗。
-3. 录制结束发送 `AppEvent::RecordingFinished`，成功时 `CraftoolsApp::open_record_manager` 探测媒体信息并加载首帧预览后进入「录屏管理」页面：左侧预览与文件操作，右侧导出设置（MP4/GIF 格式、起止裁剪滑杆、导出画质、GIF 帧率、排除音轨）；导出调用 `craftools-record::editor::export_recording` 在后台线程执行，经 `AppEvent::RecordExportFinished` 回到 UI 线程更新结果。
+3. 录制结束发送 `AppEvent::RecordingFinished`，成功时 `CraftoolsApp::open_record_manager` 探测媒体信息并加载首帧预览后进入设置「视频编辑」页面：单列预览 + 片段时间轴 + 导出设置（MP4/GIF 格式、导出画质、GIF 帧率、排除音轨）；支持系统文件对话框多选视频及「添加视频」追加片段，每个片段保存独立源裁剪范围 `[source_in, source_out]`——时间轴顶部点阵手柄拖动整段换序、片段两端手柄独立裁剪头尾、播放指针处「剪断」拆分为两段（同一源文件可多段），预览/缩略图按各段有效时长与源范围解析；导出调用 `craftools-record::editor::export_recording_segments`（按各段独立源范围裁剪后顺序拼接，`plan_clips` 保留跨段输出偏移与音轨同步；MP4 目标码率以源视频实际码率设上限）在后台线程执行，经 `AppEvent::RecordExportFinished` 回到 UI 线程更新结果。
 4. 录制期间托盘提示/状态变化与日志记录区域尺寸/音轨/麦克风/系统声音/点击标记；失败时通知 UI 并关闭叠加层。
 
 ### 4.4 组件包与更新
@@ -257,6 +257,11 @@ pub fn rasterize(icon: Icon, size: u32) -> Option<Bitmap>; // resvg，无文本/
 - 退出路径：`AppEvent::Quit` 先停录屏、保持唤醒与 `SearchEngine::shutdown_fast()`（停止后台线程并丢弃内存 delta，不再同步重扫大 chunk，避免界面线程阻塞数秒），再等待托盘线程完成图标移除/热键注销（最多 300ms）并直接退出进程；丢弃的增量由下次启动的目录 mtime 对账重新发现。`SearchEngine::shutdown()` 保留给 CLI 等需要落盘 delta 的调用方。
 - 窗口拖动：顶栏/品牌区/状态栏空白处的 egui 拖动感应触发 `winutil::begin_window_drag`，主循环每帧 `tick_window_drag` 按 `GetCursorPos` 增量 `SetWindowPos`，不进入系统模态移动循环；拖动期间保持即时重绘。
 - 设置页「搜索索引」仅展示索引统计/进度、重建按钮与跳过搜索黑名单（排除规则），不展示或增删索引根目录；快捷键列表使用固定行高居中布局。
+- 内存显示口径：页脚与状态栏通过 `winutil::process_private_working_set_bytes`（`PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize`）读取活动专用工作集并缓存 1 秒，与任务管理器「内存」列一致；共享 DLL/驱动代码页与索引文件映射页不计入该数值。GPU 专用显存独立统计。
+- 低风险内存优化：预览纹理最大边长 `preview::MAX_TEX_DIM = 1024`（图片/视频帧/PDF/BGRA 帧统一经 `fit_dimensions` 限制，ColorImage 峰值约 4 MB）；截图浮层只保留原图 `screen` 与后台 DIB 两份全屏缓冲，`compose_back` 每帧用 `dim_screen_into` 压暗写入；`IconCache` Shell 图标缓存上限 256 项、`RecordManagerState.filmstrips` 源视频缓存上限 32 项均按 LRU 淘汰；`cleanup_chunks_dir` 同时清理未引用的遗留 `.t10c` 文件。
+- 字体内存：`setup_fonts` 经 `map_font_static` 只读映射 `C:\Windows\Fonts` 字体为 `'static` 切片并故意保留视图（文件后备页不计入专用工作集），用 `FontData::from_static` 让 epaint 走 `FontRef` 借用，避免 `from_owned` 的 `FontVec` 二次克隆；映射失败回退读取后 `Box::leak`。`demo/glow_probe` 探针数据见 ADR-041。
+- 保持唤醒：`AwakeController::set_for` 先同步共享状态再异步发送工作线程命令（工作线程失败会纠正为 Off/supported=false）；所有唤醒变更入口（设置页、托盘菜单、启动器/热键）调用 `CraftoolsApp::sync_awake_tray_state` 立即刷新托盘共享快照（含按配置启用的定时项 `options`）。配置 `awake_options`（`AwakeOption { minutes, enabled }`，旧配置缺省默认 30/60/120/240/300/480 全部启用）决定托盘二级菜单动态条目（固定保留「关闭」「永久」），设置页可启停、删除并按天/小时/分新增选项；`tray_awake_item_checked` 将 `None`/`Some(0)` 统一视为永久；`resolve_awake_start_mode` 确保托盘选择时长时始终以非 Off 模式开启，`awake_minutes_label` 支持天/小时/分钟组合标签。
+- 托盘右键菜单：固定显示精简名称的 搜索 / 截图 / 保持唤醒 / 设置 / 退出（不再拼接 `名称\t快捷键` 宽列）；`AppConfig.tray_menu_items: Vec<String>`（`#[serde(default)]`，默认空）由 `TrayAwakeState.menu_items` 快照同步，经 `TRAY_MENU_OPTIONAL_ACTIONS`（`pin`/`record`/`theme`/`rebuild`/`update`，菜单紧凑名 贴图/录屏/切换主题/重建索引/检查更新）按固定顺序过滤插入到截图与保持唤醒之间；设置页「快捷键」的「托盘右键菜单」分组勾选增删，立即持久化并刷新托盘快照。
 
 ## 5. 错误处理与降级
 

@@ -63,7 +63,7 @@
 
 - 启动后：单实例检查；托盘图标 + 右键菜单；注册 4 个全局热键；启动索引引擎并开始构建。
 - `Alt+Space` 显示无边框置顶搜索窗（居中偏上），输入即时搜索；结果列表显示名称、所在目录、大小、修改时间；键盘操作完整；状态栏显示条目数/扫描进度/缓存大小；Esc 或失焦隐藏。
-- 预览：选中条目后右侧面板显示图片缩略图（按比例缩放）或文本前 64 KB；视频/其他显示基本信息 + Enter 用系统程序打开。
+- 预览：选中条目后右侧面板显示图片缩略图（按比例缩放）或文本前 64 KB；视频显示首帧与元信息，PDF 渲染首页，Word/Excel/PowerPoint 优先系统缩略图或正文文本，ODF 提取正文，音频显示 ID3 标签/封面，ZIP 列出条目，其他类型尝试系统缩略图并保留「用系统程序打开」。
 - 设置视图：索引根目录、排除规则开关与自定义规则、重建索引、保存目录、录屏帧率、组件包安装/卸载、快捷键列表、关于与检查更新。
 - `F1` / `F3` / `F9` 分别调用 capture / pin / record crate 并正确处理返回错误（状态提示）。
 - 中文界面（硬编码中文文案即可，MVP 不做 i18n）。
@@ -181,3 +181,100 @@ cargo build --release -p craftools-app
 - 全局更名：crate 包/目录统一为 `craftools-*`，二进制与安装器/脚本/文档统一为 `Craftools`；索引 chunk MAGIC 改为 `CRFTCHK1`（8 字节），旧索引缓存自动重建；旧版 `%LOCALAPPDATA%\Tools10` 首次启动自动迁移到 `%LOCALAPPDATA%\Craftools`（新目录含用户数据不覆盖、仅零散文件时补齐缺失项，含 3 个单测）。
 - 品牌与图标：接入 TopUtils 品牌，窗口标题/托盘/通知/顶栏显示 `Craftools · TopUtils`，关于页展示品牌图标、`TopUtils · 顶尖工具` 与官网链接；新 logo 生成 16–1024 多分辨率 PNG 与 9 帧 ICO（带 TopUtils 右下角标）；`build.rs` 调用 Windows SDK `rc.exe` 嵌入图标资源（ID 1）与 VERSIONINFO，窗口/任务栏/托盘共用，界面内嵌 64px 品牌图标；不新增依赖。
 - 验证：`cargo test --workspace` 152 通过（7 ignored），`cargo clippy --workspace --all-targets` 无 error；调试版 exe 资源与版本信息已核对。
+
+## 17. 增量更新（2026-12-24 第十轮：启动器标识与截图交互细化）
+
+- 启动器：空状态中心改为品牌 logo（保留柔和底光），搜索框左侧改为无底色搜索图标；`IconCache::brand_logo` 从内嵌 16–256 多分辨率帧按物理显示像素选择最接近帧，顶栏 17px 不再缩小高分辨率图导致发糊。
+- 截图颜色：最近使用颜色由 5 个固定色改为 3 个（去重、最新在前），右侧新增含纯黑到纯白全色相色带滑块，拖动实时选色并作用于选中标注；新增 `Icon::Redo`（图标库 45 个）。
+- 截图历史与快捷键：撤销/重做历史覆盖绘制、删除、移动/缩放、改色/改粗细、文字编辑；工具条新增重做按钮，撤销/重做空栈时禁用；`Esc` 联动取消（文字编辑态先取消编辑），有选区时 `Enter` / `Ctrl+C` 联动复制并退出。
+- 紧凑工具条：按钮仅显示居中图标，悬停弹出名称与快捷键提示，提示区域与工具条一同失效重绘。
+- 验证：`cargo test --workspace` 156 通过（7 ignored），`cargo clippy --workspace --all-targets` 无 error；调试版真机验证空状态 logo、搜索图标、紧凑工具条、提示、绘制→撤销→重做、色带与最近颜色、`Ctrl+C`/`Enter` 复制关闭及剪贴板尺寸，验证后恢复剪贴板并清理临时进程/脚本/截图；多显示器/高 DPI 缩放下的提示位置尚未人工验证。
+
+## 18. 增量更新（2026-12-24 第十一轮：工具栏可读性与视频编辑集成）
+
+- 截图工具条：UI 字号提高并使用粗体/特粗体（线宽数值/选区尺寸/提示），悬停提示按新字体测量宽度；按钮高度与横向内边距收紧，工具条更紧凑。
+- 视频编辑：移除独立 `View::RecordManager`，在设置左侧菜单新增「视频编辑」页并复用原录屏管理编辑器（改为适配设置宽度的单列预览与导出卡片）；录屏完成自动进入该页，「截图与录屏」保留「最近一次录屏编辑」入口。
+- 主动上传：新增系统文件对话框选择本地视频（按常见视频扩展名过滤），探测成功后加载预览与导出设置，失败保留原视频并报错；支持从当前视频目录或录屏目录开始浏览。
+- 验证：`cargo test --workspace` 156 通过（7 ignored），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error；调试版真机验证工具条字重/间距、设置视频编辑空态、文件对话框过滤与合成 MP4 载入预览/元信息/导出设置；高 DPI 下布局与非法文件错误提示尚未人工验证。
+
+## 19. 增量更新（2026-12-24 第十二轮：页脚无背景与截图工具条提示状态）
+
+- 主界面底部状态栏去掉独立玻璃背景、边框与阴影，直接固定在窗口最外层容器底部。
+- 截图工具条：UI 字号 12→14px，普通 UI 粗体、提示特粗体；气泡高度至少 28px；图标 13→15px；复制改绿色对勾、取消改红色叉号且悬停保持红叉；普通/禁用前景提亮。
+- 悬停提示状态机：首次悬停 1 秒激活并显示；激活后所有按钮悬停立即可见；离开所有按钮 3 秒退出激活，需重新悬停 1 秒；点击/拖动仅隐藏当前提示不清除激活，布局重建/关闭/新选区重置两条定时器。
+- 验证：`cargo test --workspace` 156 通过（7 ignored），`cargo check`/`cargo clippy --workspace --all-targets` 无 error；调试版 `PrintWindow` 截图确认 footer 无独立背景并直接固定在最外层容器底部。截图浮层改动因会话锁屏未能人工截图验证。
+
+## 20. 增量更新（2026-12-24 第十三轮：外观入口收敛、录屏光标与视频编辑预览/快捷剪辑）
+
+- 外观主题：从 `ui_capture_settings` 移除外观主题卡片与 `theme_action` 传递，仅保留顶部快捷主题切换按钮。
+- 录屏控制条光标：`record_ui` 窗口类注册 `IDC_ARROW` 光标并在控制条 `WM_SETCURSOR` 显式设置标准箭头，修复分层窗口继承忙光标（转圈）的问题。
+- 视频编辑预览与快捷剪辑：`RecordManagerState` 增加异步预览帧队列与播放状态（播放/暂停、按 `stable_dt` 在裁剪区间循环、后台线程调用 `extract_frame` 抽帧）；预览图下方新增 10 格缩略图条（后台线程采样生成 `ColorImage` 并缓存纹理，`cover_uv` 居中裁切），两端手柄可拖动修改 `trim_start`/`trim_end`，拖动缩略图可预览对应帧；移除导出卡片中的「裁剪范围」起止滑杆，仅保留导出时长显示。
+- 缩略图方向修复：`editor::normalize_bgra` 在负 stride 且无行填充时也逐行翻转（此前 `abs_stride == row_bytes` 提前返回导致自下而上视频帧缩略图上下颠倒）；新增 `negative_stride_bottom_up_frame_is_flipped_even_without_row_padding` 测试。
+- 验证：`cargo test --workspace` 157 通过（7 ignored），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（`craftools-app` 无告警）；调试版真机验证移除主题卡片、合成 MP4 载入预览与 10 格缩略图、播放预览推进时间轴/画面、左手柄裁剪更新预览与导出时长、无裁剪范围滑杆；实际 F9 录屏控制条悬停光标为系统箭头（`GetCursorInfo` 句柄与 `IDC_ARROW` 一致），停止后自动进入视频编辑并显示预览/缩略图。高 DPI 与超长视频缩略图生成等待尚未人工验证。
+
+## 21. 增量更新（2026-12-24 第十四轮：常用文件快捷预览扩展与视频行跨距花屏修复）
+
+- 快捷预览扩展：`PreviewState` 对图片/文本继续同步读取，视频首帧、PDF 首页、Office/ODF 文档、音频标签/封面、ZIP 目录与 Shell 缩略图交给后台线程（`preview_heavy`）并通过 channel 回传，过期结果按 (路径, 修改时间) 丢弃，纹理按递增序号创建；新增 5 个文档/截断文本解析单测。
+- 外部能力与依赖：PDF 使用系统 `Windows.Data.Pdf`（启用既有的 `windows` crate 的 `Foundation`/`Storage`/`Storage_Streams`/`Data`/`Data_Pdf` feature），Shell 缩略图使用 `IShellItemImageFactory(SIIGBF_THUMBNAILONLY)`；OOXML/ZIP 读取复用工作区已有的 `zip` 直接声明到 app（无新增 crate、无二进制体积增量）。
+- 视频行跨距修复：`editor::normalize_bgra` 在缓冲长度可被高度整除且推算跨距为 4 字节对齐、仅多出合理填充时优先采用缓冲长度推得的实际行跨距，修复 604×576 等宽度非 16 倍数视频因 `MF_MT_DEFAULT_STRIDE` 报告值与实际缓冲跨距不一致导致的斜纹花屏；新增 `padded_buffer_with_compact_reported_stride_is_unpacked_by_buffer_length` 单测。
+- 验证：`cargo test --workspace` 163 通过（7 ignored），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（`craftools-app` 无告警）；调试版隔离 `LOCALAPPDATA` 真机搜索并用 Tab 预览真实 PDF/DOCX/PPTX/ZIP/MP4/MP3 文件均正常，底部打开按钮不再被裁切；用户 604×576 原视频重新导出 MP4/GIF 后首帧画面正常。GIF 体积与 WebP 对比本轮仅作方案讨论，未改导出格式或编码实现。
+
+## 22. 增量更新（2026-12-24 第十五轮：GIF 30 秒上限与差分压缩、笔记默认固定标签、系统打包应用发现）
+
+- GIF 导出：`craftools-record` 新增 `GIF_MAX_DURATION_SECS=30`、`GIF_MAX_DIMENSION=1280` 与 `validate_export_options`，超过 30 秒的裁剪范围直接拒绝；视频编辑器在裁剪超过 30 秒且选中 GIF 时提示并禁用导出按钮。新增自研 `gif.rs`（GIF89a 写出、5-bit 直方图 median-cut 调色板、LZW 编码）：仅把相对上次输出画布变化像素的包围盒写成子矩形帧，静止帧合并延迟，调色板随画质分档 16/32/64/128/256 色，长边超过 1280 等比缩小。用户 604×576、约 13.5 秒录屏导出 GIF 由约 38.6 MB 降至 832,826 字节，独立解码抽检 46 帧、平均通道差约 1.8/255。
+- 笔记：`Note` 新增 `pin_explicit`，旧版 `notes.json` 首次加载统一迁移为默认置顶并写回，用户点击解除固定后持久化为 `pinned:false` 不再被自动置顶；搜索框与分类标签下方新增固定笔记标签条，点击标签即解除固定；「笔记」分类在搜索框为空时列出全部笔记（固定优先）；空查询刷新路径同步更新。
+- 应用发现：`load_app_entries` 通过 Shell COM 枚举 `AppsFolder` 打包应用，以本地化名称展示（便笺、终端等）并附带 `AppEntry.keywords` 中英文别名；`aumid:` 路径由 `IApplicationActivationManager` 启动（回退 `explorer.exe shell:AppsFolder\<AUMID>`）；图标通过包族名定位包目录并修正只有 `targetsize`/`scale` 变体时的徽标选择。`wt.exe` 等镜像执行别名与打包条目合并去重。
+- 验证：`cargo test --workspace` 174 通过（7 ignored），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（`craftools-app`、`craftools-record` 无告警）；调试版隔离 `LOCALAPPDATA` 验证旧笔记迁移与点击解除固定持久化、笔记分类空查询展示全部（固定优先）、搜索 `sticky`/`terminal` 分别显示「便笺」/「终端」与图标、双击「便笺」成功启动 `Microsoft.Notes`；验证后恢复已安装版本并清理隔离目录与临时文件。尚未人工验证：GIF 超过 30 秒禁用态的界面视觉走查与真实中文输入法键入搜索词。
+
+## 23. 增量更新（2026-12-24 第十六轮：截图选区误退出、视频对齐填充行花屏与时间指针、笔记高亮与详细描述）
+
+- 截图：定位到选区抬起后外部自动化注入的 0 扫描码 Ctrl+C 被当作真实复制快捷键导致浮层关闭；`on_key_down` 接入扫描码并在选区完成后 1.5 秒保护窗内忽略 0 扫描码的 Ctrl+C/Enter，真实键盘快捷键保持复制并退出；新增过滤单测与独立浮层探针验证。
+- 视频编辑：`sample_to_bgra` 优先用 `IMF2DBuffer::Lock2D` 获取真实 pitch，`normalize_bgra` 回退搜索可整除缓冲长度且带对齐填充行的跨距，修复 770×442（实际 784×448、跨距 3136）录屏预览/缩略图/导出斜纹花屏；缩略图条新增琥珀色当前时间指针与顶部滑块，随播放/拖动同步移动；新增对齐填充行跨距与时间轴映射单测。
+- 笔记：固定笔记标签改为强调高亮并移除「固定笔记（点击解除）」文字；`Note` 新增可选 `description`（旧 JSON 兼容），设置页快捷笔记行支持多行描述编辑/保存，描述参与搜索并显示在结果行与标签悬停提示。
+- 验证：`cargo test --workspace` 178 通过（7 ignored），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（无新增告警）；调试版隔离 `LOCALAPPDATA` 真机验证探针选区不再自动退出、770×442 真实录屏预览与缩略图正常且播放时时间指针移动、固定标签高亮无旧文案、描述编辑保存写入 notes.json；验证后恢复已安装版本并清理全部临时文件。尚未人工验证：多显示器/高 DPI 下时间指针与手柄层次、浅色主题对比度。
+
+## 24. 增量更新（2026-12-24 第十七轮：标注误退出、导出体积、多视频拼接与搜索结果悬停）
+
+- 截图：保护窗扩展到任意鼠标释放（框选、绘制/移动/缩放标注、拖动滑条）后的 1.5 秒，忽略外部注入的无扫描码 `Ctrl+C`/`Enter`；独立探针确认选区后拖拽绘制标注不再退出浮层。
+- 视频导出体积：MP4 导出按源视频实际码率估算（多片段合计）并以 85% 设目标码率上限，画质档位按上限夹取，避免裁剪后重编码体积膨胀；真实 770×442 录屏 4.93 秒裁剪导出由质量 100 时约 1.55 MB 降至 1.08 MB（小于 1.28 MB 原视频）。
+- 多视频拼接：`craftools-record` 新增 `export_recording_clips` 支持按顺序拼接多片段并统一画幅/帧率（等比缩放补黑边），音轨自动转换采样率/声道并为无音轨片段补静音，GIF 同样支持拼接并沿用 30 秒限制；`RecordManagerState` 改为多片段列表，系统文件对话框支持多选、可继续添加/上移/下移/移除，全局时间轴定位预览与缩略图。
+- 搜索结果列表：`row_hover_active` 用整行矩形包含判断避免指针移到行尾子按钮时父行失去 hover 导致按钮闪烁抽动，并新增 egui 真实布局回归测试。
+- 验证：`cargo test --workspace` 186 通过（7 ignored），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（新增代码无告警）；调试版/探针验证标注不再误退出与导出体积回退修复，并清理全部临时探针示例与临时文件。尚未人工验证：多选对话框、拼接列表按钮、不同分辨率视频拼接的实际界面观感及搜索结果列表鼠标划过的桌面走查。
+
+## 25. 增量更新（2026-12-24 第十八轮：搜索悬停与置顶笔记、视频时间轴重做、批注抗锯齿与笔记编辑）
+
+- 搜索：置顶笔记不再无条件插入普通搜索首项，仅作为搜索框下方固定标签并在关键词匹配时参与候选；结果行悬停增加 45ms 停留 / 90ms 离开防抖，只在固定行高矩形内做底色渐变高亮（不扩张、不改高度），操作区淡入，鼠标滑动不再抽动。
+- 视频编辑：移除「拼接片段」列表，改为时间轴内拖动片段顶部点阵手柄换序（黄/绿交替边框区分）；每段两端手柄独立裁剪头尾；播放指针处「剪断」拆分为两段；`craftools-record` 新增 `export_recording_segments` 按各段独立源范围裁剪后拼接导出（音频同步与源码率上限保持）。
+- 截图批注：矩形/椭圆/箭头/自由画笔改由 `Canvas` SDF 抗锯齿绘制（浮层与导出一致），文本仍用 GDI；箭头三角形随线宽相对默认 4px 逻辑线宽等比缩放，不再只加粗杆部。
+- 笔记：新建默认置顶；搜索结果行「编辑」直接在搜索面板内展开正文 + 详细内容编辑器（`Ctrl+Enter` 保存、`Esc` 取消，不跳转设置页），保存即时刷新搜索并在写盘失败时回滚；设置页「快捷笔记」保留同样字段的编辑。
+- 保持唤醒：托盘二级菜单与设置页共用时长选项（30/60/120/240/300/480 分钟与永久）；唤醒状态乐观同步并在设置页/托盘/热键变更后立即刷新托盘菜单标题与勾选（修复永久模式无勾选与缺项）；开启时持久化当前模式与时长。
+- 验证：`cargo test --workspace` 199 通过（7 ignored），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（新增代码无告警）；暂无本轮 GUI 真机走查，尚未人工验证搜索结果固定高度悬停高亮、视频时间轴手柄拖拽换序/裁剪/剪断与导出、批注抗锯齿/粗箭头效果、搜索面板内嵌笔记编辑流程及托盘保持唤醒状态同步。
+
+## 26. 增量更新（2026-12-24 第十九轮：紧凑笔记编辑、唤醒时长直接开启与可配置、静态悬停、画笔预览圆）
+
+- 笔记内嵌编辑：`ui_note_editor_panel` 去掉内层玻璃卡片与整高最小高度，收紧标题行/字段间距与输入行数（正文 2 行、详细内容 3 行），仍支持 `Ctrl+Enter` 保存与 `Esc` 取消。
+- 搜索悬停：移除 `ui_results` 行高亮与操作区的 `animate_bool_with_time` 动画、玻璃外投影及透明度淡入，改为固定行矩形（`rect.shrink2(1.0, 1.0)`）内静态底色与静态强调条/图标底块；保留 45ms/90ms 防抖。
+- 保持唤醒直开：`set_awake_duration(Some(m))` 通过 `resolve_awake_start_mode` 在配置为 `off` 时回退到设置页模式或默认 `SystemAndDisplay`，立即开启并同步 `settings`、托盘快照与配置；`sync_settings_buffers` 与 `toggle_awake` 同样避免以 Off 作为开启模式；关闭时保留上次时长。
+- 可配置托盘选项（L3 配置结构变更）：`AppConfig` 新增 `awake_options: Vec<AwakeOption>`（`#[serde(default = "default_awake_options")]`，默认 30/60/120/240/300/480 分钟全部启用；`AwakeOption` 缺 `enabled` 字段默认 true；`CONFIG_VERSION` 不变）；`TrayAwakeState.options` 驱动托盘二级菜单动态生成（固定保留「关闭」「永久」）；`awake_minutes_label` 支持天/小时/分钟组合；设置页可勾选启停、删除选项，并以「天/小时/分 + 添加」新增（校验非负整数、>0、≤10 年，重复项启用，新增后按分钟升序），变更即同步托盘并持久化；设置页时长下拉框使用已启用选项。
+- 截图批注画笔预览：`Overlay.cursor` 跟踪光标并在 `on_mouse_move` 更新预览失效区；`paint_chrome` 在选区工具条之前调用 `paint_brush_preview`，仅对非文字批注工具、选区已建立且光标避开工具条/手柄/已有标注时显示；`paint_brush_cursor` 绘制半径 `stroke()/2` 的圆面，整圆填充当前画笔颜色并带按明暗选择的对比描边；粗细/颜色/工具变化时通过 `invalidate_brush_preview` 立即重绘，无需移动光标。
+- 验证：`cargo test --workspace` 210 通过（7 ignored），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（无新增告警）；新增旧配置缺省 `tray_menu_items` 为空、选中项往返持久化和可选菜单项顺序过滤/未知 id 忽略测试。尚未人工验证：预览圆填满与滚轮/滑条实时刷新、托盘右键菜单宽度与固定项顺序、设置页复选框增删后托盘菜单即时变化（未运行 GUI 自动化）。
+
+## 28. 增量更新（2026-12-24 第二十一轮：内存占用口径统一为专用工作集）
+
+- 页脚与状态栏内存显示由总工作集（218.1 MB，含共享 DLL/驱动代码与索引 mmap）改为 `PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize` 专用工作集，与任务管理器「内存」列一致（真机实测 129.4 MB）；无该字段时回退总工作集。
+- 重新规划优化项（按 129.4 MB 基准）：低风险项为预览纹理按显示尺寸降采样、截图浮层减少一份全屏缓冲、缩略图/Shell 图标缓存上限与旧 `.t10c` 清理；索引 CRC 校验延迟可降低总工作集与启动耗时但不直接降低任务管理器数字；替换 OpenGL 渲染后端需 L3 确认与探针，是唯一可能显著降低驱动私有内存（当前专用工作集中最大未知项）与 GPU 专用显存（86.2 MB）的方向；字体换小字号可省约 9.5 MB 但影响观感。
+- 验证：`cargo test --workspace` 211 通过（7 ignored；新增 `reported_memory_is_private_working_set_not_total_working_set` 校验专用工作集 >0 且严格小于总工作集），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（无新增告警）；尚未人工验证页脚在真机界面显示 129 MB 级数值（未运行 GUI 自动化）。
+
+## 29. 增量更新（2026-12-24 第二十二轮：低风险内存优化第一版）
+
+- 预览纹理上限 `preview::MAX_TEX_DIM` 2048 → 1024：图片、视频帧、PDF 与 BGRA 预览统一限制最长边，降低大图预览纹理/`ColorImage` 峰值（约 16.8 MB → 4.2 MB 量级）。
+- 截图浮层删除预计算 `dark` 整屏缓冲，改为 `compose_back` 每帧用 `dim_screen_into` 从原图直接写入后台 DIB；全屏缓冲由 3 份减为 2 份（2560×1440 省约 14.1 MB，4K 约 33.2 MB）。
+- Shell 图标缓存（256 项）与胶片条源视频缓存（32 源）加入 LRU 上限，`start_filmstrip` 清理不在时间轴上的源。
+- `cleanup_chunks_dir` 清理遗留 `.t10c` 旧索引文件（约 33 MB 磁盘），保留 manifest 引用 chunk 与无关文件。
+- 验证：`cargo test --workspace` 216 通过（7 ignored；新增 5 个测试），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（无新增告警）；尚未人工验证截图浮层拖动帧率/压暗效果、1024 预览清晰度与真机内存数值（未运行 GUI 自动化）。
+
+## 30. 增量更新（2026-12-24 第二十三轮：glow 探针结论与系统字体只读映射）
+
+- 独立探针 `demo/glow_probe` 实测（专用工作集）：空白 eframe/glow 窗口 44.7 MB + GPU 专用显存 85.2 MB；加 `msyh.ttc` owned 后 82.9 MB；`simhei.ttf` owned 63.4 MB；`msyh.ttc` leaked/static 借用 67.3 MB；`msyh.ttc` 只读文件映射 45.2 MB（较 owned 省 37.7 MB，字体显示不变）。
+- 根因：epaint 对 `FontData::from_owned` 走 `FontVec::try_from_vec_and_index(bytes.clone())`，运行期保留两份字体字节；改为 `map_font_static` 只读映射 + `FontData::from_static`（`FontRef` 借用），映射失败回退 `std::fs::read` + `Box::leak` 单份。`craftools-app` 为已有 windows crate 开启 `Win32_Security` feature（无新第三方依赖）。
+- 验证：`cargo test --workspace` 217 通过（7 ignored；新增 `system_font_is_mapped_readonly_as_static_slice`），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（无新增告警）；隔离实测新版调试版：冷启动隐藏 53.4 MB，复制真实数据 `--settings` 可见 74.2–78.1 MB（GPU 专用显存 85.2 MB 与基线一致），符合 78–80 MB 预期；测试进程与临时数据目录已清理。
