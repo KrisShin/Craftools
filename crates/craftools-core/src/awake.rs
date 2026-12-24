@@ -116,7 +116,14 @@ impl AwakeController {
     }
 
     /// 设置模式与任意持续时间（主要供测试/内部使用）。
+    /// 先把共享状态乐观更新为请求值（工作线程异步执行 `SetThreadExecutionState`，
+    /// 若系统调用失败会立即纠正为 Off/supported=false），使界面、托盘菜单在隐藏窗口
+    /// 或同帧内都能立刻显示最新状态，不受工作线程调度时序影响。
     pub fn set_for(&self, mode: AwakeMode, duration: Option<Duration>) {
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            g.mode = mode;
+        }
         let _ = self.tx.send(Command::Set { mode, duration });
     }
 
@@ -335,6 +342,8 @@ mod tests {
         let ctl = AwakeController::new();
         assert_eq!(ctl.status().mode, AwakeMode::Off);
         ctl.set(AwakeMode::SystemAndDisplay, None);
+        // 共享状态乐观更新：工作线程尚未确认前 UI/托盘已能看到请求的新模式。
+        assert_eq!(ctl.status().mode, AwakeMode::SystemAndDisplay);
         assert!(wait_for(Duration::from_secs(2), || ctl.status().mode
             == AwakeMode::SystemAndDisplay));
         let st = ctl.status();

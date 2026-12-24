@@ -248,25 +248,59 @@ impl CraftoolsApp {
         true
     }
 
+    /// 把当前保持唤醒策略同步到托盘菜单共享状态。所有唤醒变更入口都会立即调用，
+    /// 不依赖下一帧渲染或工作线程回调，避免隐藏窗口/同帧内托盘菜单仍显示旧状态。
+    pub(crate) fn sync_awake_tray_state(&self) {
+        let status = self.awake.status();
+        let mut state = self.awake_state.lock().unwrap_or_else(|p| p.into_inner());
+        state.on = status.is_on();
+        state.mode_label = match AwakeMode::from_label(&self.config.awake_mode) {
+            AwakeMode::Off => "保持唤醒",
+            AwakeMode::System => "仅系统唤醒",
+            AwakeMode::SystemAndDisplay => "系统与屏幕唤醒",
+        }
+        .to_string();
+        state.minutes = self.config.awake_minutes;
+        state.options = self
+            .config
+            .awake_options
+            .iter()
+            .filter(|o| o.enabled && o.minutes > 0)
+            .map(|o| o.minutes)
+            .collect();
+        state.menu_items = self.config.tray_menu_items.clone();
+    }
+
     /// 从托盘二级菜单设置保持唤醒时长（`None`=关闭，`Some(0)`=永久）。
+    /// 选择具体时长时若当前配置处于关闭模式（例如设置页点过「关闭」），
+    /// 必须回退到设置页选定的模式或默认的「系统与屏幕唤醒」，否则会以 `Off`
+    /// 调用 `awake.set` 导致只记住时长却未真正开启、托盘勾选与状态也不更新。
     pub(crate) fn set_awake_duration(&mut self, minutes: Option<u32>) {
         match minutes {
             None => {
                 // 关闭只停止 SetThreadExecutionState 的临时阻止，系统电源行为随之恢复；
                 // 记住上次选择的时长，下次开启时可一键恢复（单次修改语义）。
                 self.awake.set(AwakeMode::Off, None);
+                self.awake_active.store(false, Ordering::Relaxed);
                 self.set_status("已关闭保持唤醒", true);
             }
             Some(m) => {
-                let mode = AwakeMode::from_label(&self.config.awake_mode);
-                self.awake.set(mode, if m == 0 { None } else { Some(m) });
-                self.config.awake_minutes = Some(m);
-                let dur = if m == 0 {
-                    "永久".to_string()
-                } else {
-                    format!("{m} 分钟")
-                };
-                let text = format!("保持唤醒已开启：{}（{dur}）", mode.label());
+                let mode = resolve_awake_start_mode(
+                    AwakeMode::from_label(&self.config.awake_mode),
+                    self.settings.awake_mode,
+                );
+                let duration = if m == 0 { None } else { Some(m) };
+                self.awake.set(mode, duration);
+                self.awake_active.store(true, Ordering::Relaxed);
+                self.config.awake_mode = mode.as_str().to_string();
+                self.config.awake_minutes = duration;
+                self.settings.awake_mode = mode;
+                self.settings.awake_minutes = duration;
+                let text = format!(
+                    "保持唤醒已开启：{}（{}）",
+                    mode.label(),
+                    awake_duration_label(duration)
+                );
                 if !self.window_visible {
                     self.notify_tray("保持唤醒", &text);
                 }
@@ -276,6 +310,7 @@ impl CraftoolsApp {
         if minutes.is_none() && !self.window_visible {
             self.notify_tray("保持唤醒", "已关闭保持唤醒");
         }
+        self.sync_awake_tray_state();
         let _ = self.persist_config();
     }
 
@@ -369,8 +404,13 @@ impl CraftoolsApp {
         self.settings.screenshot_dir = self.config.screenshot_dir().display().to_string();
         self.settings.recording_dir = self.config.recording_dir().display().to_string();
         self.settings.fps = self.config.record_fps.clamp(15, 60);
-        self.settings.awake_mode = AwakeMode::from_label(&self.config.awake_mode);
-        self.settings.awake_minutes = self.config.awake_minutes;
+        // 配置为 off 时（例如在设置页点过关闭）设置页仍需选回一个可开启的默认模式，
+        // 避免「开始保持唤醒」或托盘选择时长以 Off 模式启动。
+        self.settings.awake_mode = match AwakeMode::from_label(&self.config.awake_mode) {
+            AwakeMode::Off => AwakeMode::SystemAndDisplay,
+            mode => mode,
+        };
+        self.settings.awake_minutes = self.config.awake_minutes.filter(|m| *m > 0);
         self.settings.bookmarks = self
             .config
             .bookmarks
@@ -1107,8 +1147,17 @@ impl CraftoolsApp {
             self.set_status("已关闭保持唤醒", true);
             self.awake_active.store(false, Ordering::Relaxed);
         } else {
-            let mode = self.settings.awake_mode;
-            let minutes = self.settings.awake_minutes;
+            let mode = if self.settings.awake_mode.is_on() {
+                self.settings.awake_mode
+            } else {
+                AwakeMode::SystemAndDisplay
+            };
+            let minutes = self.settings.awake_minutes.filter(|m| *m > 0);
+            self.settings.awake_mode = mode;
+            self.settings.awake_minutes = minutes;
+            self.config.awake_mode = mode.as_str().to_string();
+            self.config.awake_minutes = minutes;
+            let _ = self.persist_config();
             self.awake.set(mode, minutes);
             let text = format!(
                 "已开启保持唤醒：{}（{}）",
@@ -1121,6 +1170,7 @@ impl CraftoolsApp {
             self.set_status(text, true);
             self.awake_active.store(true, Ordering::Relaxed);
         }
+        self.sync_awake_tray_state();
     }
 
     /// 进入录屏选区浮层（F9 / 托盘 / 命令入口统一走这里）。
@@ -1493,17 +1543,7 @@ impl eframe::App for CraftoolsApp {
         let awake_status = self.awake.status();
         self.awake_active
             .store(awake_status.is_on(), Ordering::Relaxed);
-        {
-            let mut state = self.awake_state.lock().unwrap_or_else(|p| p.into_inner());
-            state.on = awake_status.is_on();
-            state.mode_label = match AwakeMode::from_label(&self.config.awake_mode) {
-                AwakeMode::Off => "保持唤醒",
-                AwakeMode::System => "仅系统唤醒",
-                AwakeMode::SystemAndDisplay => "系统与屏幕唤醒",
-            }
-            .to_string();
-            state.minutes = self.config.awake_minutes;
-        }
+        self.sync_awake_tray_state();
 
         // 失焦自动隐藏：直接查询 Win32 前台窗口，避免 winit 激活状态在外部
         // ShowWindow/SetForegroundWindow 唤起后不同步导致永远判定为“未失焦”。
@@ -1588,14 +1628,22 @@ impl eframe::App for CraftoolsApp {
     }
 }
 
-pub(crate) const AWAKE_DURATIONS: &[Option<u32>] =
-    &[None, Some(30), Some(60), Some(120), Some(240), Some(480)];
-
 pub(crate) fn awake_duration_label(minutes: Option<u32>) -> String {
     match minutes {
         None | Some(0) => "无限期".to_string(),
-        Some(m) if m % 60 == 0 => format!("{} 小时", m / 60),
-        Some(m) => format!("{m} 分钟"),
+        Some(m) => crate::hotkeys::awake_minutes_label(m),
+    }
+}
+
+/// 解析从托盘选择时长时应使用的唤醒模式：优先配置中已开启的模式，其次设置页
+/// 当前选定模式，最后回退到默认「系统与屏幕唤醒」；绝不返回 Off，确保选择时长即开启。
+pub(crate) fn resolve_awake_start_mode(configured: AwakeMode, preferred: AwakeMode) -> AwakeMode {
+    if configured.is_on() {
+        configured
+    } else if preferred.is_on() {
+        preferred
+    } else {
+        AwakeMode::SystemAndDisplay
     }
 }
 

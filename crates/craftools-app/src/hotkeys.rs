@@ -56,21 +56,68 @@ const MENU_PIN: usize = 103;
 const MENU_RECORD: usize = 104;
 const MENU_SETTINGS: usize = 105;
 const MENU_QUIT: usize = 106;
+const MENU_THEME: usize = 107;
+const MENU_REBUILD: usize = 108;
+const MENU_UPDATE: usize = 109;
 const MENU_AWAKE_OFF: usize = 201;
-const MENU_AWAKE_30M: usize = 202;
-const MENU_AWAKE_1H: usize = 203;
-const MENU_AWAKE_2H: usize = 204;
-const MENU_AWAKE_5H: usize = 205;
 const MENU_AWAKE_ALWAYS: usize = 206;
+/// 自定义定时选项的动态菜单 ID 起点（避免与固定菜单项冲突）。
+const MENU_AWAKE_OPTION_BASE: usize = 1000;
 
 /// 托盘菜单展示的保持唤醒策略快照。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TrayAwakeState {
     pub on: bool,
     /// 模式名，如 `系统与屏幕唤醒` / `仅系统唤醒`。
     pub mode_label: String,
     /// `None`=无限期；`Some(m)`=定时分钟数（仅在 `on` 时有意义）。
     pub minutes: Option<u32>,
+    /// 二级菜单中展示的定时选项（分钟，已按配置过滤启用项并去重）。
+    pub options: Vec<u32>,
+    /// 托盘右键菜单额外显示的可选功能 id（固定项始终显示，不在此列）。
+    pub menu_items: Vec<String>,
+}
+
+impl Default for TrayAwakeState {
+    fn default() -> Self {
+        Self {
+            on: false,
+            mode_label: String::new(),
+            minutes: None,
+            options: craftools_core::config::DEFAULT_AWAKE_DURATION_MINUTES.to_vec(),
+            menu_items: Vec::new(),
+        }
+    }
+}
+
+/// 可手动加入托盘右键菜单的可选功能：`(配置 id, 菜单紧凑显示名, 设置页说明)`。
+/// 搜索 / 截图 / 保持唤醒 / 设置 / 退出为固定项，始终显示。
+pub const TRAY_MENU_OPTIONAL_ACTIONS: &[(&str, &str, &str)] = &[
+    ("pin", "贴图", "剪贴板贴图"),
+    ("record", "录屏", "开始/停止录屏"),
+    ("theme", "切换主题", "切换深色/浅色主题"),
+    ("rebuild", "重建索引", "重建搜索索引"),
+    ("update", "检查更新", "检查更新"),
+];
+
+/// 按配置中选中的 id 过滤出托盘右键菜单可选功能，保持固定展示顺序并忽略未知 id。
+pub fn tray_menu_optional_items(selected: &[String]) -> Vec<(&'static str, &'static str)> {
+    TRAY_MENU_OPTIONAL_ACTIONS
+        .iter()
+        .filter(|(id, _, _)| selected.iter().any(|s| s == id))
+        .map(|(id, label, _)| (*id, *label))
+        .collect()
+}
+
+fn tray_menu_action_id(action: &str) -> Option<usize> {
+    match action {
+        "pin" => Some(MENU_PIN),
+        "record" => Some(MENU_RECORD),
+        "theme" => Some(MENU_THEME),
+        "rebuild" => Some(MENU_REBUILD),
+        "update" => Some(MENU_UPDATE),
+        _ => None,
+    }
 }
 
 /// 托盘左键单击可选动作（配置值, 显示名）。
@@ -86,17 +133,46 @@ pub const TRAY_CLICK_ACTIONS: &[(&str, &str)] = &[
     ("update", "检查更新"),
 ];
 
+/// 把分钟数格式化为紧凑可读的时长（支持天/小时/分钟组合，如 `1 天 1 小时 30 分钟`）。
+pub fn awake_minutes_label(minutes: u32) -> String {
+    let d = minutes / 1440;
+    let h = (minutes % 1440) / 60;
+    let m = minutes % 60;
+    let mut parts = Vec::new();
+    if d > 0 {
+        parts.push(format!("{d} 天"));
+    }
+    if h > 0 {
+        parts.push(format!("{h} 小时"));
+    }
+    if m > 0 {
+        parts.push(format!("{m} 分钟"));
+    }
+    if parts.is_empty() {
+        "0 分钟".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// 保持唤醒时长的菜单选项名（与托盘二级菜单项一致）。
 pub fn awake_option_label(minutes: Option<u32>) -> String {
     match minutes {
         None | Some(0) => "永久".to_string(),
-        Some(30) => "30 分钟".to_string(),
-        Some(60) => "1 小时".to_string(),
-        Some(120) => "2 小时".to_string(),
-        Some(300) => "5 小时".to_string(),
-        Some(m) if m % 60 == 0 => format!("{} 小时", m / 60),
-        Some(m) => format!("{m} 分钟"),
+        Some(m) => awake_minutes_label(m),
     }
+}
+
+/// 托盘二级菜单的动态定时选项：过滤未启用（由调用方传入已启用项）与非法 0 值并去重，
+/// 保持配置顺序。永久（0）由固定菜单项展示，不在此列。
+pub fn tray_awake_duration_items(options: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &m in options {
+        if m > 0 && !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
 }
 
 /// 托盘一级菜单「保持唤醒」的标题：非关闭状态时在展开箭头前显示当前选项。
@@ -105,6 +181,15 @@ pub fn tray_awake_menu_label(state: &TrayAwakeState) -> String {
         return "保持唤醒".to_string();
     }
     format!("保持唤醒（{}）", awake_option_label(state.minutes))
+}
+
+/// 托盘二级菜单某项是否应显示勾选：`None` 表示「关闭」，`Some(0)` 表示「永久」，
+/// 与 `state.minutes` 的 `None`/`Some(0)` 都按永久归一比较。
+pub fn tray_awake_item_checked(state: &TrayAwakeState, minutes: Option<u32>) -> bool {
+    match minutes {
+        None => !state.on,
+        Some(_) => state.on && state.minutes.unwrap_or(0) == minutes.unwrap_or(0),
+    }
 }
 
 impl TrayAwakeState {
@@ -563,47 +648,44 @@ fn show_tray_menu(hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let cfg = hotkeys_label();
-        let item = |name: &str, binding: &str| {
-            if binding.trim().is_empty() {
-                name.to_string()
-            } else {
-                format!("{name}\t{binding}")
-            }
-        };
-        let s0 = wide(&item("搜索", &cfg.0));
-        let s1 = wide(&item("截图", &cfg.1));
-        let s2 = wide(&item("贴图", &cfg.2));
-        let s3 = wide(&item("开始/停止录屏", &cfg.3));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SEARCH, PCWSTR(s0.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SCREENSHOT, PCWSTR(s1.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_PIN, PCWSTR(s2.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_RECORD, PCWSTR(s3.as_ptr()));
-
         let state = AWAKE_STATE.with(|cell| {
             cell.borrow()
                 .as_ref()
                 .map(|a| a.lock().unwrap_or_else(|p| p.into_inner()).clone())
                 .unwrap_or_default()
         });
+        // 固定项只显示精简名称，不带快捷键列，避免右键菜单被拉得过宽。
+        let add = |id: usize, label: &str| {
+            let t = wide(label);
+            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(t.as_ptr()));
+        };
+        add(MENU_SEARCH, "搜索");
+        add(MENU_SCREENSHOT, "截图");
+        for (action, label) in tray_menu_optional_items(&state.menu_items) {
+            if let Some(id) = tray_menu_action_id(action) {
+                add(id, label);
+            }
+        }
+
         let awake_menu = CreatePopupMenu();
+        let mut awake_choices: Vec<(usize, Option<u32>)> = vec![(MENU_AWAKE_OFF, None)];
         if let Ok(sub) = awake_menu {
-            let items: [(usize, &str, Option<u32>); 6] = [
-                (MENU_AWAKE_OFF, "关闭", None),
-                (MENU_AWAKE_30M, "30 分钟", Some(30)),
-                (MENU_AWAKE_1H, "1 小时", Some(60)),
-                (MENU_AWAKE_2H, "2 小时", Some(120)),
-                (MENU_AWAKE_5H, "5 小时", Some(300)),
-                (MENU_AWAKE_ALWAYS, "永久", Some(0)),
-            ];
-            for (id, label, minutes) in items {
-                let checked = if !state.on {
-                    minutes.is_none()
-                } else {
-                    state.minutes == minutes && minutes.is_some()
-                };
+            for minutes in tray_awake_duration_items(&state.options) {
+                let id = MENU_AWAKE_OPTION_BASE + awake_choices.len();
+                awake_choices.push((id, Some(minutes)));
+            }
+            awake_choices.push((MENU_AWAKE_ALWAYS, Some(0)));
+            for &(id, minutes) in &awake_choices {
+                let checked = tray_awake_item_checked(&state, minutes);
                 let flags = MENU_ITEM_FLAGS(MF_STRING.0 | if checked { MF_CHECKED.0 } else { 0 });
-                let t = wide(label);
+                let label = if id == MENU_AWAKE_OFF {
+                    "关闭".to_string()
+                } else if id == MENU_AWAKE_ALWAYS {
+                    "永久".to_string()
+                } else {
+                    awake_option_label(minutes)
+                };
+                let t = wide(&label);
                 let _ = AppendMenuW(sub, flags, id, PCWSTR(t.as_ptr()));
             }
             // 非关闭状态时在标题中显示当前选项（位于展开箭头之前），关闭时保持精简标题。
@@ -630,46 +712,38 @@ fn show_tray_menu(hwnd: HWND) {
         }
         let _ = DestroyMenu(menu);
         let id = cmd.0 as usize;
-        let ev = match id {
-            MENU_SEARCH => Some(AppEvent::ToggleSearch),
-            MENU_SCREENSHOT => Some(AppEvent::Screenshot),
-            MENU_PIN => Some(AppEvent::PinClipboard),
-            MENU_RECORD => Some(AppEvent::ToggleRecord),
-            MENU_SETTINGS => {
-                // 菜单点击时主窗口可能处于隐藏状态，先直接显示并置前，
-                // 再交给 UI 线程切换到设置页（与托盘左键唤起路径一致）。
-                crate::winutil::show_main_window();
-                Some(AppEvent::OpenSettings)
+        let ev = if let Some(&(_, minutes)) =
+            awake_choices.iter().find(|(choice_id, _)| *choice_id == id)
+        {
+            Some(AppEvent::SetAwake { minutes })
+        } else {
+            match id {
+                MENU_SEARCH => Some(AppEvent::ToggleSearch),
+                MENU_SCREENSHOT => Some(AppEvent::Screenshot),
+                MENU_PIN => Some(AppEvent::PinClipboard),
+                MENU_RECORD => Some(AppEvent::ToggleRecord),
+                MENU_THEME => Some(AppEvent::ToggleTheme),
+                MENU_REBUILD => Some(AppEvent::RebuildIndex),
+                MENU_UPDATE => Some(AppEvent::CheckUpdate),
+                MENU_SETTINGS => {
+                    // 菜单点击时主窗口可能处于隐藏状态，先直接显示并置前，
+                    // 再交给 UI 线程切换到设置页（与托盘左键唤起路径一致）。
+                    crate::winutil::show_main_window();
+                    Some(AppEvent::OpenSettings)
+                }
+                MENU_QUIT => {
+                    // 统一走 AppEvent::Quit：Emitter 会唤醒隐藏窗口执行完整清理并退出，
+                    // 不再直接投递 WM_CLOSE（隐藏窗口下不可靠且会绕过录屏收尾/引擎关闭）。
+                    Some(AppEvent::Quit)
+                }
+                _ => None,
             }
-            MENU_QUIT => {
-                // 统一走 AppEvent::Quit：Emitter 会唤醒隐藏窗口执行完整清理并退出，
-                // 不再直接投递 WM_CLOSE（隐藏窗口下不可靠且会绕过录屏收尾/引擎关闭）。
-                Some(AppEvent::Quit)
-            }
-            MENU_AWAKE_OFF => Some(AppEvent::SetAwake { minutes: None }),
-            MENU_AWAKE_30M => Some(AppEvent::SetAwake { minutes: Some(30) }),
-            MENU_AWAKE_1H => Some(AppEvent::SetAwake { minutes: Some(60) }),
-            MENU_AWAKE_2H => Some(AppEvent::SetAwake { minutes: Some(120) }),
-            MENU_AWAKE_5H => Some(AppEvent::SetAwake { minutes: Some(300) }),
-            MENU_AWAKE_ALWAYS => Some(AppEvent::SetAwake { minutes: Some(0) }),
-            _ => None,
         };
         if let Some(ev) = ev {
             emit(ev);
         }
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     }
-}
-
-fn hotkeys_label() -> (String, String, String, String) {
-    HOTKEY_CFG.with(|cell| {
-        let cfg = cell
-            .borrow()
-            .as_ref()
-            .map(|a| a.lock().unwrap_or_else(|p| p.into_inner()).clone())
-            .unwrap_or_default();
-        (cfg.search, cfg.screenshot, cfg.pin, cfg.record)
-    })
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -723,5 +797,62 @@ mod tests {
         assert_eq!(tray_awake_menu_label(&s), "保持唤醒（永久）");
         s.on = false;
         assert_eq!(tray_awake_menu_label(&s), "保持唤醒");
+    }
+
+    #[test]
+    fn tray_awake_check_marks_match_settings_choices_and_normalize_permanent() {
+        let mut s = TrayAwakeState::default();
+        assert!(tray_awake_item_checked(&s, None), "off state checks 关闭");
+        assert!(!tray_awake_item_checked(&s, Some(30)));
+        s.on = true;
+        s.minutes = Some(240);
+        assert!(tray_awake_item_checked(&s, Some(240)), "4 小时 must be selectable/checked");
+        assert!(!tray_awake_item_checked(&s, None));
+        assert!(!tray_awake_item_checked(&s, Some(300)));
+        // 设置页/托盘表示永久时可能分别是 None 与 Some(0)，必须归一为同一项。
+        s.minutes = None;
+        assert!(tray_awake_item_checked(&s, Some(0)));
+        s.minutes = Some(0);
+        assert!(tray_awake_item_checked(&s, Some(0)));
+        for &m in craftools_core::config::DEFAULT_AWAKE_DURATION_MINUTES {
+            s.minutes = Some(m);
+            assert!(tray_awake_item_checked(&s, Some(m)), "option {m} should map to a tray item");
+            let label = awake_option_label(Some(m));
+            assert!(
+                label.ends_with("分钟") || label.ends_with("小时") || label.ends_with("天"),
+                "unexpected duration label: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn awake_option_labels_format_days_hours_and_minutes_compactly() {
+        assert_eq!(awake_option_label(Some(1440)), "1 天");
+        assert_eq!(awake_option_label(Some(1500)), "1 天 1 小时");
+        assert_eq!(awake_option_label(Some(1530)), "1 天 1 小时 30 分钟");
+        assert_eq!(awake_option_label(Some(90)), "1 小时 30 分钟");
+        assert_eq!(awake_option_label(Some(45)), "45 分钟");
+        assert_eq!(awake_option_label(Some(0)), "永久");
+        assert_eq!(awake_option_label(None), "永久");
+    }
+
+    #[test]
+    fn tray_duration_items_drop_disabled_zero_and_duplicate_options() {
+        assert_eq!(tray_awake_duration_items(&[30, 0, 30, 1500, 60]), vec![30, 1500, 60]);
+        assert!(tray_awake_duration_items(&[]).is_empty());
+    }
+
+    #[test]
+    fn tray_menu_optional_items_keep_selected_known_actions_in_canonical_order() {
+        let selected = vec![
+            "update".to_string(),
+            "pin".to_string(),
+            "unknown".to_string(),
+        ];
+        assert_eq!(
+            tray_menu_optional_items(&selected),
+            vec![("pin", "贴图"), ("update", "检查更新")]
+        );
+        assert!(tray_menu_optional_items(&[]).is_empty());
     }
 }

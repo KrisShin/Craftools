@@ -13,6 +13,30 @@ pub struct Bookmark {
     pub url: String,
 }
 
+/// 托盘「保持唤醒」二级菜单中的定时时长选项（分钟）及其启用状态。
+/// `enabled` 默认 true，兼容手工编辑/旧版本缺少该字段的配置。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AwakeOption {
+    #[serde(default)]
+    pub minutes: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 默认托盘保持唤醒定时选项（分钟）：与默认配置及旧版固定菜单一致。
+pub const DEFAULT_AWAKE_DURATION_MINUTES: &[u32] = &[30, 60, 120, 240, 300, 480];
+
+pub fn default_awake_options() -> Vec<AwakeOption> {
+    DEFAULT_AWAKE_DURATION_MINUTES
+        .iter()
+        .map(|&minutes| AwakeOption { minutes, enabled: true })
+        .collect()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     /// 配置格式版本
@@ -51,6 +75,9 @@ pub struct AppConfig {
     /// 保持唤醒时长（分钟，None=无限期）
     #[serde(default)]
     pub awake_minutes: Option<u32>,
+    /// 托盘「保持唤醒」二级菜单的定时选项列表与启用状态（旧配置缺省为默认选项）
+    #[serde(default = "default_awake_options")]
+    pub awake_options: Vec<AwakeOption>,
     /// 本地书签（`bm:` 前缀搜索）
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
@@ -61,6 +88,9 @@ pub struct AppConfig {
     /// `awake` / `theme` / `rebuild` / `update`；未知值按 `launcher` 处理。
     #[serde(default = "default_tray_click_action")]
     pub tray_click_action: String,
+    /// 托盘右键菜单额外显示的可选功能 id（搜索/截图/保持唤醒/设置/退出始终固定显示；默认不添加）
+    #[serde(default)]
+    pub tray_menu_items: Vec<String>,
     /// 可自定义全局热键
     #[serde(default)]
     pub hotkeys: crate::hotkeys::HotkeyConfig,
@@ -152,9 +182,11 @@ impl Default for AppConfig {
             liquid_glass: default_liquid_glass(),
             awake_mode: default_awake_mode(),
             awake_minutes: None,
+            awake_options: default_awake_options(),
             bookmarks: Vec::new(),
             keep_last_results: default_keep_last_results(),
             tray_click_action: default_tray_click_action(),
+            tray_menu_items: Vec::new(),
             hotkeys: crate::hotkeys::HotkeyConfig::default(),
         }
     }
@@ -288,6 +320,50 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.tray_click_action, "settings");
+    }
+
+    #[test]
+    fn legacy_config_without_tray_menu_items_defaults_to_fixed_items_only() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(cfg.tray_menu_items.is_empty());
+    }
+
+    #[test]
+    fn selected_tray_menu_items_round_trip_through_config() {
+        let cfg = AppConfig {
+            tray_menu_items: vec!["pin".to_string(), "record".to_string(), "theme".to_string()],
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.tray_menu_items, vec!["pin", "record", "theme"]);
+    }
+
+    #[test]
+    fn legacy_config_without_awake_options_defaults_to_enabled_builtin_durations() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert_eq!(cfg.awake_options, default_awake_options());
+        assert!(cfg.awake_options.iter().all(|o| o.enabled));
+        let minutes: Vec<u32> = cfg.awake_options.iter().map(|o| o.minutes).collect();
+        assert_eq!(minutes, DEFAULT_AWAKE_DURATION_MINUTES);
+    }
+
+    #[test]
+    fn awake_options_enabled_state_and_custom_durations_round_trip() {
+        let mut cfg = AppConfig::default();
+        cfg.awake_options[0].enabled = false;
+        cfg.awake_options.push(AwakeOption { minutes: 1500, enabled: true });
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.awake_options, cfg.awake_options);
+        assert!(!back.awake_options[0].enabled);
+        assert_eq!(back.awake_options.last().unwrap().minutes, 1500);
+    }
+
+    #[test]
+    fn awake_option_without_enabled_field_defaults_to_enabled() {
+        let opt: AwakeOption = serde_json::from_str(r#"{"minutes":90}"#).unwrap();
+        assert_eq!(opt, AwakeOption { minutes: 90, enabled: true });
     }
 
     fn temp_config_paths(name: &str) -> (PathBuf, PathBuf) {

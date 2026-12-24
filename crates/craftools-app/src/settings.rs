@@ -6,7 +6,7 @@ use craftools_core::{AwakeMode, Bookmark};
 use craftools_icons::Icon;
 use craftools_packs::InstallStatus;
 
-use crate::app::{awake_duration_label, CraftoolsApp, AWAKE_DURATIONS};
+use crate::app::{awake_duration_label, CraftoolsApp};
 use crate::glass::{self, tokens, Material};
 use crate::icons;
 use crate::theme::{self, ButtonKind, Palette};
@@ -301,6 +301,8 @@ impl CraftoolsApp {
                                         &p,
                                         awake_status,
                                         &mut awake_action,
+                                        &mut awake_options_changed,
+                                        &mut awake_options_msg,
                                     );
                                 }
                                 SettingsTab::Packs => {
@@ -391,7 +393,10 @@ impl CraftoolsApp {
             self.awake.set(mode, minutes);
             self.awake_active.store(mode.is_on(), Ordering::Relaxed);
             self.config.awake_mode = mode.as_str().to_string();
-            self.config.awake_minutes = minutes;
+            if mode.is_on() {
+                self.config.awake_minutes = minutes.filter(|m| *m > 0);
+            }
+            self.sync_awake_tray_state();
             let _ = self.persist_config();
             if mode.is_on() {
                 self.set_status(
@@ -405,6 +410,13 @@ impl CraftoolsApp {
             } else {
                 self.set_status("保持唤醒已关闭", true);
             }
+        }
+        if awake_options_changed {
+            self.sync_awake_tray_state();
+            let _ = self.persist_config();
+        }
+        if let Some((msg, ok)) = awake_options_msg {
+            self.set_status(msg, ok);
         }
         if start_check_update {
             self.start_update_check();
@@ -1235,6 +1247,8 @@ fn ui_awake_settings(
     p: &Palette,
     awake_status: craftools_core::AwakeStatus,
     awake_action: &mut Option<(AwakeMode, Option<u32>)>,
+    awake_options_changed: &mut bool,
+    awake_options_msg: &mut Option<(String, bool)>,
 ) {
     settings_card(ui, p, |ui| {
         ui.set_width(ui.available_width());
@@ -1267,10 +1281,24 @@ fn ui_awake_settings(
         theme::centered_row(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(egui::RichText::new("持续时间").size(12.0).color(p.text_secondary));
+            let mut duration_opts: Vec<Option<u32>> = vec![None];
+            for opt in &app.config.awake_options {
+                if opt.enabled
+                    && opt.minutes > 0
+                    && !duration_opts.contains(&Some(opt.minutes))
+                {
+                    duration_opts.push(Some(opt.minutes));
+                }
+            }
+            if let Some(cur) = app.settings.awake_minutes.filter(|m| *m > 0) {
+                if !duration_opts.contains(&Some(cur)) {
+                    duration_opts.push(Some(cur));
+                }
+            }
             egui::ComboBox::from_id_salt("craftools_awake_duration")
                 .selected_text(awake_duration_label(app.settings.awake_minutes))
                 .show_ui(ui, |ui| {
-                    for opt in AWAKE_DURATIONS.iter().copied() {
+                    for opt in duration_opts {
                         if ui
                             .selectable_value(
                                 &mut app.settings.awake_minutes,
@@ -1285,6 +1313,153 @@ fn ui_awake_settings(
                         }
                     }
                 });
+        });
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("托盘右键「保持唤醒」二级菜单选项")
+                .size(12.0)
+                .color(p.text_secondary),
+        );
+        ui.label(
+            egui::RichText::new(
+                "可勾选启用或点击垃圾桶删除定时选项；「关闭」与「永久」固定保留。",
+            )
+            .size(11.0)
+            .color(p.text_muted),
+        );
+        ui.add_space(2.0);
+        let mut toggled: Option<(usize, bool)> = None;
+        let mut remove_idx: Option<usize> = None;
+        for idx in 0..app.config.awake_options.len() {
+            let minutes = app.config.awake_options[idx].minutes;
+            let mut enabled = app.config.awake_options[idx].enabled;
+            let label = crate::hotkeys::awake_option_label(Some(minutes));
+            theme::centered_row(ui, 26.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let resp = theme::glass_checkbox_with_icon(
+                    ui,
+                    &mut app.icons,
+                    &mut enabled,
+                    &label,
+                    p,
+                );
+                if resp.changed() {
+                    toggled = Some((idx, enabled));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::icon_button(ui, &mut app.icons, Icon::Trash, 11.0, p, "删除该选项")
+                        .clicked()
+                    {
+                        remove_idx = Some(idx);
+                    }
+                });
+            });
+        }
+        if let Some((idx, enabled)) = toggled {
+            if let Some(opt) = app.config.awake_options.get_mut(idx) {
+                opt.enabled = enabled;
+                *awake_options_changed = true;
+                *awake_options_msg = Some((
+                    format!(
+                        "已{}托盘唤醒选项：{}",
+                        if enabled { "启用" } else { "停用" },
+                        crate::hotkeys::awake_option_label(Some(opt.minutes))
+                    ),
+                    true,
+                ));
+            }
+        }
+        if let Some(idx) = remove_idx {
+            if idx < app.config.awake_options.len() {
+                let removed = app.config.awake_options.remove(idx);
+                *awake_options_changed = true;
+                *awake_options_msg = Some((
+                    format!(
+                        "已删除托盘唤醒选项：{}",
+                        crate::hotkeys::awake_option_label(Some(removed.minutes))
+                    ),
+                    true,
+                ));
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            theme::glass_text_edit(
+                ui,
+                p,
+                "craftools_awake_new_days",
+                &mut app.settings.awake_new_days,
+                "0",
+                42.0,
+                1,
+            );
+            ui.label(egui::RichText::new("天").size(11.5).color(p.text_secondary));
+            theme::glass_text_edit(
+                ui,
+                p,
+                "craftools_awake_new_hours",
+                &mut app.settings.awake_new_hours,
+                "0",
+                42.0,
+                1,
+            );
+            ui.label(egui::RichText::new("小时").size(11.5).color(p.text_secondary));
+            theme::glass_text_edit(
+                ui,
+                p,
+                "craftools_awake_new_mins",
+                &mut app.settings.awake_new_mins,
+                "0",
+                42.0,
+                1,
+            );
+            ui.label(egui::RichText::new("分").size(11.5).color(p.text_secondary));
+            if theme::accent_button(ui, &mut app.icons, Icon::Plus, "添加", p, false).clicked() {
+                match parse_awake_duration_input(
+                    &app.settings.awake_new_days,
+                    &app.settings.awake_new_hours,
+                    &app.settings.awake_new_mins,
+                ) {
+                    Ok(minutes) => {
+                        if let Some(existing) = app
+                            .config
+                            .awake_options
+                            .iter_mut()
+                            .find(|o| o.minutes == minutes)
+                        {
+                            existing.enabled = true;
+                            *awake_options_msg = Some((
+                                format!(
+                                    "选项已存在，已启用：{}",
+                                    crate::hotkeys::awake_option_label(Some(minutes))
+                                ),
+                                true,
+                            ));
+                        } else {
+                            app.config.awake_options.push(craftools_core::config::AwakeOption {
+                                minutes,
+                                enabled: true,
+                            });
+                            app.config.awake_options.sort_by_key(|o| o.minutes);
+                            *awake_options_msg = Some((
+                                format!(
+                                    "已新增托盘唤醒选项：{}",
+                                    crate::hotkeys::awake_option_label(Some(minutes))
+                                ),
+                                true,
+                            ));
+                        }
+                        app.settings.awake_new_days.clear();
+                        app.settings.awake_new_hours.clear();
+                        app.settings.awake_new_mins.clear();
+                        *awake_options_changed = true;
+                    }
+                    Err(e) => {
+                        *awake_options_msg = Some((e.to_string(), false));
+                    }
+                }
+            }
         });
         ui.add_space(8.0);
         theme::centered_row(ui, 34.0, |ui| {
@@ -1562,6 +1737,49 @@ fn ui_shortcuts_settings(app: &mut CraftoolsApp, ui: &mut egui::Ui, p: &Palette)
                         .unwrap_or(value);
                     app.set_status(format!("托盘左键单击已设为：{label}"), true);
                 }
+            }
+        }
+        ui.add_space(12.0);
+        theme::section_header(
+            ui,
+            &mut app.icons,
+            Icon::Filter,
+            "托盘右键菜单",
+            "搜索、截图、保持唤醒、设置、退出固定显示；勾选其他功能加入右键菜单，立即生效并保存",
+            p,
+        );
+        let mut tray_menu_changed: Option<String> = None;
+        for &(value, menu_label, desc) in crate::hotkeys::TRAY_MENU_OPTIONAL_ACTIONS {
+            let mut selected = app.config.tray_menu_items.iter().any(|v| v == value);
+            let was = selected;
+            theme::centered_row(ui, 28.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                theme::glass_checkbox_with_icon(ui, &mut app.icons, &mut selected, desc, p);
+                ui.label(
+                    egui::RichText::new(format!("菜单显示：{menu_label}"))
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
+            });
+            if selected != was {
+                if selected {
+                    if !app.config.tray_menu_items.iter().any(|v| v == value) {
+                        app.config.tray_menu_items.push(value.to_string());
+                    }
+                } else {
+                    app.config.tray_menu_items.retain(|v| v != value);
+                }
+                tray_menu_changed = Some(format!(
+                    "托盘右键菜单已{}：{}",
+                    if selected { "添加" } else { "移除" },
+                    desc
+                ));
+            }
+        }
+        if let Some(msg) = tray_menu_changed {
+            if app.persist_config() {
+                app.sync_awake_tray_state();
+                app.set_status(msg, true);
             }
         }
         ui.add_space(12.0);
@@ -1884,6 +2102,18 @@ mod tests {
             picker_start(" D:/shots ", default),
             std::path::Path::new("D:/shots")
         );
+    }
+
+    #[test]
+    fn awake_option_input_parses_days_hours_and_minutes_into_total_minutes() {
+        assert_eq!(parse_awake_duration_input("", "", "45"), Ok(45));
+        assert_eq!(parse_awake_duration_input("1", "1", "30"), Ok(1530));
+        assert_eq!(parse_awake_duration_input(" 2 ", "", ""), Ok(2880));
+        assert_eq!(parse_awake_duration_input("", "", ""), Err("时长需大于 0"));
+        assert_eq!(parse_awake_duration_input("0", "0", "0"), Err("时长需大于 0"));
+        assert!(parse_awake_duration_input("-1", "", "").is_err());
+        assert!(parse_awake_duration_input("abc", "", "").is_err());
+        assert!(parse_awake_duration_input("999999999999", "", "").is_err());
     }
 
     #[test]
