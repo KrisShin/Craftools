@@ -75,6 +75,10 @@ pub enum Icon {
     Clock,
     ChevronRight,
     Sparkles,
+    Pause,
+    Mic,
+    Volume,
+    Mouse,
 }
 
 impl Icon {
@@ -125,6 +129,10 @@ impl Icon {
         Icon::Clock,
         Icon::ChevronRight,
         Icon::Sparkles,
+        Icon::Pause,
+        Icon::Mic,
+        Icon::Volume,
+        Icon::Mouse,
     ];
 
     pub fn name(self) -> &'static str {
@@ -174,6 +182,10 @@ impl Icon {
             Icon::Clock => "clock",
             Icon::ChevronRight => "chevron-right",
             Icon::Sparkles => "sparkles",
+            Icon::Pause => "pause",
+            Icon::Mic => "mic",
+            Icon::Volume => "volume",
+            Icon::Mouse => "mouse",
         }
     }
 
@@ -225,6 +237,10 @@ impl Icon {
             Icon::Clock => include_str!("../icons/clock.svg"),
             Icon::ChevronRight => include_str!("../icons/chevron-right.svg"),
             Icon::Sparkles => include_str!("../icons/sparkles.svg"),
+            Icon::Pause => include_str!("../icons/pause.svg"),
+            Icon::Mic => include_str!("../icons/mic.svg"),
+            Icon::Volume => include_str!("../icons/volume.svg"),
+            Icon::Mouse => include_str!("../icons/mouse.svg"),
         }
     }
 }

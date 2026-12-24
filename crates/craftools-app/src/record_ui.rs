@@ -13,11 +13,14 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use craftools_icons::{self, Icon};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::hotkeys::{AppEvent, Emitter};
@@ -27,6 +30,8 @@ const CLASS_NAME: &str = "CraftoolsRecordOverlayWnd";
 const WM_APP_REFRESH: u32 = WM_APP + 31;
 const TIMER_ID: usize = 1;
 const COUNTDOWN_SECS: f32 = 3.0;
+/// `Win32_UI_Controls` feature 未启用时 Windows crate 不导出该常量；值取自 WinUser.h。
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
@@ -58,10 +63,124 @@ enum BarAction {
     Clicks,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BarKind {
+    Stop,
+    Pause,
+    Toggle,
+}
+
+#[derive(Clone, Debug)]
 struct BarButton {
     action: BarAction,
     rect: RECT,
+    icon: Icon,
+    label: &'static str,
+    active: bool,
+    kind: BarKind,
+}
+
+#[derive(Clone, Debug)]
+struct ControlLayout {
+    width: i32,
+    height: i32,
+    icon_px: i32,
+    buttons: Vec<BarButton>,
+    dividers: Vec<RECT>,
+}
+
+fn bar_tooltip(action: BarAction, s: &UiShared) -> &'static str {
+    match action {
+        BarAction::Stop => "停止录制",
+        BarAction::Pause if s.paused => "继续录制",
+        BarAction::Pause => "暂停录制",
+        BarAction::Mic if s.mic_on => "麦克风 开",
+        BarAction::Mic => "麦克风 关",
+        BarAction::System if s.sys_on => "系统声音 开",
+        BarAction::System => "系统声音 关",
+        BarAction::Clicks if s.show_clicks => "点击标记 开",
+        BarAction::Clicks => "点击标记 关",
+    }
+}
+
+type BarSpec = (BarAction, Icon, &'static str, bool, BarKind);
+
+/// 录屏控制条分组：第一组为录制控制（停止/暂停），第二组为声音与点击开关；
+/// 不可用的能力（如未检测到麦克风）直接不生成按钮，与设置页按能力展示的规则一致。
+fn bar_groups(s: &UiShared) -> Vec<Vec<BarSpec>> {
+    let controls = vec![
+        (BarAction::Stop, Icon::Stop, bar_tooltip(BarAction::Stop, s), false, BarKind::Stop),
+        (
+            BarAction::Pause,
+            if s.paused { Icon::Play } else { Icon::Pause },
+            bar_tooltip(BarAction::Pause, s),
+            s.paused,
+            BarKind::Pause,
+        ),
+    ];
+    let mut toggles = Vec::new();
+    if s.mic_available {
+        toggles.push((BarAction::Mic, Icon::Mic, bar_tooltip(BarAction::Mic, s), s.mic_on, BarKind::Toggle));
+    }
+    if s.sys_available {
+        toggles.push((BarAction::System, Icon::Volume, bar_tooltip(BarAction::System, s), s.sys_on, BarKind::Toggle));
+    }
+    toggles.push((BarAction::Clicks, Icon::Mouse, bar_tooltip(BarAction::Clicks, s), s.show_clicks, BarKind::Toggle));
+    vec![controls, toggles]
+}
+
+/// 与截图工具条一致的紧凑布局：24px 图标按钮、3px 间距、组间 8px 分隔线。
+fn compute_control_layout(s: &UiShared, scale: f32) -> ControlLayout {
+    let sc = scale.max(0.5);
+    let margin = (4.0 * sc).round().max(2.0) as i32;
+    let btn_h = (24.0 * sc).round().max(18.0) as i32;
+    let gap = (3.0 * sc).round().max(2.0) as i32;
+    let divider_w = (8.0 * sc).round().max(4.0) as i32;
+    let icon_px = (15.0 * sc).round().clamp(11.0, 40.0) as i32;
+    let btn_w = btn_h + (2.0 * sc).round() as i32;
+    let height = margin * 2 + btn_h;
+    let groups = bar_groups(s);
+    let mut buttons = Vec::new();
+    let mut dividers = Vec::new();
+    let mut x = margin;
+    for (gi, group) in groups.iter().enumerate() {
+        if gi > 0 {
+            let dh = (13.0 * sc).round().max(8.0) as i32;
+            dividers.push(RECT {
+                left: x + divider_w / 2,
+                top: margin + (btn_h - dh) / 2,
+                right: x + divider_w / 2 + 1,
+                bottom: margin + (btn_h - dh) / 2 + dh,
+            });
+            x += divider_w;
+        }
+        for (bi, (action, icon, label, active, kind)) in group.iter().enumerate() {
+            if bi > 0 {
+                x += gap;
+            }
+            let rect = RECT { left: x, top: margin, right: x + btn_w, bottom: margin + btn_h };
+            buttons.push(BarButton {
+                action: *action,
+                rect,
+                icon: *icon,
+                label: *label,
+                active: *active,
+                kind: *kind,
+            });
+            x += btn_w;
+        }
+    }
+    ControlLayout {
+        width: x + margin,
+        height,
+        icon_px,
+        buttons,
+        dividers,
+    }
+}
+
+fn rect_contains(rc: &RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
 }
 
 /// 录屏叠加界面句柄；Drop 时自动请求叠加线程关闭窗口。
@@ -169,6 +288,7 @@ struct OverlayUi {
     borders: Vec<HWND>,
     countdown: HWND,
     control: HWND,
+    tooltip: HWND,
     hwnd_slot: Arc<Mutex<Option<isize>>>,
     scale: f32,
     font_big: HFONT,
@@ -177,9 +297,9 @@ struct OverlayUi {
     deadline: Instant,
     last_sec: i32,
     done_sent: bool,
-    buttons: Vec<BarButton>,
     control_visible: bool,
     shutting_down: bool,
+    hover: Option<BarAction>,
 }
 
 impl OverlayUi {
@@ -220,10 +340,16 @@ impl OverlayUi {
                 Phase::Closed => {}
             }
         }
+        if s.phase == Phase::Recording && self.control_visible {
+            self.refresh_tooltip(&s);
+        } else if s.phase != Phase::Recording {
+            self.hide_tooltip();
+        }
     }
 
     fn position_control(&mut self, s: &UiShared) {
-        let (bw, bh) = self.measure_control(s);
+        let layout = compute_control_layout(s, self.scale);
+        let (bw, bh) = (layout.width, layout.height);
         let (vs_x, vs_y, vs_w, vs_h) = unsafe {
             (
                 GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -259,52 +385,129 @@ impl OverlayUi {
                 bh,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            let radius = (10.0 * self.scale).round().max(4.0) as i32;
+            let radius = radius.min(bh / 2).max(1);
+            let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, radius * 2, radius * 2);
+            if !rgn.0.is_null() && SetWindowRgn(self.control, rgn, true) == 0 {
+                let _ = DeleteObject(HGDIOBJ(rgn.0));
+            }
         }
     }
 
-    fn button_specs(&self, s: &UiShared) -> Vec<(BarAction, &'static str, i32)> {
-        let mut specs = vec![
-            (BarAction::Stop, "停止", 56),
+    fn hide_tooltip(&mut self) {
+        if !self.tooltip.0.is_null() {
+            unsafe {
+                let _ = ShowWindow(self.tooltip, SW_HIDE);
+            }
+        }
+    }
+
+    /// 按当前悬停按钮更新并定位玻璃文字提示；无悬停时隐藏。
+    fn refresh_tooltip(&mut self, s: &UiShared) {
+        let Some(action) = self.hover else {
+            self.hide_tooltip();
+            return;
+        };
+        let layout = compute_control_layout(s, self.scale);
+        let Some(btn) = layout.buttons.iter().find(|b| b.action == action) else {
+            self.hide_tooltip();
+            return;
+        };
+        if self.tooltip.0.is_null() || self.control.0.is_null() {
+            return;
+        }
+        let label = btn.label;
+        let sc = self.scale.max(0.5);
+        let (tw, th) = unsafe {
+            let dc = GetDC(self.control);
+            if dc.0.is_null() {
+                (0, 0)
+            } else {
+                let old = SelectObject(dc, HGDIOBJ(self.font_mid.0));
+                let text: Vec<u16> = label.encode_utf16().collect();
+                let mut size = SIZE::default();
+                let _ = GetTextExtentPoint32W(dc, &text, &mut size);
+                SelectObject(dc, old);
+                ReleaseDC(self.control, dc);
+                (size.cx, size.cy)
+            }
+        };
+        let pad_x = (10.0 * sc).round().max(6.0) as i32;
+        let pad_y = (4.0 * sc).round().max(2.0) as i32;
+        let tip_w = (tw + pad_x * 2).max((36.0 * sc).round() as i32);
+        let tip_h = (th + pad_y * 2).max((24.0 * sc).round() as i32);
+        let (vs_x, vs_y, vs_w, vs_h) = unsafe {
             (
-                BarAction::Pause,
-                if s.paused { "继续" } else { "暂停" },
-                56,
-            ),
-        ];
-        if s.mic_available {
-            specs.push((
-                BarAction::Mic,
-                if s.mic_on { "麦克风 开" } else { "麦克风 关" },
-                86,
-            ));
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        let mut crc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.control, &mut crc);
         }
-        if s.sys_available {
-            specs.push((
-                BarAction::System,
-                if s.sys_on { "系统声音 开" } else { "系统声音 关" },
-                100,
-            ));
+        let gap = (6.0 * sc).round().max(4.0) as i32;
+        let mut x = crc.left + (btn.rect.left + btn.rect.right) / 2 - tip_w / 2;
+        let mut y = crc.bottom + gap;
+        if y + tip_h > vs_y + vs_h - 4 {
+            y = crc.top - gap - tip_h;
         }
-        specs.push((
-            BarAction::Clicks,
-            if s.show_clicks { "点击标记 开" } else { "点击标记 关" },
-            96,
-        ));
-        specs
+        x = x.clamp(vs_x + 4, (vs_x + vs_w - tip_w - 4).max(vs_x + 4));
+        y = y.clamp(vs_y + 4, (vs_y + vs_h - tip_h - 4).max(vs_y + 4));
+        unsafe {
+            let _ = SetWindowPos(
+                self.tooltip,
+                None,
+                x,
+                y,
+                tip_w,
+                tip_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let rgn = CreateRoundRectRgn(0, 0, tip_w + 1, tip_h + 1, tip_h, tip_h);
+            if !rgn.0.is_null() && SetWindowRgn(self.tooltip, rgn, true) == 0 {
+                let _ = DeleteObject(HGDIOBJ(rgn.0));
+            }
+            let _ = InvalidateRect(self.tooltip, None, false);
+            let _ = ShowWindow(self.tooltip, SW_SHOWNOACTIVATE);
+        }
     }
 
-    fn measure_control(&self, s: &UiShared) -> (i32, i32) {
-        let sc = self.scale;
-        let pad = (8.0 * sc).round() as i32;
-        let gap = (6.0 * sc).round() as i32;
-        let h = (38.0 * sc).round() as i32;
-        let total: i32 = self
-            .button_specs(s)
+    fn on_control_mouse_move(&mut self, hwnd: HWND, x: i32, y: i32) {
+        let s = self.state();
+        let layout = compute_control_layout(&s, self.scale);
+        let hover = layout
+            .buttons
             .iter()
-            .map(|(_, _, w)| (*w as f32 * sc).round() as i32)
-            .sum::<i32>()
-            + gap * (self.button_specs(s).len() as i32 - 1).max(0);
-        (total + pad * 2, h)
+            .find(|b| rect_contains(&b.rect, x, y))
+            .map(|b| b.action);
+        unsafe {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+        }
+        if hover != self.hover {
+            self.hover = hover;
+            unsafe {
+                let _ = InvalidateRect(self.control, None, false);
+            }
+            self.refresh_tooltip(&s);
+        }
+    }
+
+    fn clear_hover(&mut self) {
+        if self.hover.take().is_some() {
+            unsafe {
+                let _ = InvalidateRect(self.control, None, false);
+            }
+        }
+        self.hide_tooltip();
     }
 
     unsafe fn paint_border(&self, hwnd: HWND, hdc: HDC) {
@@ -333,9 +536,13 @@ impl OverlayUi {
         let s = self.state();
         let mut rc = RECT::default();
         let _ = GetClientRect(self.countdown, &mut rc);
-        let bg = CreateSolidBrush(colorref(22, 25, 33));
-        let _ = FillRect(hdc, &rc, bg);
-        let _ = DeleteObject(HGDIOBJ(bg.0));
+        let (w, h) = (rc.right, rc.bottom);
+        if w > 0 && h > 0 {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            // 与 overlay_thread 中 CreateRoundRectRgn 的 16*scale 椭圆直径对应（半径 8*scale）。
+            paint_glass_backdrop(&mut buf, w, h, (8.0 * self.scale).round().max(4.0));
+            present_bgra(hdc, &buf, w, h);
+        }
 
         let sec = match s.phase {
             Phase::Countdown => {
@@ -375,45 +582,83 @@ impl OverlayUi {
 
     unsafe fn paint_control(&mut self, hdc: HDC) {
         let s = self.state();
-        let mut rc = RECT::default();
-        let _ = GetClientRect(self.control, &mut rc);
-        let bg = CreateSolidBrush(colorref(28, 31, 40));
-        let _ = FillRect(hdc, &rc, bg);
-        let _ = DeleteObject(HGDIOBJ(bg.0));
-
-        let sc = self.scale;
-        let pad = (8.0 * sc).round() as i32;
-        let gap = (6.0 * sc).round() as i32;
-        let bh = (30.0 * sc).round() as i32;
-        let top = (rc.bottom - bh) / 2;
-        let specs = self.button_specs(&s);
-        let mut x = pad;
-        self.buttons.clear();
-        for (action, label, w) in specs {
-            let bw = (w as f32 * sc).round() as i32;
-            let rect = RECT {
-                left: x,
-                top,
-                right: x + bw,
-                bottom: top + bh,
-            };
-            self.buttons.push(BarButton { action, rect });
-            let (fill, border) = match action {
-                BarAction::Stop => (colorref(220, 68, 78), colorref(255, 120, 128)),
-                BarAction::Pause if s.paused => (colorref(245, 158, 11), colorref(255, 196, 96)),
-                BarAction::Pause => (colorref(59, 65, 80), colorref(92, 100, 120)),
-                BarAction::Mic if s.mic_on => (colorref(59, 130, 246), colorref(130, 176, 255)),
-                BarAction::Mic => (colorref(59, 65, 80), colorref(92, 100, 120)),
-                BarAction::System if s.sys_on => (colorref(59, 130, 246), colorref(130, 176, 255)),
-                BarAction::System => (colorref(59, 65, 80), colorref(92, 100, 120)),
-                BarAction::Clicks if s.show_clicks => (colorref(59, 130, 246), colorref(130, 176, 255)),
-                BarAction::Clicks => (colorref(59, 65, 80), colorref(92, 100, 120)),
-            };
-            fill_round_rect(hdc, rect, (7.0 * sc).round() as i32, fill, border);
-            let mut text = wide(label);
-            draw_text(hdc, self.font_mid, colorref(246, 248, 252), rect, &mut text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            x += bw + gap;
+        let layout = compute_control_layout(&s, self.scale);
+        let (w, h) = (layout.width, layout.height);
+        let sc = self.scale.max(0.5);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        paint_glass_backdrop(&mut buf, w, h, (10.0 * sc).min(h as f32 * 0.5));
+        for d in &layout.dividers {
+            fill_rect_buf(&mut buf, w, h, *d, BufRgba::new(255, 255, 255, 32));
         }
+        for b in &layout.buttons {
+            let hovered = self.hover == Some(b.action);
+            let bh = (b.rect.bottom - b.rect.top) as f32;
+            let radius = (7.0 * sc).min(bh * 0.5);
+            match b.kind {
+                BarKind::Stop => {
+                    if hovered {
+                        fill_round_rect_buf(
+                            &mut buf, w, h, b.rect, radius,
+                            BufRgba::new(255, 255, 255, 38), BufRgba::new(255, 255, 255, 38),
+                        );
+                        stroke_round_rect_buf(&mut buf, w, h, b.rect, radius, 1.0, BufRgba::new(255, 255, 255, 66));
+                    }
+                }
+                BarKind::Pause if b.active => {
+                    fill_round_rect_buf(
+                        &mut buf, w, h, b.rect, radius,
+                        BufRgba::new(245, 158, 11, 238), BufRgba::new(245, 158, 11, 238),
+                    );
+                    stroke_round_rect_buf(&mut buf, w, h, b.rect, radius, 1.0, BufRgba::new(255, 255, 255, 74));
+                }
+                BarKind::Toggle if b.active => {
+                    fill_round_rect_buf(
+                        &mut buf, w, h, b.rect, radius,
+                        BufRgba::new(72, 132, 255, 238), BufRgba::new(72, 132, 255, 238),
+                    );
+                    stroke_round_rect_buf(&mut buf, w, h, b.rect, radius, 1.0, BufRgba::new(255, 255, 255, 74));
+                }
+                _ if hovered => {
+                    fill_round_rect_buf(
+                        &mut buf, w, h, b.rect, radius,
+                        BufRgba::new(255, 255, 255, 38), BufRgba::new(255, 255, 255, 38),
+                    );
+                    stroke_round_rect_buf(&mut buf, w, h, b.rect, radius, 1.0, BufRgba::new(255, 255, 255, 66));
+                }
+                _ => {}
+            }
+            let fg = if b.kind == BarKind::Stop {
+                (255, 96, 104)
+            } else if b.active {
+                (255, 255, 255)
+            } else {
+                (238, 243, 252)
+            };
+            let bw = b.rect.right - b.rect.left;
+            let bh_i = b.rect.bottom - b.rect.top;
+            let ix = b.rect.left + (bw - layout.icon_px) / 2;
+            let iy = b.rect.top + (bh_i - layout.icon_px) / 2;
+            draw_icon_buf(&mut buf, w, h, b.icon, layout.icon_px, ix, iy, fg);
+        }
+        present_bgra(hdc, &buf, w, h);
+    }
+
+    unsafe fn paint_tooltip(&self, hdc: HDC) {
+        let Some(action) = self.hover else {
+            return;
+        };
+        let s = self.state();
+        let label = bar_tooltip(action, &s);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(self.tooltip, &mut rc);
+        let (w, h) = (rc.right, rc.bottom);
+        if w > 0 && h > 0 {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            paint_glass_backdrop(&mut buf, w, h, h as f32 * 0.5);
+            present_bgra(hdc, &buf, w, h);
+        }
+        let mut text = wide(label);
+        draw_text(hdc, self.font_mid, colorref(246, 248, 252), rc, &mut text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     fn on_timer(&mut self) {
@@ -472,8 +717,10 @@ impl OverlayUi {
     }
 
     fn on_control_click(&mut self, x: i32, y: i32) {
-        for b in &self.buttons {
-            if x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom {
+        let s = self.state();
+        let layout = compute_control_layout(&s, self.scale);
+        for b in &layout.buttons {
+            if rect_contains(&b.rect, x, y) {
                 let ev = match b.action {
                     BarAction::Stop => AppEvent::RecordStopRequested,
                     BarAction::Pause => AppEvent::RecordTogglePause,
@@ -523,16 +770,232 @@ unsafe fn draw_text(hdc: HDC, font: HFONT, color: COLORREF, mut rc: RECT, text: 
     SelectObject(hdc, old_font);
 }
 
-unsafe fn fill_round_rect(hdc: HDC, rc: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
-    let brush = CreateSolidBrush(fill);
-    let pen = CreatePen(PS_SOLID, 1, border);
-    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
-    let _ = DeleteObject(HGDIOBJ(pen.0));
-    let _ = DeleteObject(HGDIOBJ(brush.0));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BufRgba {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+impl BufRgba {
+    const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+}
+
+fn lerp_rgba(a: BufRgba, b: BufRgba, t: f32) -> BufRgba {
+    let t = t.clamp(0.0, 1.0);
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    BufRgba::new(l(a.r, b.r), l(a.g, b.g), l(a.b, b.b), l(a.a, b.a))
+}
+
+fn blend_buf(buf: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, c: BufRgba, coverage: f32) {
+    if x < 0 || y < 0 || x >= bw || y >= bh {
+        return;
+    }
+    let a = (coverage * (c.a as f32 / 255.0)).clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let idx = ((y * bw + x) * 4) as usize;
+    if idx + 3 >= buf.len() {
+        return;
+    }
+    let inv = 1.0 - a;
+    let db = buf[idx] as f32;
+    let dg = buf[idx + 1] as f32;
+    let dr = buf[idx + 2] as f32;
+    buf[idx] = (c.b as f32 * a + db * inv).round() as u8;
+    buf[idx + 1] = (c.g as f32 * a + dg * inv).round() as u8;
+    buf[idx + 2] = (c.r as f32 * a + dr * inv).round() as u8;
+    buf[idx + 3] = 255;
+}
+
+fn sd_round_rect(px: f32, py: f32, left: f32, top: f32, right: f32, bottom: f32, radius: f32) -> f32 {
+    let hw = (right - left) * 0.5;
+    let hh = (bottom - top) * 0.5;
+    let r = radius.clamp(0.0, hw.min(hh));
+    let cx = left + hw;
+    let cy = top + hh;
+    let dx = (px - cx).abs() - (hw - r);
+    let dy = (py - cy).abs() - (hh - r);
+    let ax = dx.max(0.0);
+    let ay = dy.max(0.0);
+    (ax * ax + ay * ay).sqrt() + dx.max(dy).min(0.0) - r
+}
+
+fn fill_round_rect_buf(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    rect: RECT,
+    radius: f32,
+    top: BufRgba,
+    bottom: BufRgba,
+) {
+    let rw = rect.right - rect.left;
+    let rh = rect.bottom - rect.top;
+    if rw <= 0 || rh <= 0 {
+        return;
+    }
+    let x0 = (rect.left - 1).max(0);
+    let y0 = (rect.top - 1).max(0);
+    let x1 = (rect.right + 1).min(bw);
+    let y1 = (rect.bottom + 1).min(bh);
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let t = ((py - rect.top as f32) / rh as f32).clamp(0.0, 1.0);
+        let color = lerp_rgba(top, bottom, t);
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let d = sd_round_rect(
+                px,
+                py,
+                rect.left as f32,
+                rect.top as f32,
+                rect.right as f32,
+                rect.bottom as f32,
+                radius,
+            );
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_buf(buf, bw, bh, x, y, color, cov);
+            }
+        }
+    }
+}
+
+fn stroke_round_rect_buf(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    rect: RECT,
+    radius: f32,
+    width: f32,
+    color: BufRgba,
+) {
+    let x0 = (rect.left - 1).max(0);
+    let y0 = (rect.top - 1).max(0);
+    let x1 = (rect.right + 1).min(bw);
+    let y1 = (rect.bottom + 1).min(bh);
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let d = sd_round_rect(
+                px,
+                py,
+                rect.left as f32,
+                rect.top as f32,
+                rect.right as f32,
+                rect.bottom as f32,
+                radius,
+            );
+            let cov = (0.5 - d).clamp(0.0, 1.0) * (d + width + 0.5).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_buf(buf, bw, bh, x, y, color, cov);
+            }
+        }
+    }
+}
+
+fn fill_rect_buf(buf: &mut [u8], bw: i32, bh: i32, rect: RECT, color: BufRgba) {
+    let x0 = rect.left.max(0);
+    let y0 = rect.top.max(0);
+    let x1 = rect.right.min(bw);
+    let y1 = rect.bottom.min(bh);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            blend_buf(buf, bw, bh, x, y, color, 1.0);
+        }
+    }
+}
+
+fn paint_glass_backdrop(buf: &mut [u8], w: i32, h: i32, radius: f32) {
+    let top = BufRgba::new(34, 38, 48, 255);
+    let bottom = BufRgba::new(24, 28, 36, 255);
+    for y in 0..h {
+        let t = if h > 1 { y as f32 / (h - 1) as f32 } else { 0.0 };
+        let c = lerp_rgba(top, bottom, t);
+        for x in 0..w {
+            blend_buf(buf, w, h, x, y, c, 1.0);
+        }
+    }
+    let rect = RECT { left: 0, top: 0, right: w, bottom: h };
+    stroke_round_rect_buf(buf, w, h, rect, radius, 1.0, BufRgba::new(255, 255, 255, 38));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_buf(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    icon: Icon,
+    px: i32,
+    x: i32,
+    y: i32,
+    rgb: (u8, u8, u8),
+) {
+    let Some(bmp) = craftools_icons::rasterize(icon, px.max(8) as u32) else {
+        return;
+    };
+    let (iw, ih) = (bmp.width as i32, bmp.height as i32);
+    for j in 0..ih {
+        for i in 0..iw {
+            let dx = x + i;
+            let dy = y + j;
+            if dx < 0 || dy < 0 || dx >= bw || dy >= bh {
+                continue;
+            }
+            let src_idx = ((j * iw + i) * 4) as usize;
+            let px_src = &bmp.rgba[src_idx..src_idx + 4];
+            let a = px_src[3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let inv = 255 - a;
+            let dst_idx = ((dy * bw + dx) * 4) as usize;
+            if dst_idx + 3 >= buf.len() {
+                continue;
+            }
+            let sr = (rgb.0 as u32 * a + 127) / 255;
+            let sg = (rgb.1 as u32 * a + 127) / 255;
+            let sb = (rgb.2 as u32 * a + 127) / 255;
+            buf[dst_idx] = ((sb * 255 + buf[dst_idx] as u32 * inv + 127) / 255) as u8;
+            buf[dst_idx + 1] = ((sg * 255 + buf[dst_idx + 1] as u32 * inv + 127) / 255) as u8;
+            buf[dst_idx + 2] = ((sr * 255 + buf[dst_idx + 2] as u32 * inv + 127) / 255) as u8;
+            buf[dst_idx + 3] = 255;
+        }
+    }
+}
+
+unsafe fn present_bgra(hdc: HDC, buf: &[u8], w: i32, h: i32) {
+    if w <= 0 || h <= 0 || buf.len() < (w * h * 4) as usize {
+        return;
+    }
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // 负值 = 自上而下
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+    let _ = StretchDIBits(
+        hdc,
+        0,
+        0,
+        w,
+        h,
+        0,
+        0,
+        w,
+        h,
+        Some(buf.as_ptr() as *const core::ffi::c_void),
+        &bmi,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
 }
 
 unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -550,6 +1013,8 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     ui.paint_countdown(hdc);
                 } else if hwnd == ui.control {
                     ui.paint_control(hdc);
+                } else if hwnd == ui.tooltip {
+                    ui.paint_tooltip(hdc);
                 } else {
                     ui.paint_border(hwnd, hdc);
                 }
@@ -572,6 +1037,18 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let x = (x as i16) as i32;
             let y = (y as i16) as i32;
             ui.on_control_click(x, y);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE if hwnd == ui.control => {
+            let x = (lparam.0 as i32) & 0xFFFF;
+            let y = ((lparam.0 as i32) >> 16) & 0xFFFF;
+            let x = (x as i16) as i32;
+            let y = (y as i16) as i32;
+            ui.on_control_mouse_move(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG if hwnd == ui.control => {
+            ui.clear_hover();
             LRESULT(0)
         }
         WM_SETCURSOR if hwnd == ui.control => {
@@ -752,7 +1229,29 @@ unsafe fn overlay_thread(
         Err(_) => HWND::default(),
     };
 
-    if borders.is_empty() || countdown.0.is_null() || control.0.is_null() {
+    let tooltip = match CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        PCWSTR(class.as_ptr()),
+        PCWSTR::null(),
+        WS_POPUP,
+        0,
+        0,
+        10,
+        10,
+        None,
+        None,
+        hinstance,
+        None,
+    ) {
+        Ok(h) => {
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 252, LWA_ALPHA);
+            hwnds.push(h);
+            h
+        }
+        Err(_) => HWND::default(),
+    };
+
+    if borders.is_empty() || countdown.0.is_null() || control.0.is_null() || tooltip.0.is_null() {
         for h in hwnds {
             let _ = DestroyWindow(h);
         }
@@ -769,6 +1268,7 @@ unsafe fn overlay_thread(
         borders,
         countdown,
         control,
+        tooltip,
         hwnd_slot: Arc::clone(&hwnd_slot),
         scale,
         font_big,
@@ -777,9 +1277,9 @@ unsafe fn overlay_thread(
         deadline: Instant::now() + Duration::from_secs_f32(COUNTDOWN_SECS),
         last_sec: 3,
         done_sent: false,
-        buttons: Vec::new(),
         control_visible: false,
         shutting_down: false,
+        hover: None,
     });
     let raw = Box::into_raw(ui);
     UI_PTR.with(|c| c.set(raw));
@@ -802,5 +1302,72 @@ unsafe fn overlay_thread(
     if UI_PTR.with(|c| !c.get().is_null()) {
         let ui = &mut *raw;
         ui.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(mic_available: bool, sys_available: bool) -> UiShared {
+        UiShared {
+            phase: Phase::Recording,
+            rect: CaptureRect { x: 0, y: 0, w: 800, h: 600 },
+            paused: false,
+            mic_on: true,
+            mic_available,
+            sys_on: false,
+            sys_available,
+            show_clicks: true,
+            cancel_sent: false,
+        }
+    }
+
+    #[test]
+    fn record_control_hides_unavailable_audio_toggles_and_keeps_controls_first() {
+        let layout = compute_control_layout(&shared(false, false), 1.0);
+        let actions: Vec<BarAction> = layout.buttons.iter().map(|b| b.action).collect();
+        assert_eq!(actions, vec![BarAction::Stop, BarAction::Pause, BarAction::Clicks]);
+        assert_eq!(layout.dividers.len(), 1);
+        assert_eq!(layout.buttons[0].kind, BarKind::Stop);
+        assert_eq!(layout.buttons[1].kind, BarKind::Pause);
+        assert_eq!(layout.buttons[2].kind, BarKind::Toggle);
+    }
+
+    #[test]
+    fn record_control_uses_screenshot_toolbar_button_metrics_and_spacing() {
+        let layout = compute_control_layout(&shared(true, true), 1.0);
+        assert_eq!(layout.height, 32);
+        assert_eq!(layout.icon_px, 15);
+        for b in &layout.buttons {
+            assert_eq!(b.rect.bottom - b.rect.top, 24);
+            assert_eq!(b.rect.right - b.rect.left, 26);
+        }
+        // 同组相邻按钮间距 3px，与截图工具条一致。
+        assert_eq!(layout.buttons[1].rect.left - layout.buttons[0].rect.right, 3);
+        assert_eq!(layout.buttons[3].rect.left - layout.buttons[2].rect.right, 3);
+        // 两组之间插入 8px 分隔区并绘制 1px 竖线。
+        let group_gap = layout.buttons[2].rect.left - layout.buttons[1].rect.right;
+        assert_eq!(group_gap, 8);
+        assert_eq!(layout.dividers[0].right - layout.dividers[0].left, 1);
+    }
+
+    #[test]
+    fn paused_record_control_shows_play_icon_and_marks_audio_toggles_active() {
+        let mut s = shared(true, true);
+        s.paused = true;
+        s.mic_on = true;
+        s.sys_on = true;
+        let layout = compute_control_layout(&s, 1.0);
+        let pause = layout.buttons.iter().find(|b| b.action == BarAction::Pause).unwrap();
+        assert_eq!(pause.icon, Icon::Play);
+        assert!(pause.active);
+        assert_eq!(pause.label, "继续录制");
+        let mic = layout.buttons.iter().find(|b| b.action == BarAction::Mic).unwrap();
+        let sys = layout.buttons.iter().find(|b| b.action == BarAction::System).unwrap();
+        let clicks = layout.buttons.iter().find(|b| b.action == BarAction::Clicks).unwrap();
+        assert!(mic.active && sys.active && clicks.active);
+        assert_eq!(mic.label, "麦克风 开");
+        assert_eq!(sys.label, "系统声音 开");
     }
 }
