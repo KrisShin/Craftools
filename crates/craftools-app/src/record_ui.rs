@@ -574,6 +574,17 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             ui.on_control_click(x, y);
             LRESULT(0)
         }
+        WM_SETCURSOR if hwnd == ui.control => {
+            // 控制条窗口没有系统标题栏，必须显式设置箭头光标，
+            // 否则分层窗口会把光标留成前一个窗口状态（悬停时出现转圈忙光标）。
+            if (lparam.0 as usize & 0xFFFF) as u32 == HTCLIENT {
+                if let Ok(c) = LoadCursorW(HINSTANCE(ptr::null_mut()), IDC_ARROW) {
+                    SetCursor(c);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CLOSE => {
             ui.shutdown();
             LRESULT(0)
@@ -630,10 +641,13 @@ unsafe fn overlay_thread(
 ) {
     let hinstance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
     let class = wide(CLASS_NAME);
+    let cursor = LoadCursorW(HINSTANCE(ptr::null_mut()), IDC_ARROW)
+        .unwrap_or(HCURSOR(ptr::null_mut()));
     let wc = WNDCLASSW {
         style: WNDCLASS_STYLES(CS_HREDRAW.0 | CS_VREDRAW.0),
         lpfnWndProc: Some(overlay_wndproc),
         hInstance: hinstance,
+        hCursor: cursor,
         lpszClassName: PCWSTR(class.as_ptr()),
         ..Default::default()
     };

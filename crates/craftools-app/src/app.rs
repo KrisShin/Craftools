@@ -27,7 +27,6 @@ use crate::winutil;
 pub enum View {
     Launcher,
     Settings,
-    RecordManager,
 }
 
 #[derive(Clone)]
@@ -70,8 +69,10 @@ pub struct CraftoolsApp {
 
     pub(crate) recorder: Option<Recorder>,
     pub(crate) recording_ui: Option<RecordingUi>,
-    /// 录屏管理页面状态（保留最近一次录屏，可随时再次进入导出）。
+    /// 录屏管理/视频编辑状态（保留最近一次载入的视频，可在设置「视频编辑」中裁剪导出）。
     pub(crate) record_manager: Option<crate::record_manager::RecordManagerState>,
+    /// 主动选择视频载入失败时的错误信息，显示在视频编辑页空状态中。
+    pub(crate) video_editor_error: Option<String>,
     pub(crate) settings: SettingsState,
     pub(crate) settings_tab: SettingsTab,
 
@@ -161,6 +162,7 @@ impl CraftoolsApp {
             recorder: None,
             recording_ui: None,
             record_manager: None,
+            video_editor_error: None,
             settings: SettingsState::default(),
             settings_tab: SettingsTab::Index,
             icons: IconCache::new(),
@@ -1377,14 +1379,6 @@ impl eframe::App for CraftoolsApp {
                         if esc {
                             self.go_launcher();
                         }
-                    }
-                }
-            }
-            View::RecordManager => {
-                if !self.closing {
-                    let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-                    if esc {
-                        self.go_launcher();
                     }
                 }
             }

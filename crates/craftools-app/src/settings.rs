@@ -18,6 +18,7 @@ pub(crate) enum SettingsTab {
     Launcher,
     Index,
     Capture,
+    VideoEditor,
     Awake,
     Packs,
     Shortcuts,
@@ -29,6 +30,7 @@ impl SettingsTab {
         (Self::Launcher, "启动器与书签", Icon::Sparkles),
         (Self::Index, "搜索索引", Icon::Database),
         (Self::Capture, "截图与录屏", Icon::Camera),
+        (Self::VideoEditor, "视频编辑", Icon::Video),
         (Self::Awake, "保持唤醒", Icon::Coffee),
         (Self::Packs, "组件包", Icon::Package),
         (Self::Shortcuts, "快捷键", Icon::Keyboard),
@@ -114,7 +116,8 @@ impl CraftoolsApp {
         let mut start_download = false;
         let mut pack_action: Option<PackAction> = None;
         let mut awake_action: Option<(AwakeMode, Option<u32>)> = None;
-        let mut theme_action: Option<crate::theme::ThemeMode> = None;
+        let mut awake_options_changed = false;
+        let mut awake_options_msg: Option<(String, bool)> = None;
 
         let rules = craftools_index::default_exclusion_rules();
         let pack_entries = self.packs.manifest().packs.clone();
@@ -272,8 +275,10 @@ impl CraftoolsApp {
                                         &default_recording,
                                         &mut save_dirs,
                                         &mut explicit_save,
-                                        &mut theme_action,
                                     );
+                                }
+                                SettingsTab::VideoEditor => {
+                                    self.ui_video_editor(ui, _ctx, &p);
                                 }
                                 SettingsTab::Awake => {
                                     ui_awake_settings(
@@ -344,9 +349,6 @@ impl CraftoolsApp {
                 })
                 .collect();
             want_save = true;
-        }
-        if let Some(mode) = theme_action {
-            self.set_theme(_ctx, mode);
         }
         if want_save && self.persist_config() && explicit_save {
             self.set_status("设置已保存", true);
@@ -998,7 +1000,6 @@ fn ui_capture_settings(
     default_recording: &std::path::Path,
     save_dirs: &mut bool,
     explicit_save: &mut bool,
-    theme_action: &mut Option<crate::theme::ThemeMode>,
 ) {
     settings_card(ui, p, |ui| {
         ui.set_width(ui.available_width());
@@ -1078,43 +1079,43 @@ fn ui_capture_settings(
         }
         if app.record_manager.is_some() {
             ui.add_space(6.0);
-            if theme::accent_button(ui, &mut app.icons, Icon::Video, "最近一次录屏管理", p, false)
+            if theme::accent_button(ui, &mut app.icons, Icon::Video, "最近一次录屏编辑", p, false)
                 .clicked()
             {
-                app.view = crate::app::View::RecordManager;
+                app.settings_tab = SettingsTab::VideoEditor;
             }
         }
     });
+}
 
-    ui.add_space(12.0);
-    settings_card(ui, p, |ui| {
-        ui.set_width(ui.available_width());
-        card_header(ui, &mut app.icons, Icon::Sun, "外观主题", p);
-        theme::centered_row(ui, 34.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
-                let active = app.theme == mode;
-                let resp = theme::glass_pill(
-                    ui,
-                    Some(&mut app.icons),
-                    Some(mode.icon()),
-                    mode.label(),
-                    active,
-                    p,
-                    32.0,
-                );
-                if resp.clicked() && !active {
-                    *theme_action = Some(mode);
-                }
-            }
-        });
-        ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new("主题切换立即生效并保存到 config.json。")
-                .size(11.0)
-                .color(p.text_muted),
-        );
-    });
+/// 解析「天 / 小时 / 分」输入框为总分钟数；空输入按 0 处理，拒绝负数、非数字、全 0 与过长时长。
+fn parse_awake_duration_input(days: &str, hours: &str, mins: &str) -> Result<u32, &'static str> {
+    fn part(s: &str) -> Result<u32, &'static str> {
+        let t = s.trim();
+        if t.is_empty() {
+            return Ok(0);
+        }
+        if !t.chars().all(|c| c.is_ascii_digit()) {
+            return Err("请输入非负整数天数/小时/分钟");
+        }
+        t.parse::<u32>().map_err(|_| "时长数值过大")
+    }
+    let d = part(days)?;
+    let h = part(hours)?;
+    let m = part(mins)?;
+    let total = d
+        .checked_mul(1440)
+        .and_then(|v| h.checked_mul(60).and_then(|hv| v.checked_add(hv)))
+        .and_then(|v| v.checked_add(m))
+        .ok_or("时长数值过大")?;
+    if total == 0 {
+        return Err("时长需大于 0");
+    }
+    // 上限 10 年，避免极端输入导致难以理解的超长计时。
+    if total > 10 * 366 * 24 * 60 {
+        return Err("时长不能超过 10 年");
+    }
+    Ok(total)
 }
 
 fn ui_awake_settings(

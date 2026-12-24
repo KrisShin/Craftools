@@ -413,6 +413,31 @@ pub fn button(
     p: &Palette,
     kind: ButtonKind,
 ) -> Response {
+    button_impl(ui, icons, icon, text, p, kind, true)
+}
+
+/// 支持禁用态的玻璃按钮；禁用时淡化材质、不响应点击，仅保留悬停提示。
+pub fn button_enabled(
+    ui: &mut Ui,
+    icons: Option<&mut IconCache>,
+    icon: Option<Icon>,
+    text: &str,
+    p: &Palette,
+    kind: ButtonKind,
+    enabled: bool,
+) -> Response {
+    button_impl(ui, icons, icon, text, p, kind, enabled)
+}
+
+fn button_impl(
+    ui: &mut Ui,
+    icons: Option<&mut IconCache>,
+    icon: Option<Icon>,
+    text: &str,
+    p: &Palette,
+    kind: ButtonKind,
+    enabled: bool,
+) -> Response {
     let ctx = ui.ctx().clone();
     let font = egui::FontId::proportional(13.0);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), p.text));
@@ -427,13 +452,26 @@ pub fn button(
     let width = (galley.size().x + pad_x * 2.0 + if icon.is_some() { icon_px + icon_gap } else { 0.0 })
         .max(if icon.is_some() { 64.0 } else { 44.0 });
     let size = egui::vec2(width.round(), height);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let hover_t = ctx.animate_bool_with_time(resp.id.with("hover"), resp.hovered(), tokens::MOTION_FAST);
-    let press_t = ctx.animate_bool_with_time(
-        resp.id.with("press"),
-        resp.is_pointer_button_down_on(),
-        tokens::MOTION_FAST * 0.5,
-    );
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hover_t = if enabled {
+        ctx.animate_bool_with_time(resp.id.with("hover"), resp.hovered(), tokens::MOTION_FAST)
+    } else {
+        0.0
+    };
+    let press_t = if enabled {
+        ctx.animate_bool_with_time(
+            resp.id.with("press"),
+            resp.is_pointer_button_down_on(),
+            tokens::MOTION_FAST * 0.5,
+        )
+    } else {
+        0.0
+    };
     let (mut spec, fg, radius) = match kind {
         ButtonKind::Primary => {
             let base = p.glass.accent.clone();
@@ -454,6 +492,12 @@ pub fn button(
     if kind == ButtonKind::Primary && hover_t > 0.0 {
         spec = spec.hovered(hover_t * 0.4);
     }
+    let fg = if enabled {
+        fg
+    } else {
+        spec = fade_spec(&spec, 0.45);
+        p.text_muted
+    };
     glass::paint_glass(ui.painter(), rect, radius, &spec);
 
     let content_w = galley.size().x + icon_gap + if icon.is_some() { icon_px } else { 0.0 };
@@ -473,7 +517,11 @@ pub fn button(
         font,
         fg,
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// 强调/次要按钮（保留既有接口）：主按钮用强调色玻璃，次按钮用交互控件玻璃。
@@ -491,6 +539,24 @@ pub fn accent_button(
         ButtonKind::Secondary
     };
     button(ui, Some(icons), Some(icon), text, p, kind)
+}
+
+/// 带禁用态的强调/次要按钮（用于不满足导出条件时置灰并保留提示）。
+pub fn accent_button_enabled(
+    ui: &mut Ui,
+    icons: &mut IconCache,
+    icon: Icon,
+    text: &str,
+    p: &Palette,
+    primary: bool,
+    enabled: bool,
+) -> Response {
+    let kind = if primary {
+        ButtonKind::Primary
+    } else {
+        ButtonKind::Secondary
+    };
+    button_enabled(ui, Some(icons), Some(icon), text, p, kind, enabled)
 }
 
 /// 纯文字按钮（次要/危险/幽灵）。

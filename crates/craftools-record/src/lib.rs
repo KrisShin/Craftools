@@ -18,10 +18,13 @@ mod audio;
 mod capture;
 mod editor;
 mod encoder;
+mod gif;
 
 pub use editor::{
-    default_export_path, export_recording, extract_frame, probe, ExportFormat, ExportOptions,
-    MediaInfo,
+    default_export_path, export_recording, export_recording_clips, export_recording_segments,
+    extract_frame, probe, validate_export_options, ExportFormat, ExportOptions, ExportSegment,
+    GIF_MAX_DURATION_SECS,
+    GIF_MAX_DIMENSION, MediaInfo,
 };
 
 use std::collections::VecDeque;

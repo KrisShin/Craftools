@@ -45,7 +45,6 @@ pub(crate) fn render(app: &mut CraftoolsApp, ctx: &egui::Context, _frame: &mut e
             match app.view {
                 View::Launcher => ui_launcher(app, ui, ctx, &p),
                 View::Settings => app.ui_settings(ui, ctx),
-                View::RecordManager => app.ui_record_manager(ui, ctx, &p),
             }
         });
 
@@ -166,7 +165,7 @@ fn ui_top_bar(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
                                 .clicked()
                             {
                                 app.open_settings();
-                            } else if matches!(app.view, View::Settings | View::RecordManager)
+                            } else if app.view == View::Settings
                                 && theme::icon_button_sized(
                                     ui,
                                     &mut app.icons,
