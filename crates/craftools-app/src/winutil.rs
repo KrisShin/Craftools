@@ -21,7 +21,9 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, DefWindowProcW, FindWindowW, GetCursorPos,
@@ -585,8 +587,33 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
     }
 }
 
-/// 当前进程工作集（物理内存占用，字节）。供状态栏展示本程序内存占用。
-pub fn process_working_set_bytes() -> u64 {
+/// 当前进程专用工作集（Active Private Working Set，字节），与 Windows 任务管理器
+/// 「内存」列口径一致：只统计本进程私有常驻页，不含共享 DLL/驱动代码与文件映射页。
+/// 使用 `PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize`；若系统未返回该字段则回退总工作集。
+pub fn process_private_working_set_bytes() -> u64 {
+    let mut pmc = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        )
+    };
+    if ok.is_ok() && pmc.PrivateWorkingSetSize > 0 {
+        pmc.PrivateWorkingSetSize as u64
+    } else if ok.is_ok() {
+        pmc.WorkingSetSize as u64
+    } else {
+        0
+    }
+}
+
+/// 测试辅助：返回系统统计的总工作集（含共享页），用于校验专用工作集口径不超过总工作集。
+#[cfg(test)]
+fn process_total_working_set_bytes() -> u64 {
     let mut pmc = PROCESS_MEMORY_COUNTERS {
         cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
@@ -628,4 +655,21 @@ pub fn unix_to_local_string(unix: i64) -> Option<String> {
         "{:04}-{:02}-{:02} {:02}:{:02}",
         local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reported_memory_is_private_working_set_not_total_working_set() {
+        let private = process_private_working_set_bytes();
+        let total = process_total_working_set_bytes();
+        assert!(private > 0, "private working set should be reported");
+        assert!(total > 0, "total working set should be queried for comparison");
+        assert!(
+            private < total,
+            "private working set ({private}) should exclude shared pages from total working set ({total})"
+        );
+    }
 }

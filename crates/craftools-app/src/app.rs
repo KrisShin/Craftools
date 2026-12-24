@@ -90,7 +90,7 @@ pub struct CraftoolsApp {
     pub(crate) tray_control: Option<TrayControl>,
     pub(crate) first_frame: bool,
     pub(crate) stats_cache: Option<(Instant, craftools_index::IndexStats)>,
-    /// 进程工作集缓存（每秒刷新一次，供页脚显示内存占用）。
+    /// 专用工作集缓存（每秒刷新一次，与任务管理器「内存」列同口径，供页脚显示）。
     pub(crate) memory_cache: Option<(Instant, u64)>,
     pub(crate) last_paint: Instant,
     /// 正在录制自定义快捷键的动作（None 表示未录制）。
@@ -386,14 +386,14 @@ impl CraftoolsApp {
         }
     }
 
-    /// 当前进程工作集（字节），缓存 1 秒避免每帧查询。
+    /// 当前进程专用工作集（字节，与任务管理器内存列一致），缓存 1 秒避免每帧查询。
     pub(crate) fn memory_bytes(&mut self) -> u64 {
         if let Some((at, bytes)) = self.memory_cache {
             if at.elapsed() < Duration::from_secs(1) {
                 return bytes;
             }
         }
-        let bytes = winutil::process_working_set_bytes();
+        let bytes = winutil::process_private_working_set_bytes();
         self.memory_cache = Some((Instant::now(), bytes));
         bytes
     }
