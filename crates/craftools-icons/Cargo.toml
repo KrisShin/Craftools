@@ -1,0 +1,8 @@
+[package]
+name = "craftools-icons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+resvg = { version = "0.45", default-features = false }

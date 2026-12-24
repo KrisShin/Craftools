@@ -1,0 +1,43 @@
+[package]
+name = "craftools-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Craftools"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+# egui/eframe 0.31 与 rustc 1.99 组合未验证，改用 crates.io 稳定版 0.32（API 基本一致）。
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.32"
+image = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+craftools-core = { path = "../craftools-core" }
+craftools-icons = { path = "../craftools-icons" }
+craftools-index = { path = "../craftools-index" }
+craftools-capture = { path = "../craftools-capture" }
+craftools-record = { path = "../craftools-record" }
+craftools-packs = { path = "../craftools-packs" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime",
+    "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Time",
+    "Win32_System_ProcessStatus",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_Packaging_Appx",
+] }

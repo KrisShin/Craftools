@@ -1,0 +1,347 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::paths;
+
+pub const CONFIG_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppConfig {
+    /// 配置格式版本
+    #[serde(default = "default_version")]
+    pub version: u32,
+    /// 索引根目录，如 `C:\`、`D:\`
+    #[serde(default = "default_index_roots")]
+    pub index_roots: Vec<String>,
+    /// 按规则 id 覆盖默认排除开关（true=启用排除，false=停用）
+    #[serde(default)]
+    pub exclusion_overrides: HashMap<String, bool>,
+    /// 用户自定义排除项：目录名（不含分隔符）或完整路径前缀
+    #[serde(default)]
+    pub extra_exclusions: Vec<String>,
+    /// 白名单路径前缀（优先级高于排除规则）
+    #[serde(default)]
+    pub whitelist: Vec<String>,
+    #[serde(default)]
+    pub screenshot_dir: Option<String>,
+    #[serde(default)]
+    pub recording_dir: Option<String>,
+    #[serde(default = "default_fps")]
+    pub record_fps: u32,
+    /// 预留：可选组件包远程清单地址（当前版本尚未读取，默认使用内置清单）
+    #[serde(default)]
+    pub pack_manifest_url: Option<String>,
+    /// 界面主题：`dark` 或 `light`
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// 液态玻璃效果开关（关闭为普通亚克力毛玻璃）
+    #[serde(default = "default_liquid_glass")]
+    pub liquid_glass: bool,
+    /// 保持唤醒模式：`off` / `system` / `system_and_display`
+    #[serde(default = "default_awake_mode")]
+    pub awake_mode: String,
+    /// 保持唤醒时长（分钟，None=无限期）
+    #[serde(default)]
+    pub awake_minutes: Option<u32>,
+    /// 本地书签（`bm:` 前缀搜索）
+    #[serde(default)]
+    pub bookmarks: Vec<Bookmark>,
+    /// 启动器是否保留上一次搜索的查询与结果（关闭后每次隐藏/唤起都会清空）
+    #[serde(default = "default_keep_last_results")]
+    pub keep_last_results: bool,
+    /// 托盘图标左键单击动作：`launcher`（默认）/ `settings` / `screenshot` / `pin` / `record` /
+    /// `awake` / `theme` / `rebuild` / `update`；未知值按 `launcher` 处理。
+    #[serde(default = "default_tray_click_action")]
+    pub tray_click_action: String,
+    /// 可自定义全局热键
+    #[serde(default)]
+    pub hotkeys: crate::hotkeys::HotkeyConfig,
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_liquid_glass() -> bool {
+    true
+}
+
+fn default_keep_last_results() -> bool {
+    true
+}
+
+fn default_tray_click_action() -> String {
+    "launcher".to_string()
+}
+
+fn default_awake_mode() -> String {
+    "system_and_display".to_string()
+}
+
+fn default_version() -> u32 {
+    CONFIG_VERSION
+}
+
+fn default_fps() -> u32 {
+    30
+}
+
+fn default_index_roots() -> Vec<String> {
+    detect_fixed_drives()
+}
+
+fn detect_fixed_drives() -> Vec<String> {
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW};
+    use windows::core::PCWSTR;
+
+    const DRIVE_FIXED: u32 = 3;
+    let mut out = Vec::new();
+    unsafe {
+        let needed = GetLogicalDriveStringsW(None);
+        if needed == 0 {
+            return out;
+        }
+        let mut buf = vec![0u16; needed as usize + 2];
+        let written = GetLogicalDriveStringsW(Some(&mut buf[..needed as usize + 1]));
+        if written == 0 {
+            return out;
+        }
+        let mut idx = 0usize;
+        while idx < written as usize && buf[idx] != 0 {
+            let start = idx;
+            while buf[idx] != 0 {
+                idx += 1;
+            }
+            let root = String::from_utf16_lossy(&buf[start..idx]);
+            if !root.is_empty() {
+                let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+                if GetDriveTypeW(PCWSTR(wide.as_ptr())) == DRIVE_FIXED {
+                    out.push(root);
+                }
+            }
+            idx += 1;
+        }
+    }
+    if out.is_empty() {
+        out.push("C:\\".to_string());
+    }
+    out
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            index_roots: default_index_roots(),
+            exclusion_overrides: HashMap::new(),
+            extra_exclusions: Vec::new(),
+            whitelist: Vec::new(),
+            screenshot_dir: None,
+            recording_dir: None,
+            record_fps: default_fps(),
+            pack_manifest_url: None,
+            theme: default_theme(),
+            liquid_glass: default_liquid_glass(),
+            awake_mode: default_awake_mode(),
+            awake_minutes: None,
+            bookmarks: Vec::new(),
+            keep_last_results: default_keep_last_results(),
+            tray_click_action: default_tray_click_action(),
+            hotkeys: crate::hotkeys::HotkeyConfig::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> PathBuf {
+        paths::config_dir().join("config.json")
+    }
+
+    /// 配置备份路径：与主配置同目录，随每次保存更新，供主文件缺失（重装/覆盖误删）时恢复。
+    pub fn config_backup_path() -> PathBuf {
+        paths::config_dir().join("config.backup.json")
+    }
+
+    /// 读取配置；主文件缺失时尝试本地备份恢复；主文件存在但损坏时只 WARN 并回退默认，
+    /// 不覆盖原文件（保留给用户手工修复）。
+    pub fn load() -> Self {
+        Self::load_from(&Self::config_path(), &Self::config_backup_path())
+    }
+
+    fn load_from(primary: &std::path::Path, backup: &std::path::Path) -> Self {
+        match std::fs::read_to_string(primary) {
+            Ok(s) => match serde_json::from_str::<AppConfig>(&s) {
+                Ok(cfg) => {
+                    // 旧版本/首次升级后主配置有效但尚无本地备份时补写一份，供重装/覆盖恢复。
+                    if !backup.exists() {
+                        if let Err(e) = std::fs::write(backup, &s) {
+                            crate::logging::write(
+                                "WARN",
+                                &format!("config backup create failed: {e}"),
+                            );
+                        }
+                    }
+                    cfg
+                }
+                Err(e) => {
+                    crate::logging::write("WARN", &format!("config parse failed: {e}; using defaults"));
+                    Self::default()
+                }
+            },
+            Err(_) => match std::fs::read_to_string(backup) {
+                Ok(s) => match serde_json::from_str::<AppConfig>(&s) {
+                    Ok(cfg) => {
+                        crate::logging::write(
+                            "WARN",
+                            "config.json missing; recovered settings from config.backup.json",
+                        );
+                        cfg
+                    }
+                    Err(e) => {
+                        crate::logging::write("WARN", &format!("config backup parse failed: {e}; using defaults"));
+                        Self::default()
+                    }
+                },
+                Err(_) => Self::default(),
+            },
+        }
+    }
+
+    /// 原子保存：主配置与备份均为写临时文件后 rename；主文件成功即视为保存成功，
+    /// 备份失败只记 WARN（不破坏已成功落盘的主配置）。
+    pub fn save(&self) -> Result<()> {
+        let dir = paths::config_dir();
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        self.save_to(&Self::config_path(), &Self::config_backup_path())
+    }
+
+    fn save_to(&self, primary: &std::path::Path, backup: &std::path::Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        let tmp = primary.with_extension("json.tmp");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, primary)?;
+        let backup_tmp = backup.with_extension("json.tmp");
+        let backup_res = std::fs::write(&backup_tmp, &bytes)
+            .and_then(|_| std::fs::rename(&backup_tmp, backup));
+        if let Err(e) = backup_res {
+            crate::logging::write("WARN", &format!("config backup save failed: {e}"));
+        }
+        Ok(())
+    }
+
+    pub fn screenshot_dir(&self) -> PathBuf {
+        self.screenshot_dir
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(paths::default_screenshot_dir)
+    }
+
+    pub fn recording_dir(&self) -> PathBuf {
+        self.recording_dir
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(paths::default_recording_dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_without_keep_last_results_defaults_to_keeping_results() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(cfg.keep_last_results);
+    }
+
+    #[test]
+    fn keep_last_results_can_be_disabled_and_round_trips() {
+        let mut cfg = AppConfig::default();
+        cfg.keep_last_results = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!back.keep_last_results);
+    }
+
+    #[test]
+    fn legacy_config_without_tray_click_action_defaults_to_launcher() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert_eq!(cfg.tray_click_action, "launcher");
+    }
+
+    #[test]
+    fn tray_click_action_round_trips_through_config() {
+        let cfg = AppConfig {
+            tray_click_action: "settings".to_string(),
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.tray_click_action, "settings");
+    }
+
+    fn temp_config_paths(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir()
+            .join("craftools-core-config-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.join("config.json"), dir.join("config.backup.json"))
+    }
+
+    #[test]
+    fn saved_config_is_recoverable_from_local_backup_when_primary_is_missing() {
+        let (primary, backup) = temp_config_paths("recover");
+        let mut cfg = AppConfig::default();
+        cfg.theme = "light".to_string();
+        cfg.record_fps = 45;
+        cfg.hotkeys.search = "Ctrl+Alt+Space".to_string();
+        cfg.extra_exclusions.push("node_modules".to_string());
+        cfg.save_to(&primary, &backup).unwrap();
+        assert!(primary.exists() && backup.exists());
+        std::fs::remove_file(&primary).unwrap();
+        let recovered = AppConfig::load_from(&primary, &backup);
+        assert_eq!(recovered.theme, "light");
+        assert_eq!(recovered.record_fps, 45);
+        assert_eq!(recovered.hotkeys.search, "Ctrl+Alt+Space");
+        assert_eq!(recovered.extra_exclusions, vec!["node_modules".to_string()]);
+        let _ = std::fs::remove_dir_all(primary.parent().unwrap());
+    }
+
+    #[test]
+    fn corrupt_primary_config_falls_back_to_defaults_without_overwriting_file() {
+        let (primary, backup) = temp_config_paths("corrupt");
+        std::fs::write(&primary, "{ not valid json").unwrap();
+        let cfg = AppConfig::load_from(&primary, &backup);
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(std::fs::read_to_string(&primary).unwrap(), "{ not valid json");
+        assert!(!backup.exists(), "corrupt primary must not produce a backup");
+        let _ = std::fs::remove_dir_all(primary.parent().unwrap());
+    }
+
+    #[test]
+    fn valid_primary_without_backup_creates_local_backup_on_load() {
+        let (primary, backup) = temp_config_paths("backfill");
+        let mut cfg = AppConfig::default();
+        cfg.theme = "light".to_string();
+        std::fs::write(&primary, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        assert!(!backup.exists());
+        let loaded = AppConfig::load_from(&primary, &backup);
+        assert_eq!(loaded.theme, "light");
+        assert!(backup.exists());
+        let backed: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&backup).unwrap()).unwrap();
+        assert_eq!(backed.theme, "light");
+        let _ = std::fs::remove_dir_all(primary.parent().unwrap());
+    }
+}

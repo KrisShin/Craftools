@@ -1,0 +1,272 @@
+# 架构设计
+
+## 1. Crate 划分与依赖
+
+```
+                 ┌───────────────────────────────┐
+                 │           craftools-app             │  Craftools.exe
+                 │ tray / hotkeys / egui UI /    │
+                 │ preview / settings / updater  │
+                 └───┬───────┬───────┬───────┬───┘
+                     │       │       │       │
+              ┌──────▼──┐ ┌──▼────┐ ┌▼──────┐ ┌▼────────┐ ┌──────────┐
+              │craftools-index│ │craftools-   │ │craftools-   │ │craftools-packs│ │ craftools-core │
+              │         │ │capture│ │record │ │         │ │(config/  │
+              │         │ │       │ │       │ │         │ │ paths/log)│
+              └────┬────┘ └───┬───┘ └───────┘ └─────────┘ └──────────┘
+                   │          │
+                   │    ┌─────▼─────┐
+                   └───►│ craftools-icons │ (44 个内置 SVG，egui 与 GDI 共用)
+                        └───────────┘
+```
+
+- 五个功能 crate（`craftools-index` / `craftools-capture` / `craftools-record` / `craftools-packs` / `craftools-icons`）相互独立、可单独 `cargo test -p <crate>`；其中仅 `craftools-capture` 依赖 `craftools-icons` 复用截图工具条 SVG 图标，其余不互相依赖。
+- `craftools-core` 提供配置、路径、日志、单实例、热键解析、保持唤醒与更新器等通用能力，被 `craftools-app` 使用；其他 crate 通过参数接收路径/配置，不直接依赖 `craftools-core`。
+- 新代码全部 MIT。
+
+## 2. 进程与线程模型（MVP：单进程）
+
+`Craftools.exe` 只有一个进程，所有模块按需启停：
+
+| 线程/执行体 | 归属 | 职责 |
+| :--- | :--- | :--- |
+| 主线程 | `craftools-app` (eframe/egui) | 窗口渲染、启动器搜索框/结果列表、设置页、预览面板 |
+| 热键/托盘线程 | `craftools-app` | 创建 message-only 窗口，按 `HOTKEY_ACTIONS` 顺序 `RegisterHotKey` 注册非空绑定（ID 1..=10），`Shell_NotifyIconW` 托盘图标/菜单与隐藏态气泡提示（`NIM_MODIFY` + `NIF_INFO`）；收到事件通过 `std::sync::mpsc` 发给 UI、调用 `egui::Context::request_repaint()` 并向隐藏主窗口投递 `WM_PAINT` |
+| 索引构建线程池 | `craftools-index` | 多线程目录枚举、写分块快照（rayon 线程池） |
+| 变更监听线程 | `craftools-index` | 每根目录一个 `ReadDirectoryChangesW` 监听，脏目录防抖后重枚举更新内存 delta |
+| 截图浮层线程 | `craftools-capture` | `start_region_capture` 内部创建全屏透明置顶窗口 + 自身消息循环 |
+| 贴图窗口线程 | `craftools-capture` | `pin_image_from_clipboard` 创建置顶贴图窗口 |
+| 录屏线程 | `craftools-record` | 采集 + 编码 + 写文件；`stop` 时合并封装 |
+| 保持唤醒线程 | `craftools-core::awake` | 独立工作线程调用 `SetThreadExecutionState`，每 30 秒重申状态；定时模式按 `GetLastInputInfo` 系统空闲时长到期，到期/关闭时恢复 `ES_CONTINUOUS` |
+| 组件包下载线程 | `craftools-packs` | 后台下载/校验/解压，状态加锁查询 |
+
+- 截图浮层、贴图窗口、录屏都在独立线程中创建自己的窗口与消息循环，不依赖主线程事件循环，也不阻塞 egui。
+- 所有跨线程通知只通过通道/原子变量；窗口句柄不跨线程共享。
+
+## 3. Crate 接口契约
+
+接口位于各 crate `src/lib.rs` 的 `pub` 项，按此签名实现；如需扩展可新增，不要破坏已有签名。
+
+### 3.1 craftools-core（由主控实现）
+
+- `paths`：`data_dir()`、`config_dir()`、`index_dir()`、`packs_dir()`、`logs_dir()`、`update_dir()`、`default_screenshot_dir()`、`default_recording_dir()`（按需创建）；`migrate_legacy_data_dir()` 在启动最早阶段把旧版 `%LOCALAPPDATA%\Tools10` 迁移到 `%LOCALAPPDATA%\Craftools`（新目录已存在时不覆盖；重命名失败时退回递归复制）。
+- `config`：`AppConfig`（serde JSON，`CONFIG_VERSION = 1`，全字段带 `#[serde(default)]` 以兼容旧配置；解析失败只写 WARN 并回退默认，不覆盖原文件）：
+  - `version: u32`（配置格式版本）
+  - `index_roots: Vec<String>`（默认自动探测所有本地固定盘，如 `C:\`、`D:\`）
+  - `exclusion_overrides: HashMap<String, bool>`（按规则 id 覆盖默认开关）
+  - `extra_exclusions: Vec<String>`（自定义目录名或路径前缀）
+  - `whitelist: Vec<String>`（不排除的路径前缀）
+  - `screenshot_dir: Option<String>`、`recording_dir: Option<String>`
+  - `record_fps: u32`（默认 30）
+  - `pack_manifest_url: Option<String>`（预留，当前版本尚未读取，使用内置清单）
+  - `theme: String`（`dark` / `light`，默认 `dark`）、`liquid_glass: bool`（默认 `true`）
+  - `awake_mode: String`（`off` / `system` / `system_and_display`）、`awake_minutes: Option<u32>`（`None` = 无限期）
+  - `bookmarks: Vec<Bookmark { name, url }>`（`bm:` 前缀搜索）
+  - `keep_last_results: bool`（默认 `true`；关闭后隐藏启动器时清空上一次查询与结果）
+  - `hotkeys: HotkeyConfig`（`search` / `screenshot` / `pin` / `record` 默认绑定，`awake` / `settings` / `theme` / `rebuild` / `update` / `quit` 可选且默认空串=未绑定；全部字段 `#[serde(default)]` 兼容旧配置，见 `hotkeys.rs` 的 `HOTKEY_ACTIONS`）
+  - `tray_click_action: String`（托盘左键动作，默认 `launcher`，可选 `settings`/`screenshot`/`pin`/`record`/`awake`/`theme`/`rebuild`/`update`；未知值回退 `launcher`），在设置页「快捷键」选择并即时保存。
+  - `load()` / `save()`（原子写 `config.json.tmp` 后 rename；同目录保留 `config.backup.json`：保存时同步写备份，主文件缺失时从备份恢复并记 WARN，主文件解析失败仍回退默认且不覆盖原文件）。
+- `logging`：初始化文件日志 `craftools.log`，宏 `log_info!/log_warn!/log_error!`。
+- `single_instance`：命名互斥量 `Local\Craftools_SingleInstance`。
+- `updater`：`check_latest(current_version) -> Result<UpdateInfo>`（可从环境变量 `CRAFTOOLS_REPO` 覆盖仓库地址以便测试）、`compare_versions`、`verify_sha256_file`（流式 SHA-256）、`download_and_stage`（强制按 zip 资产名从 `SHA256SUMS.txt` 校验，缺失或校验失败即拒绝更新）、`apply_update_and_restart`（替换或启动失败时回滚）。
+
+### 3.2 craftools-index
+
+```rust
+pub struct IndexOptions {
+    pub roots: Vec<PathBuf>,          // 如 ["C:\\", "D:\\"]
+    pub rules: Vec<ExclusionRule>,    // 默认 + 用户覆盖后的完整规则列表
+    pub whitelist: Vec<PathBuf>,      // 白名单路径
+    pub data_dir: PathBuf,            // 索引根目录：manifest.json 与 chunks/ 直接放在此目录下；app 传 craftools_core::paths::index_dir()
+}
+#[derive(Clone, Debug)]
+pub struct ExclusionRule { pub id: String, pub pattern: String, pub kind: RuleKind, pub enabled: bool, pub builtin: bool }
+#[derive(Clone, Debug, PartialEq)]
+pub enum RuleKind { DirName, PathPrefix }
+#[derive(Clone, Debug)]
+pub struct SearchResult { pub path: PathBuf, pub name: String, pub is_dir: bool, pub size: u64, pub modified: u32 /* unix secs */ }
+#[derive(Clone, Debug, Default)]
+pub struct IndexStats {
+    pub entries: u64, pub files: u64, pub dirs: u64, pub cache_bytes: u64,
+    pub scanning: bool, pub progress_scanned: u64, pub progress_total: u64,
+    pub ready: bool, pub excluded_entries: u64, pub last_updated: u32,
+}
+pub struct SearchEngine { /* ... */ }
+impl SearchEngine {
+    pub fn open(opts: IndexOptions) -> anyhow::Result<Self>;     // 加载快照/初始化，不阻塞全量构建
+    pub fn open_existing(data_dir: &Path) -> anyhow::Result<Self>; // 只读加载已有快照（忽略 config_hash），用于 CLI
+    pub fn start(&self);                                          // 启动后台构建 + 每根一个 RDCW 监听 + 对账，幂等
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchResult>;
+    pub fn stats(&self) -> IndexStats;
+    pub fn rebuild(&self) -> anyhow::Result<()>;                  // 清空缓存并后台重建
+    pub fn wait_until_ready(&self, timeout: std::time::Duration) -> bool; // 测试用
+    pub fn shutdown(&self);                                       // 停线程并尽力把 delta 写回 chunk
+    pub fn shutdown_fast(&self);                                  // 停线程并丢弃内存 delta（不重扫 chunk；供应用退出，下次启动对账恢复）
+    pub fn error_count(&self) -> u64;                             // 扫描中跳过的权限/IO 错误数
+    pub fn data_dir(&self) -> &Path;
+}
+pub fn default_exclusion_rules() -> Vec<ExclusionRule>;
+pub use format::{Manifest, FORMAT_VERSION};
+```
+
+- `search` 在任意时刻可调用；构建/更新期间返回已生效的部分，结果按相关度/排序返回，必须线程安全（`&self`）。
+- 排序：名称升序为主；对包含路径片段的查询可按匹配质量优先。
+
+### 3.3 craftools-capture
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+#[derive(Clone)]
+pub struct CaptureOptions {
+    pub save_dir: PathBuf,
+    pub auto_copy: bool,     // 选区完成时是否自动复制（工具条仍可手动操作）
+    pub allow_pin: bool,     // 工具条显示“贴图”
+    pub on_action: Option<CaptureActionHandler>, // Arc<dyn Fn(CaptureAction) + Send + Sync>，用于回传录屏/提示
+}
+#[derive(Clone, Debug)]
+pub enum CaptureAction {
+    Record(Rect),            // 按选区开始区域录屏
+    Notice { ok: bool, text: String }, // OCR 等操作结果通知
+}
+pub fn ocr_available() -> bool; // Windows.Media.Ocr 是否可用，不可用时浮层隐藏 OCR 按钮
+pub struct ImageBuf { pub width: u32, pub height: u32, pub data: Vec<u8> } // 预乘 BGRA
+pub fn start_region_capture(opts: CaptureOptions) -> anyhow::Result<()>; // 立即返回，内部线程运行
+pub fn start_region_select_for_record(opts: CaptureOptions) -> anyhow::Result<()>; // 只选区不标注，松手后通过 on_action 回传 CaptureAction::Record(rect)
+pub fn pin_image_from_clipboard() -> anyhow::Result<()>;                // 立即返回
+pub fn pin_image_bytes(buf: ImageBuf) -> anyhow::Result<()>;            // 直接贴图（供标注后使用）
+```
+
+- 截图浮层行为：选区建立前按 `EnumWindows` z 序感知光标下可见顶层窗口（跳过桌面/任务栏等系统壳层与 DWM cloaked 窗口，取 DWM 扩展边界），悬停高亮并支持单击选中整窗、拖动端点吸附窗口边缘；建立选区后 `Ctrl+C` 将选区合成图复制到剪贴板并关闭浮层（与工具条「复制」一致）。窗口选择逻辑位于内部模块 `winpick`，不改变上述公开 API。
+
+### 3.4 craftools-record
+
+```rust
+#[derive(Clone, Debug)]
+pub struct RecordOptions {
+    pub output_dir: PathBuf,
+    pub fps: u32,                 // 默认 30
+    pub quality: u8,              // 0..=100，默认 75
+    pub region: Option<Rect>,     // None = 主显示器
+    pub capture_cursor: bool,     // 默认 true
+    pub audio_loopback: bool,     // 是否开启系统声音 loopback 音轨（无播放设备时忽略，录制中可动态开关）
+    pub capture_mic: bool,        // 是否开启麦克风音轨（无录音设备时忽略，录制中可动态开关）
+    pub show_clicks: bool,        // 是否标记鼠标点击位置（录制中可动态开关）
+}
+#[derive(Clone, Debug)]
+pub struct RecordingInfo { pub output_path: PathBuf, pub duration_secs: f32, pub frames: u64 }
+pub struct Recorder { /* ... */ }
+impl Recorder {
+    pub fn start(opts: RecordOptions) -> anyhow::Result<Self>;
+    pub fn is_recording(&self) -> bool;
+    pub fn output_path(&self) -> Option<&Path>;
+    pub fn set_paused(&self, paused: bool);   // 暂停时不写帧/音频，时间戳按活动时间推进
+    pub fn is_paused(&self) -> bool;
+    pub fn set_mic_enabled(&self, enabled: bool); // 运行时开关麦克风音轨
+    pub fn mic_enabled(&self) -> bool;
+    pub fn set_show_clicks(&self, show: bool);    // 运行时开关点击位置标记
+    pub fn show_clicks(&self) -> bool;
+    pub fn has_audio(&self) -> bool;              // 输出是否含 AAC 音轨；编码器创建失败时回退纯视频
+    pub fn stop(self) -> anyhow::Result<RecordingInfo>; // Drop 也会收尾
+}
+pub fn is_supported() -> bool;
+pub fn mic_available() -> bool; // 系统是否存在可用的 waveIn 录音设备（无设备时界面隐藏麦克风按钮）
+// 自测入口：render_synthetic_frame / selftest_synthetic（bin: record_selftest）
+```
+
+### 3.5 craftools-packs
+
+```rust
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PackManifestEntry {
+    pub id: String, pub name: String, pub description: String,
+    pub kind: String, pub version: String, pub size_bytes: u64,
+    pub sha256: String, pub urls: Vec<String>,
+    #[serde(default)] pub depends_on: Vec<String>,
+    #[serde(default)] pub requires_elevation: bool,
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PackManifest { pub schema: u32, pub packs: Vec<PackManifestEntry> }
+#[derive(Clone, Debug, PartialEq)]
+pub enum InstallStatus { NotInstalled, Installed { version: String, path: PathBuf, size_bytes: u64 }, Downloading { progress: f32 }, Failed { error: String } }
+pub struct PackManager { /* ... */ }
+impl PackManager {
+    pub fn new(root_dir: PathBuf, manifest: PackManifest) -> Self;
+    pub fn manifest(&self) -> &PackManifest;
+    pub fn root_dir(&self) -> &Path;
+    pub fn entry(&self, id: &str) -> Option<&PackManifestEntry>;
+    pub fn status(&self, id: &str) -> InstallStatus;
+    pub fn install_async(&self, id: &str) -> anyhow::Result<()>;
+    pub fn install_blocking(&self, id: &str, progress: Option<Box<dyn Fn(f32) + Send>>) -> anyhow::Result<PathBuf>;
+    pub fn install_from_file(&self, id: &str, archive: &Path) -> anyhow::Result<PathBuf>; // 离线导入 zip
+    pub fn uninstall(&self, id: &str) -> anyhow::Result<()>;
+    pub fn builtin_manifest() -> PackManifest; // 内置示例 manifest（OCR 运行时/模型）
+}
+// <root_dir>/state.json 原子写入：InstalledRecord / StateFile / STATE_FILE_NAME / STATE_SCHEMA
+```
+
+### 3.6 craftools-icons
+
+```rust
+pub enum Icon { /* 44 个单色 24×24 SVG 图标 */ }
+impl Icon {
+    pub const ALL: &'static [Icon];
+    pub fn name(&self) -> &'static str;
+    pub fn svg(&self) -> &'static str; // include_str! 嵌入
+}
+pub struct Bitmap { pub width: u32, pub height: u32, pub rgba: Vec<u8> } // 预乘 RGBA 白色字形
+impl Bitmap { pub fn tint_bgra(&self, r: u8, g: u8, b: u8) -> Vec<u8>; }
+pub fn rasterize(icon: Icon, size: u32) -> Option<Bitmap>; // resvg，无文本/字体特性
+```
+
+## 4. 关键数据流
+
+### 4.1 搜索
+
+1. `Alt+Space` → 热键线程 → 事件通道 → 主线程显示窗口并聚焦输入框。
+2. 每次文本变化调用 `engine.search(query, limit)`（已建索引部分即时返回）。
+3. 引擎内部：解析查询为词项/过滤条件 → 多线程扫描各 chunk 的热区（`name_meta`/`name_off` + 名字池）→ 命中后用冷区字段排序/过滤 → 重建完整路径 → 返回前 limit 条。
+4. 应用层合成结果：快捷算术表达式（`calc::evaluate`）置顶为首条计算结果；`note:` 前缀查询/保存快捷笔记（`%LOCALAPPDATA%\Craftools\notes.json` 原子持久化），普通查询与「笔记」分类匹配笔记正文；置顶笔记（`Note.pinned`）在 `note:` 以及「全部/笔记」分类中无条件加入并排在所有结果前，空查询时在空状态展示为可点击复制的胶囊，搜索框图钉按钮保存当前输入为置顶笔记；`app:`/`cmd:`/`bm:`/`note:` 前缀互斥过滤；结果图标经 `shell_icons`（`SHGetFileInfoW` + `GetIconInfo/GetDIBits`，文件优先真实路径再回退扩展名，Store 应用经 Appx 清单读取徽标资产）缓存为纹理，失败回退内置 SVG。
+5. 状态栏显示 `stats()`：已索引条目数、是否正在扫描、缓存大小。
+6. `Enter` 的打开/定位动作由 app 通过 `ShellExecuteW` / `explorer /select,` 完成；计算结果复制数值到剪贴板，笔记项复制正文或写入新笔记；隐藏窗口时按 `keep_last_results` 决定是否清空上一次查询与结果。
+
+### 4.2 截图 / 贴图
+
+1. `F1` → 热键线程 → `craftools-capture::start_region_capture` → 独立线程截取虚拟桌面位图、显示全屏置顶浮层。
+2. 拖拽选区 → 工具条（矩形/圆形/箭头/自由画笔/文字、5 色、1–24 粗细滑动条+滚轮、撤销/Delete、复制/保存/贴图/录屏/OCR/取消）→ 标注完成后可点击选中并移动、拖动角手柄缩放（Alt 中心缩放、Shift 等比，文字不显示手柄）、改色/改粗细，编辑时随命中目标切换鼠标指针（对角缩放/十字箭头/文本光标），文字可再编辑并在提交或失焦后锁定 → 结果写入剪贴板（CF_DIB + PNG）并/或保存 PNG 到 save_dir；「录屏」经 `on_action(CaptureAction::Record(rect))` 复用当前选区进入录制倒计时；点击「复制」成功、「保存」成功或「取消」后均关闭截图面板，`OCR` 用选区无标注原图调用 `Windows.Media.Ocr` 并将文本复制到剪贴板（不可用时按钮不显示）。
+3. `F3`/贴图按钮 → 读取剪贴板图片 → 创建置顶贴图窗口（滚轮缩放，拖动移动，Esc/双击关闭，右键菜单）。
+
+### 4.3 录屏
+
+1. `F9`（或截图工具条「录屏」）→ 未录制时先通过 `craftools-capture::start_region_select_for_record` 进入选区浮层（不展示标注工具，松手回传 `CaptureAction::Record(rect)`），随后 `craftools-app::record_ui::start_countdown` 创建分层叠加窗：选区外侧 4px 状态色边框（倒计时琥珀 / 录制红 / 暂停橙）、居中 3 秒倒计时（`Esc` 或右键取消）与悬浮控制条（停止/暂停继续/麦克风/系统声音/点击标记；无 waveIn 录音设备时隐藏麦克风按钮，WASAPI loopback 默认开启，无播放设备时置为不可用）。
+2. 倒计时结束经 `AppEvent::RecordCountdownDone` 回到主线程调用 `Recorder::start`（线程：GDI 采集帧 → 可选点击圆环叠加 → Media Foundation SinkWriter H.264 + 可选麦克风 PCM 与 WASAPI loopback 系统声音混音 AAC → MP4）；控制条与 `F9` 通过事件切换暂停/麦克风/系统声音/点击标记或停止保存，`AppEvent::RecordStopRequested` 结束录制后销毁叠加窗。
+3. 录制结束发送 `AppEvent::RecordingFinished`，成功时 `CraftoolsApp::open_record_manager` 探测媒体信息并加载首帧预览后进入「录屏管理」页面：左侧预览与文件操作，右侧导出设置（MP4/GIF 格式、起止裁剪滑杆、导出画质、GIF 帧率、排除音轨）；导出调用 `craftools-record::editor::export_recording` 在后台线程执行，经 `AppEvent::RecordExportFinished` 回到 UI 线程更新结果。
+4. 录制期间托盘提示/状态变化与日志记录区域尺寸/音轨/麦克风/系统声音/点击标记；失败时通知 UI 并关闭叠加层。
+
+### 4.4 组件包与更新
+
+- 设置页“组件包”调用 `PackManager`：状态来自 `%LOCALAPPDATA%\Craftools\packs\<id>\<version>\`。
+- “检查更新”调用 `craftools-core::updater`。
+
+### 4.5 窗口玻璃、拖动与设置页
+
+- 玻璃合成：透明清屏 + 自绘圆角玻璃；暗色主题下 `winutil::set_backdrop(hwnd, true, true)` 设 `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW` 启用 Acrylic 模糊，浅色主题为 `DWMSBT_NONE`；两种主题都保留 winit 的空 blur-behind 区域以保持 GL 逐像素 alpha。`refresh_window_chrome` 在主题切换时重设背景。
+- 玻璃边框抗锯齿：自定义渐变底板与方向性亮边网格按圆角半径自适应加密圆弧采样（每角 8–32 段），并在轮廓外扩 0.85px 的透明羽化环（渐变网格外圈与亮边外环顶点 alpha=0），替代固定 6 段无羽化多边形网格；玻璃卡片、按钮、输入框、复选框与徽章统一受益。
+- 设置页「索引状态」卡片：标题行整合状态徽章与右上「重建索引」按钮；条目/文件/目录/缓存改为四列嵌入玻璃指标瓦片（千分位计数与 MB 缓存）；跳过排除项徽章与操作说明合并到底部提示行；排除规则滚动区按 26px 行高 + 6px 间距精确设置 160px 高度，完整显示 5 行避免半截文字。
+- 窗口显隐：主窗口固定无边框工具窗口样式（无 caption/frame，`WS_EX_TOOLWINDOW`）并禁用 DWM 过渡；隐藏使用原生 `ShowWindow(SW_HIDE)`，显示使用 `ShowWindow(SW_SHOW)` + 置前，不再经视口淡出/`SW_RESTORE`，首帧在渲染前隐藏。隐藏/显示时同时发送 `ViewportCommand::Visible(false/true)` 与 winit 视口可见状态同步：否则 eframe 0.32 首帧渲染后的 `post_rendering` 会强制 `set_visible(true)`，留下空的灰色半透明窗口。首帧期间还通过主窗口子类化拦截 `ShowWindow`/`SetWindowLong(WS_VISIBLE)` 的强制显示（`WM_WINDOWPOSCHANGING` 清 `SWP_SHOWWINDOW`、`WM_STYLECHANGING` 清 `WS_VISIBLE`），并在首帧前把窗口暂移到屏幕外、首次唤起时还原居中位置，确保启动过程不会出现任何可见帧。
+- 退出路径：`AppEvent::Quit` 先停录屏、保持唤醒与 `SearchEngine::shutdown_fast()`（停止后台线程并丢弃内存 delta，不再同步重扫大 chunk，避免界面线程阻塞数秒），再等待托盘线程完成图标移除/热键注销（最多 300ms）并直接退出进程；丢弃的增量由下次启动的目录 mtime 对账重新发现。`SearchEngine::shutdown()` 保留给 CLI 等需要落盘 delta 的调用方。
+- 窗口拖动：顶栏/品牌区/状态栏空白处的 egui 拖动感应触发 `winutil::begin_window_drag`，主循环每帧 `tick_window_drag` 按 `GetCursorPos` 增量 `SetWindowPos`，不进入系统模态移动循环；拖动期间保持即时重绘。
+- 设置页「搜索索引」仅展示索引统计/进度、重建按钮与跳过搜索黑名单（排除规则），不展示或增删索引根目录；快捷键列表使用固定行高居中布局。
+
+## 5. 错误处理与降级
+
+- 索引：任何权限拒绝/读取失败计入错误数并跳过，不中断整体；快照损坏 → 丢弃重建该块。
+- 截图/贴图/录屏不可用（无显示器会话、API 失败）返回 `Err`，app 在状态栏/托盘气泡提示，不崩溃。
+- 关键后台线程（索引构建/监听/对账/delta worker）以 `catch_unwind` 包裹，避免单个线程 panic 杀死主进程；Win32/GDI 对象遵循 `HGDI_ERROR` 契约并在销毁前恢复。
+
+## 6. 构建与发布
+
+- `cargo build --release -p craftools-app` 输出 `Craftools.exe`；`scripts/build.ps1` 拷贝 exe + `LICENSE` + `README.md` 到 `dist/`。
+- 应用图标与版本资源：`crates/craftools-app/build.rs` 在构建期调用 Windows SDK `rc.exe` 编译 `assets/icons/craftools.ico`（资源 ID 1）及版本信息为 `.res`，通过 `cargo:rustc-link-arg-bins` 链接进 exe；运行时 `winutil::app_icon()` 用 `LoadIconW` 加载并设置到托盘（`NICON`）与主窗口（`WM_SETICON`）。界面内嵌 `assets/icons/craftools-64.png`（`IconCache::brand_logo`）用于顶栏与关于页；窗口标题/托盘提示为 `Craftools · TopUtils`。
+- 发布资产命名约定：`Craftools-v<version>-win-x64.zip`（内含 `Craftools.exe`、`LICENSE`、`README.md`）与 `SHA256SUMS.txt`（`"hash  zipName"` ASCII 行，供更新器按 zip 资产名强制校验，缺失即拒绝更新）。
+- 单用户 NSIS 安装包：`Craftools-v<version>-win-x64-setup.exe`（`scripts/build-installer.ps1` + `scripts/installer.nsi`，默认 `%LOCALAPPDATA%\Programs\Craftools`，HKCU 卸载项，卸载确认只清理索引/组件包/日志/更新缓存，始终保留 `config` 与 `notes.json`；覆盖安装不删除用户配置）。
