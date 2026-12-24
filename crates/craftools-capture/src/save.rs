@@ -46,6 +46,11 @@ pub fn screenshot_stem(t: &TimeParts) -> String {
     format!("Screenshot_{}", t.stamp())
 }
 
+/// 滚动长截图文件名主体：`LongScreenshot_YYYYMMDD_HHMMSS`
+pub fn long_screenshot_stem(t: &TimeParts) -> String {
+    format!("LongScreenshot_{}", t.stamp())
+}
+
 /// 贴图文件名主体：`Pin_YYYYMMDD_HHMMSS`
 pub fn pin_stem(t: &TimeParts) -> String {
     format!("Pin_{}", t.stamp())
@@ -105,6 +110,7 @@ mod tests {
         let t = TimeParts { year: 2026, month: 3, day: 7, hour: 9, minute: 5, second: 42 };
         assert_eq!(t.stamp(), "20260307_090542");
         assert_eq!(screenshot_stem(&t), "Screenshot_20260307_090542");
+        assert_eq!(long_screenshot_stem(&t), "LongScreenshot_20260307_090542");
         assert_eq!(pin_stem(&t), "Pin_20260307_090542");
     }
 

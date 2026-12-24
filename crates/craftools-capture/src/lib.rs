@@ -18,6 +18,7 @@ mod ocr;
 mod paint;
 mod pin;
 mod save;
+mod scrollshot;
 #[cfg(test)]
 mod smoke;
 mod winpick;

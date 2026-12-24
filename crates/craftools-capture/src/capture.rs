@@ -1,14 +1,19 @@
 //! 区域截图浮层：冻结屏幕截图、拖拽选区、工具条、矩形/圆形/箭头/自由画笔/文字标注、
 //! 标注完成后选中修改、复制/保存/贴图/区域录屏/OCR。
 
+use std::cell::Cell;
 use std::ptr;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, SetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM, WIN32_ERROR};
+use windows::Win32::Foundation::{COLORREF, GetLastError, SetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM, WIN32_ERROR};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::annot::{self, AnnotRgb, Annotation, PRESET_COLORS};
@@ -20,12 +25,20 @@ use crate::ocr;
 use crate::paint::{Canvas, Rgba};
 use crate::pin;
 use crate::save;
+use crate::scrollshot::{self, ScrollAppend, ScrollStitcher};
 use crate::winpick;
 use crate::wutil::{self, rgb};
 use crate::{CaptureAction, CaptureOptions, Rect};
 use craftools_icons::Icon;
 
 const OVERLAY_CLASS: &str = "CraftoolsCaptureOverlayWnd";
+const LONG_HUD_CLASS: &str = "CraftoolsLongShotHudWnd";
+const LONG_POLL_TIMER_ID: usize = 3;
+const LONG_POLL_INTERVAL_MS: u32 = 140;
+const WM_APP_LONG_FINISH: u32 = WM_APP + 41;
+const WM_APP_LONG_CANCEL: u32 = WM_APP + 42;
+/// `Win32_UI_Controls` feature 未启用时 Windows crate 不导出该常量；值取自 WinUser.h。
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const OVERLAY_TITLE: &str = "Craftools 截图";
 const RECORD_SELECT_TITLE: &str = "Craftools 录屏选区";
 /// 标注线宽（逻辑像素）范围与默认值；工具条用滑动条调整，鼠标滚轮联动。
@@ -196,6 +209,62 @@ pub fn capture_screen() -> Result<CapturedScreen> {
     }
 }
 
+/// 抓取虚拟屏幕上的指定矩形（物理像素，BGRA 自上而下）。
+/// 长截图滚动时按选区逐帧调用；故意不带 `CAPTUREBLT`，让置顶的分层控制条不进入拼接结果。
+fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+    if w <= 0 || h <= 0 || w > 32768 || h > 32768 {
+        return None;
+    }
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.0.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.0.is_null() {
+            ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+        let Some(dib) = Dib::new(w, h) else {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        };
+        let Some(old) = gdi::select_object(mem_dc, HGDIOBJ(dib.bmp.0)) else {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        };
+        let res = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY);
+        let _ = GdiFlush();
+        gdi::restore_object(mem_dc, old);
+        let mut data = vec![0u8; dib.byte_len()];
+        if res.is_ok() {
+            data.copy_from_slice(dib.as_slice());
+        }
+        drop(dib);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(HWND::default(), screen_dc);
+        res.ok()?;
+        for px in data.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Some(data)
+    }
+}
+
+fn frame_fingerprint(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for chunk in data.chunks_exact(8) {
+        let v = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        hash ^= v;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 // ---------------------------------------------------------------------------
 // 几何辅助
 // ---------------------------------------------------------------------------
@@ -267,6 +336,7 @@ enum ButtonAction {
     Copy,
     Save,
     Pin,
+    LongShot,
     Record,
     Ocr,
     Cancel,
@@ -285,6 +355,7 @@ impl ButtonAction {
             ButtonAction::Copy => Icon::Check,
             ButtonAction::Save => Icon::Save,
             ButtonAction::Pin => Icon::Pin,
+            ButtonAction::LongShot => Icon::LongScreenshot,
             ButtonAction::Record => Icon::Video,
             ButtonAction::Ocr => Icon::Scan,
             ButtonAction::Cancel => Icon::Close,
@@ -419,6 +490,74 @@ fn resize_frame(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LongHudButton {
+    Finish,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LongHudLayout {
+    width: i32,
+    height: i32,
+    status: Rect,
+    finish: Rect,
+    cancel: Rect,
+}
+
+/// 长截图模式中悬浮在选区外的玻璃控制条布局（逻辑像素按 scale 缩放）。
+fn long_hud_layout(scale: f32) -> LongHudLayout {
+    let s = scale.max(0.5);
+    let margin = (4.0 * s).round().max(2.0) as i32;
+    let btn_h = (24.0 * s).round().max(18.0) as i32;
+    let gap = (3.0 * s).round().max(2.0) as i32;
+    let status_w = (176.0 * s).round() as i32;
+    let btn_w = (46.0 * s).round() as i32;
+    let height = btn_h + margin * 2;
+    let y = margin;
+    let status = Rect { x: margin, y, w: status_w, h: btn_h };
+    let finish_x = status.x + status.w + gap * 2;
+    let finish = Rect { x: finish_x, y, w: btn_w, h: btn_h };
+    let cancel = Rect { x: finish.x + finish.w + gap, y, w: btn_w, h: btn_h };
+    LongHudLayout {
+        width: cancel.x + cancel.w + margin,
+        height,
+        status,
+        finish,
+        cancel,
+    }
+}
+
+/// 长截图模式选区外侧的四条边框（本地坐标，位于选区之外，不进入抓屏矩形）。
+fn long_border_strips(sel: Rect, border: i32) -> [Rect; 4] {
+    [
+        Rect { x: sel.x - border, y: sel.y - border, w: sel.w + border * 2, h: border },
+        Rect { x: sel.x - border, y: sel.y + sel.h, w: sel.w + border * 2, h: border },
+        Rect { x: sel.x - border, y: sel.y, w: border, h: sel.h },
+        Rect { x: sel.x + sel.w, y: sel.y, w: border, h: sel.h },
+    ]
+}
+
+struct LongShotState {
+    stitcher: ScrollStitcher,
+    screen_x: i32,
+    screen_y: i32,
+    width: i32,
+    height: i32,
+    last_poll_frame: Vec<u8>,
+    last_poll_hash: u64,
+    stable_polls: u8,
+    last_attempt_hash: u64,
+    status: String,
+    status_ok: bool,
+    esc_was_down: bool,
+    hud_hover: Option<LongHudButton>,
+}
+
+thread_local! {
+    static LONG_HUD_PTR: Cell<*mut Overlay> = const { Cell::new(ptr::null_mut()) };
+}
+
 struct Overlay {
     hwnd: HWND,
     opts: CaptureOptions,
@@ -479,6 +618,12 @@ struct Overlay {
     pointer_released_at: Option<Instant>,
     /// 当前光标在浮层客户区的位置（用于绘制批注画笔粗细/颜色预览圆）。
     cursor: Option<(i32, i32)>,
+    /// 长截图模式使用的独立小型玻璃控制条窗口（独立窗口类，不进入冻结浮层绘制）。
+    long_hud: HWND,
+    /// 长截图模式显示在选区外侧的可穿透边框（4 条独立分层窗口，不拦截目标窗口鼠标）。
+    long_borders: Vec<HWND>,
+    /// 正在进行的滚动长截图状态；None 表示普通截图模式。
+    long_shot: Option<LongShotState>,
 }
 
 /// 把原图整屏写入后台缓冲并压暗（选区外遮罩）；直接复用背景缓冲，避免长期保留第三份全屏内存。
@@ -496,6 +641,16 @@ fn dim_screen_into(back: &mut [u8], screen: &[u8]) {
 impl Drop for Overlay {
     fn drop(&mut self) {
         unsafe {
+            if !self.long_hud.0.is_null() {
+                let _ = DestroyWindow(self.long_hud);
+                self.long_hud = HWND::default();
+            }
+            for h in self.long_borders.drain(..) {
+                if !h.0.is_null() {
+                    let _ = DestroyWindow(h);
+                }
+            }
+            LONG_HUD_PTR.with(|c| c.set(ptr::null_mut()));
             gdi::restore_object(self.back_dc.0, self.old_back_obj);
             for f in [self.font, self.ui_font, self.ui_font_bold] {
                 if !f.0.is_null() {
@@ -781,6 +936,9 @@ impl Overlay {
             click_origin: (0, 0),
             pointer_released_at: None,
             cursor: None,
+            long_hud: HWND::default(),
+            long_borders: Vec::new(),
+            long_shot: None,
         })
     }
 
@@ -1518,6 +1676,7 @@ impl Overlay {
         if self.opts.allow_pin {
             output.push((ButtonAction::Pin, "贴图", None, icon_btn_w, false, false));
         }
+        output.push((ButtonAction::LongShot, "长截图", None, icon_btn_w, false, false));
         output.push((ButtonAction::Record, "录屏", None, icon_btn_w, false, false));
         if self.ocr_available {
             output.push((ButtonAction::Ocr, "识别", None, icon_btn_w, false, false));
@@ -2667,6 +2826,7 @@ impl Overlay {
 
     /// 关闭浮层：先清理拖拽状态，避免 DestroyWindow 释放鼠标捕获时触发 WM_CAPTURECHANGED 误提交选区。
     fn close(&mut self) {
+        self.stop_long_shot();
         self.selecting = false;
         self.draft = None;
         self.text_input = None;
@@ -2683,6 +2843,20 @@ impl Overlay {
         self.hover_window = None;
         self.pending_window = None;
         self.snap_windows.clear();
+        LONG_HUD_PTR.with(|c| c.set(ptr::null_mut()));
+        let mut long_windows = Vec::new();
+        if !self.long_hud.0.is_null() {
+            long_windows.push(self.long_hud);
+            self.long_hud = HWND::default();
+        }
+        long_windows.extend(self.long_borders.drain(..));
+        unsafe {
+            for h in long_windows {
+                if !h.0.is_null() {
+                    let _ = DestroyWindow(h);
+                }
+            }
+        }
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
@@ -2921,6 +3095,7 @@ impl Overlay {
                     }
                 }
             }
+            ButtonAction::LongShot => self.start_long_shot(),
             ButtonAction::Record => {
                 if let Some(sel) = self.sel {
                     let rect = Rect {
@@ -2937,6 +3112,468 @@ impl Overlay {
             }
             ButtonAction::Ocr => self.run_ocr(),
             ButtonAction::Cancel => self.close(),
+        }
+    }
+
+    fn restore_overlay_after_long_failure(&mut self) {
+        self.stop_long_shot();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(self.hwnd);
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn stop_long_shot(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, LONG_POLL_TIMER_ID);
+            if !self.long_hud.0.is_null() {
+                let _ = ShowWindow(self.long_hud, SW_HIDE);
+            }
+            for h in &self.long_borders {
+                if !h.0.is_null() {
+                    let _ = ShowWindow(*h, SW_HIDE);
+                }
+            }
+        }
+        self.long_shot = None;
+    }
+
+    fn set_long_status(&mut self, text: &str, ok: bool) {
+        let mut changed = false;
+        if let Some(st) = self.long_shot.as_mut() {
+            if st.status != text || st.status_ok != ok {
+                st.status = text.to_string();
+                st.status_ok = ok;
+                changed = true;
+            }
+        }
+        if changed && !self.long_hud.0.is_null() {
+            unsafe {
+                let _ = InvalidateRect(self.long_hud, None, false);
+            }
+        }
+    }
+
+    /// 进入滚动长截图模式：隐藏冻结浮层，只保留选区外可穿透边框与玻璃控制条，
+    /// 目标窗口保持可见并可正常接收滚轮；抓取首帧后按稳定帧自动拼接。
+    fn start_long_shot(&mut self) {
+        let Some(sel) = self.sel else {
+            return;
+        };
+        if self.select_for_record || sel.w < 8 || sel.h < 8 {
+            return;
+        }
+        if self.long_hud.0.is_null() {
+            self.show_error("长截图不可用", "无法创建长截图控制条");
+            return;
+        }
+        let screen_x = self.ox + sel.x;
+        let screen_y = self.oy + sel.y;
+        self.reset_hover_state();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = DwmFlush();
+        }
+        // 等待 DWM 完成隐藏合成，避免首帧抓进冻结浮层残影。
+        std::thread::sleep(Duration::from_millis(70));
+        let Some(first) = capture_region_bgra(screen_x, screen_y, sel.w, sel.h) else {
+            self.show_error("长截图失败", "无法抓取选区画面");
+            self.restore_overlay_after_long_failure();
+            return;
+        };
+        let max_height = scrollshot::max_scrollshot_height(sel.w as u32, sel.h as u32);
+        let Some(stitcher) = ScrollStitcher::new(sel.w as u32, sel.h as u32, max_height, &first) else {
+            self.show_error("长截图失败", "选区尺寸无效");
+            self.restore_overlay_after_long_failure();
+            return;
+        };
+        let hash = frame_fingerprint(&first);
+        let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) & (0x8000u16 as i16)) != 0 };
+        self.long_shot = Some(LongShotState {
+            stitcher,
+            screen_x,
+            screen_y,
+            width: sel.w,
+            height: sel.h,
+            last_poll_frame: first,
+            last_poll_hash: hash,
+            stable_polls: 2,
+            last_attempt_hash: hash,
+            status: "滚动页面开始截取".to_string(),
+            status_ok: true,
+            esc_was_down: esc_down,
+            hud_hover: None,
+        });
+        self.position_long_hud();
+        unsafe {
+            for h in &self.long_borders {
+                if !h.0.is_null() {
+                    let _ = ShowWindow(*h, SW_SHOWNOACTIVATE);
+                    let _ = InvalidateRect(*h, None, false);
+                }
+            }
+            let _ = ShowWindow(self.long_hud, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(self.long_hud, None, false);
+            let _ = SetTimer(self.hwnd, LONG_POLL_TIMER_ID, LONG_POLL_INTERVAL_MS, None);
+        }
+    }
+
+    fn position_long_hud(&self) {
+        let Some(sel) = self.sel else {
+            return;
+        };
+        if !self.long_hud.0.is_null() {
+            let layout = long_hud_layout(self.scale);
+            let s = self.scale.max(0.5);
+            let offset = (8.0 * s).round() as i32;
+            let mut x = sel.x;
+            if x + layout.width > self.w - 4 {
+                x = self.w - layout.width - 4;
+            }
+            x = x.clamp(4, (self.w - layout.width - 4).max(4));
+            let mut y = sel.y + sel.h + offset;
+            if y + layout.height > self.h - 4 {
+                y = sel.y - layout.height - offset;
+            }
+            y = y.clamp(4, (self.h - layout.height - 4).max(4));
+            unsafe {
+                let _ = SetWindowPos(
+                    self.long_hud,
+                    None,
+                    self.ox + x,
+                    self.oy + y,
+                    layout.width,
+                    layout.height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let radius = (10.0 * s).round().max(4.0) as i32;
+                let radius = radius.min(layout.height / 2).max(1);
+                let rgn = CreateRoundRectRgn(0, 0, layout.width + 1, layout.height + 1, radius * 2, radius * 2);
+                if !rgn.0.is_null() && SetWindowRgn(self.long_hud, rgn, true) == 0 {
+                    let _ = DeleteObject(HGDIOBJ(rgn.0));
+                }
+            }
+        }
+        if !self.long_borders.is_empty() {
+            let s = self.scale.max(0.5);
+            let border = (3.0 * s).round().max(2.0) as i32;
+            let strips = long_border_strips(sel, border);
+            unsafe {
+                for (hwnd, strip) in self.long_borders.iter().zip(strips) {
+                    if hwnd.0.is_null() {
+                        continue;
+                    }
+                    let _ = SetWindowPos(
+                        *hwnd,
+                        None,
+                        self.ox + strip.x,
+                        self.oy + strip.y,
+                        strip.w.max(1),
+                        strip.h.max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    fn on_long_poll(&mut self) {
+        let Some(st) = self.long_shot.as_ref() else {
+            return;
+        };
+        let (sx, sy, sw, sh) = (st.screen_x, st.screen_y, st.width, st.height);
+        let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) & (0x8000u16 as i16)) != 0 };
+        let esc_pressed = {
+            let Some(st) = self.long_shot.as_mut() else {
+                return;
+            };
+            let pressed = esc_down && !st.esc_was_down;
+            st.esc_was_down = esc_down;
+            pressed
+        };
+        if esc_pressed {
+            self.cancel_long_shot();
+            return;
+        }
+        let Some(frame) = capture_region_bgra(sx, sy, sw, sh) else {
+            return;
+        };
+        let mut changed = false;
+        let Some(st) = self.long_shot.as_mut() else {
+            return;
+        };
+        if frame != st.last_poll_frame {
+            st.last_poll_hash = frame_fingerprint(&frame);
+            st.last_poll_frame = frame;
+            st.stable_polls = 0;
+        } else if st.stable_polls < 2 {
+            st.stable_polls += 1;
+        }
+        if st.stable_polls >= 2 && st.last_poll_hash != st.last_attempt_hash {
+            st.last_attempt_hash = st.last_poll_hash;
+            let outcome = st.stitcher.push_frame(&st.last_poll_frame);
+            match outcome {
+                ScrollAppend::Unchanged | ScrollAppend::InvalidFrame => {}
+                ScrollAppend::Appended { total_height, .. } => {
+                    st.status = format!("已截取 {total_height} px");
+                    st.status_ok = true;
+                    changed = true;
+                }
+                ScrollAppend::NoOverlap => {
+                    st.status = "未找到重叠，请小幅滚动".to_string();
+                    st.status_ok = false;
+                    changed = true;
+                }
+                ScrollAppend::HeightLimit => {
+                    st.status = format!("已达最大高度 {} px，请完成", st.stitcher.max_height());
+                    st.status_ok = false;
+                    changed = true;
+                }
+            }
+        }
+        if changed && !self.long_hud.0.is_null() {
+            unsafe {
+                let _ = InvalidateRect(self.long_hud, None, false);
+            }
+        }
+    }
+
+    fn cancel_long_shot(&mut self) {
+        self.stop_long_shot();
+        self.close();
+    }
+
+    fn finish_long_shot(&mut self) {
+        let Some(st) = self.long_shot.as_ref() else {
+            return;
+        };
+        let width = st.stitcher.width();
+        let height = st.stitcher.total_height();
+        let data = st.stitcher.data().to_vec();
+        let img = match ImageBuf::from_bgra(data, width, height) {
+            Ok(img) => img,
+            Err(e) => {
+                self.show_error("长截图失败", &format!("生成图像失败: {e:#}"));
+                return;
+            }
+        };
+        let stem = save::long_screenshot_stem(&save::now_parts());
+        let save_res = save::save_png(&self.opts.save_dir, &stem, &img);
+        let clip_res = clipboard::copy_image_to_clipboard(self.hwnd, &img);
+        let dims = format!("{width}×{height}");
+        match (save_res, clip_res) {
+            (Ok(path), Ok(())) => {
+                let text = format!("长截图已保存并复制到剪贴板（{dims}）：{}", path.display());
+                self.stop_long_shot();
+                self.notify_action(true, &text);
+                self.close();
+            }
+            (Ok(path), Err(e)) => {
+                let text = format!("长截图已保存到 {}，但复制失败: {e:#}", path.display());
+                self.stop_long_shot();
+                self.notify_action(false, &text);
+                self.close();
+            }
+            (Err(e), Ok(())) => {
+                let text = format!("长截图已复制到剪贴板，但保存失败: {e:#}");
+                self.stop_long_shot();
+                self.notify_action(false, &text);
+                self.close();
+            }
+            (Err(save_err), Err(clip_err)) => {
+                let msg = format!("保存失败: {save_err:#}\n复制失败: {clip_err:#}");
+                self.show_error("长截图失败", &msg);
+                self.set_long_status("保存并复制失败，可重试", false);
+            }
+        }
+    }
+
+    fn paint_long_hud(&mut self, hwnd: HWND) {
+        let layout = long_hud_layout(self.scale);
+        let (w, h) = (layout.width, layout.height);
+        let s = self.scale.max(0.5);
+        let hover = self.long_shot.as_ref().and_then(|st| st.hud_hover);
+        let status = self
+            .long_shot
+            .as_ref()
+            .map(|st| st.status.clone())
+            .unwrap_or_default();
+        let status_ok = self.long_shot.as_ref().is_none_or(|st| st.status_ok);
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.0.is_null() {
+                {
+                    let back = std::slice::from_raw_parts_mut(self.back_dib.bits, self.back_dib.byte_len());
+                    let mut c = Canvas::new(back, self.w, self.h);
+                    let card = Rect { x: 0, y: 0, w, h };
+                    let radius = (10.0 * s).min(h as f32 * 0.5);
+                    c.fill_rounded_rect_gradient(
+                        card,
+                        radius,
+                        Rgba::new(34, 38, 48, 255),
+                        Rgba::new(24, 28, 36, 255),
+                        true,
+                    );
+                    c.stroke_rounded_rect(card, radius, 1.0, Rgba::new(255, 255, 255, 38));
+                    let btn_radius = (7.0 * s).min(layout.finish.h as f32 * 0.5);
+                    let finish_fill = if hover == Some(LongHudButton::Finish) {
+                        Rgba::new(92, 150, 255, 255)
+                    } else {
+                        Rgba::new(72, 132, 255, 255)
+                    };
+                    c.fill_rounded_rect(layout.finish, btn_radius, finish_fill);
+                    c.stroke_rounded_rect(layout.finish, btn_radius, 1.0, Rgba::new(255, 255, 255, 74));
+                    if hover == Some(LongHudButton::Cancel) {
+                        c.fill_rounded_rect(layout.cancel, btn_radius, Rgba::new(255, 255, 255, 38));
+                        c.stroke_rounded_rect(layout.cancel, btn_radius, 1.0, Rgba::new(255, 255, 255, 66));
+                    }
+                }
+                let _ = GdiFlush();
+                let _ = BitBlt(hdc, 0, 0, w, h, self.back_dc.0, 0, 0, SRCCOPY);
+                let to_rc = |r: Rect| RECT {
+                    left: r.x,
+                    top: r.y,
+                    right: r.x + r.w,
+                    bottom: r.y + r.h,
+                };
+                let status_color = if status_ok { rgb(238, 243, 252) } else { rgb(255, 176, 128) };
+                draw::draw_text_in_rect(
+                    hdc,
+                    self.ui_font,
+                    status_color,
+                    to_rc(layout.status),
+                    &status,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOCLIP,
+                );
+                draw::draw_text_in_rect(
+                    hdc,
+                    self.ui_font_bold,
+                    rgb(255, 255, 255),
+                    to_rc(layout.finish),
+                    "完成",
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
+                );
+                draw::draw_text_in_rect(
+                    hdc,
+                    self.ui_font,
+                    rgb(255, 96, 104),
+                    to_rc(layout.cancel),
+                    "取消",
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
+                );
+            }
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
+
+    unsafe fn paint_long_border(&self, hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if !hdc.0.is_null() {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let brush = CreateSolidBrush(rgb(104, 150, 255));
+            if !brush.0.is_null() {
+                let _ = FillRect(hdc, &rc, brush);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+        }
+        let _ = EndPaint(hwnd, &ps);
+    }
+
+    fn handle_long_hud(&mut self, hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        if self.long_borders.iter().any(|h| h.0 == hwnd.0) {
+            return match msg {
+                WM_ERASEBKGND => Some(LRESULT(1)),
+                WM_PAINT => {
+                    unsafe {
+                        self.paint_long_border(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
+                _ => None,
+            };
+        }
+        match msg {
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_PAINT => {
+                self.paint_long_hud(hwnd);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = wutil::lparam_xy(lparam);
+                let layout = long_hud_layout(self.scale);
+                let hover = if rect_contains(layout.finish, x, y) {
+                    Some(LongHudButton::Finish)
+                } else if rect_contains(layout.cancel, x, y) {
+                    Some(LongHudButton::Cancel)
+                } else {
+                    None
+                };
+                let mut changed = false;
+                if let Some(st) = self.long_shot.as_mut() {
+                    if st.hud_hover != hover {
+                        st.hud_hover = hover;
+                        changed = true;
+                    }
+                }
+                unsafe {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    if changed {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE_MSG => {
+                let mut changed = false;
+                if let Some(st) = self.long_shot.as_mut() {
+                    if st.hud_hover.take().is_some() {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = wutil::lparam_xy(lparam);
+                let layout = long_hud_layout(self.scale);
+                if rect_contains(layout.finish, x, y) {
+                    unsafe {
+                        let _ = PostMessageW(self.hwnd, WM_APP_LONG_FINISH, WPARAM(0), LPARAM(0));
+                    }
+                } else if rect_contains(layout.cancel, x, y) {
+                    unsafe {
+                        let _ = PostMessageW(self.hwnd, WM_APP_LONG_CANCEL, WPARAM(0), LPARAM(0));
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_SETCURSOR => {
+                if (lparam.0 as usize & 0xFFFF) as u32 == HTCLIENT {
+                    unsafe {
+                        if let Ok(c) = LoadCursorW(HINSTANCE(ptr::null_mut()), IDC_ARROW) {
+                            SetCursor(c);
+                            return Some(LRESULT(1));
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
         }
     }
 
@@ -3052,9 +3689,20 @@ impl Overlay {
                     self.tooltip_armed = false;
                     self.hide_tooltip();
                     Some(LRESULT(0))
+                } else if wparam.0 == LONG_POLL_TIMER_ID {
+                    self.on_long_poll();
+                    Some(LRESULT(0))
                 } else {
                     None
                 }
+            }
+            WM_APP_LONG_FINISH => {
+                self.finish_long_shot();
+                Some(LRESULT(0))
+            }
+            WM_APP_LONG_CANCEL => {
+                self.cancel_long_shot();
+                Some(LRESULT(0))
             }
             WM_CLOSE => {
                 self.close();
@@ -3095,11 +3743,27 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
     }
 }
 
+unsafe extern "system" fn long_hud_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ptr = LONG_HUD_PTR.with(|c| c.get());
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ov = &mut *ptr;
+        ov.handle_long_hud(hwnd, msg, wparam, lparam)
+    }));
+    match result {
+        Ok(Some(v)) => v,
+        Ok(None) | Err(_) => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 /// 在独立线程中运行浮层窗口与消息循环（阻塞直到窗口关闭）。
 pub fn run_overlay(screen: CapturedScreen, opts: CaptureOptions, select_for_record: bool) {
     wutil::ensure_dpi_aware();
     let hinstance = wutil::module_instance();
     let class_name = wutil::wide(OVERLAY_CLASS);
+    let hud_class_name = wutil::wide(LONG_HUD_CLASS);
     let title = wutil::wide(if select_for_record { RECORD_SELECT_TITLE } else { OVERLAY_TITLE });
     unsafe {
         let cursor = LoadCursorW(HINSTANCE(ptr::null_mut()), IDC_CROSS).unwrap_or(HCURSOR(ptr::null_mut()));
@@ -3119,6 +3783,22 @@ pub fn run_overlay(screen: CapturedScreen, opts: CaptureOptions, select_for_reco
         };
         // 类已注册时返回 0（ERROR_CLASS_ALREADY_EXISTS），忽略即可。
         RegisterClassExW(&wc);
+        let hud_cursor = LoadCursorW(HINSTANCE(ptr::null_mut()), IDC_ARROW).unwrap_or(HCURSOR(ptr::null_mut()));
+        let hud_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: WNDCLASS_STYLES(CS_HREDRAW.0 | CS_VREDRAW.0),
+            lpfnWndProc: Some(long_hud_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: HICON(ptr::null_mut()),
+            hCursor: hud_cursor,
+            hbrBackground: HBRUSH(ptr::null_mut()),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR(hud_class_name.as_ptr()),
+            hIconSm: HICON(ptr::null_mut()),
+        };
+        RegisterClassExW(&hud_wc);
 
         let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -3149,6 +3829,43 @@ pub fn run_overlay(screen: CapturedScreen, opts: CaptureOptions, select_for_reco
             drop(Box::from_raw(raw));
             let _ = DestroyWindow(hwnd);
             return;
+        }
+        LONG_HUD_PTR.with(|c| c.set(raw));
+        if let Ok(hud) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            PCWSTR(hud_class_name.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            hinstance,
+            None,
+        ) {
+            let _ = SetLayeredWindowAttributes(hud, COLORREF(0), 252, LWA_ALPHA);
+            (*raw).long_hud = hud;
+        }
+        for _ in 0..4 {
+            if let Ok(border) = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                PCWSTR(hud_class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                hinstance,
+                None,
+            ) {
+                let _ = SetLayeredWindowAttributes(border, COLORREF(0), 242, LWA_ALPHA);
+                (*raw).long_borders.push(border);
+            }
         }
 
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -3350,4 +4067,32 @@ mod tests {
         assert!(!synthetic_copy_shortcut_ignored(0x2E, Some(Duration::from_millis(100))));
     }
 
+    #[test]
+    fn long_border_strips_sit_outside_the_captured_selection() {
+        let sel = Rect { x: 100, y: 80, w: 400, h: 300 };
+        let strips = long_border_strips(sel, 3);
+        assert_eq!(strips[0], Rect { x: 97, y: 77, w: 406, h: 3 });
+        assert_eq!(strips[1], Rect { x: 97, y: 380, w: 406, h: 3 });
+        assert_eq!(strips[2], Rect { x: 97, y: 80, w: 3, h: 300 });
+        assert_eq!(strips[3], Rect { x: 500, y: 80, w: 3, h: 300 });
+        for s in strips {
+            let separate = s.x + s.w <= sel.x
+                || s.x >= sel.x + sel.w
+                || s.y + s.h <= sel.y
+                || s.y >= sel.y + sel.h;
+            assert!(separate, "border strip {s:?} overlaps capture region {sel:?}");
+        }
+    }
+
+    #[test]
+    fn long_hud_layout_keeps_status_and_buttons_inside_card_without_overlap() {
+        let layout = long_hud_layout(1.0);
+        let inside = |r: Rect| {
+            r.x >= 0 && r.y >= 0 && r.x + r.w <= layout.width && r.y + r.h <= layout.height
+        };
+        assert!(inside(layout.status) && inside(layout.finish) && inside(layout.cancel));
+        assert!(layout.status.x + layout.status.w <= layout.finish.x);
+        assert!(layout.finish.x + layout.finish.w <= layout.cancel.x);
+        assert_eq!(layout.finish.h, layout.cancel.h);
+    }
 }

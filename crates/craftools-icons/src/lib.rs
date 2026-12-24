@@ -79,6 +79,7 @@ pub enum Icon {
     Mic,
     Volume,
     Mouse,
+    LongScreenshot,
 }
 
 impl Icon {
@@ -133,6 +134,7 @@ impl Icon {
         Icon::Mic,
         Icon::Volume,
         Icon::Mouse,
+        Icon::LongScreenshot,
     ];
 
     pub fn name(self) -> &'static str {
@@ -186,6 +188,7 @@ impl Icon {
             Icon::Mic => "mic",
             Icon::Volume => "volume",
             Icon::Mouse => "mouse",
+            Icon::LongScreenshot => "long-screenshot",
         }
     }
 
@@ -241,6 +244,7 @@ impl Icon {
             Icon::Mic => include_str!("../icons/mic.svg"),
             Icon::Volume => include_str!("../icons/volume.svg"),
             Icon::Mouse => include_str!("../icons/mouse.svg"),
+            Icon::LongScreenshot => include_str!("../icons/long-screenshot.svg"),
         }
     }
 }
