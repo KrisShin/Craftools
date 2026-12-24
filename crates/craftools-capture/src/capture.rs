@@ -2,6 +2,7 @@
 //! 标注完成后选中修改、复制/保存/贴图/区域录屏/OCR。
 
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use windows::core::PCWSTR;
@@ -31,6 +32,101 @@ const RECORD_SELECT_TITLE: &str = "Craftools 录屏选区";
 const MIN_STROKE_LOGICAL: f32 = 1.0;
 const MAX_STROKE_LOGICAL: f32 = 24.0;
 const DEFAULT_STROKE_LOGICAL: f32 = 4.0;
+/// 截图工具条首次悬停多久后弹出文字提示（毫秒）；触发后进入提示激活状态。
+const HOVER_TOOLTIP_DELAY_MS: u32 = 1000;
+/// 提示激活状态下，光标离开所有按钮多久后退出激活（毫秒）；退出后需重新悬停触发。
+const HOVER_DISARM_DELAY_MS: u32 = 3000;
+const HOVER_TIMER_ID: usize = 1;
+const HOVER_DISARM_TIMER_ID: usize = 2;
+/// 鼠标按键抬起后短时间内忽略扫描码为 0 的合成复制快捷键（Ctrl+C / Enter）。
+/// 部分全局自动化/宏工具会在任意一次鼠标拖拽（框选、绘制/移动/缩放标注、拖动滑杆）
+/// 抬起后注入无扫描码的 Ctrl+C，若立即处理会直接复制并关闭截图浮层；
+/// 真实键盘按键带硬件扫描码，不受该保护影响。
+const SYNTHETIC_COPY_GUARD: Duration = Duration::from_millis(1500);
+/// 撤销/重做历史最多保留的标注快照数。
+const MAX_HISTORY: usize = 64;
+/// 色带滑块渐变色标：包含纯黑与纯白端点，中间依次经过红/黄/绿/青/蓝/品红。
+const COLOR_BAND_STOPS: &[(f32, AnnotRgb)] = &[
+    (0.0, AnnotRgb::new(0, 0, 0)),
+    (0.16, AnnotRgb::new(255, 0, 0)),
+    (0.32, AnnotRgb::new(255, 255, 0)),
+    (0.48, AnnotRgb::new(0, 255, 0)),
+    (0.62, AnnotRgb::new(0, 255, 255)),
+    (0.76, AnnotRgb::new(0, 0, 255)),
+    (0.88, AnnotRgb::new(255, 0, 255)),
+    (1.0, AnnotRgb::new(255, 255, 255)),
+];
+const COLOR_BAND_RGBA_STOPS: &[(f32, Rgba)] = &[
+    (0.0, Rgba::new(0, 0, 0, 255)),
+    (0.16, Rgba::new(255, 0, 0, 255)),
+    (0.32, Rgba::new(255, 255, 0, 255)),
+    (0.48, Rgba::new(0, 255, 0, 255)),
+    (0.62, Rgba::new(0, 255, 255, 255)),
+    (0.76, Rgba::new(0, 0, 255, 255)),
+    (0.88, Rgba::new(255, 0, 255, 255)),
+    (1.0, Rgba::new(255, 255, 255, 255)),
+];
+
+/// 色带位置 t (0..=1) 对应的任意标注颜色；0 为黑、1 为白。
+fn color_band_rgb(t: f32) -> AnnotRgb {
+    let t = t.clamp(0.0, 1.0);
+    if t <= COLOR_BAND_STOPS[0].0 {
+        return COLOR_BAND_STOPS[0].1;
+    }
+    for pair in COLOR_BAND_STOPS.windows(2) {
+        let (p0, c0) = pair[0];
+        let (p1, c1) = pair[1];
+        if t <= p1 {
+            let k = if (p1 - p0).abs() < f32::EPSILON {
+                1.0
+            } else {
+                (t - p0) / (p1 - p0)
+            };
+            let l = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k).round() as u8;
+            return AnnotRgb::new(l(c0.r, c1.r), l(c0.g, c1.g), l(c0.b, c1.b));
+        }
+    }
+    COLOR_BAND_STOPS[COLOR_BAND_STOPS.len() - 1].1
+}
+
+/// 给定颜色在色带上最接近的位置，用于让滑块手柄跟随当前颜色（包括从标注或最近颜色选择）。
+fn nearest_color_band_pos(color: AnnotRgb) -> f32 {
+    // 色标本身（黑/红/黄/绿/青/蓝/品红/白）精确落在色标位置。
+    if let Some((pos, _)) = COLOR_BAND_STOPS.iter().find(|(_, c)| *c == color) {
+        return *pos;
+    }
+    let mut best_t = 0.0f32;
+    let mut best_d = u32::MAX;
+    const SAMPLES: u32 = 512;
+    for i in 0..=SAMPLES {
+        let t = i as f32 / SAMPLES as f32;
+        let c = color_band_rgb(t);
+        let dr = c.r as i32 - color.r as i32;
+        let dg = c.g as i32 - color.g as i32;
+        let db = c.b as i32 - color.b as i32;
+        let d = (dr * dr + dg * dg + db * db) as u32;
+        if d < best_d {
+            best_d = d;
+            best_t = t;
+            if d == 0 {
+                break;
+            }
+        }
+    }
+    best_t
+}
+
+/// 维护最近使用的 3 个颜色（最新在前、去重）。
+fn record_recent_color(recent: &mut Vec<AnnotRgb>, color: AnnotRgb) {
+    recent.retain(|c| *c != color);
+    recent.insert(0, color);
+    recent.truncate(3);
+}
+
+/// 判断当前 Ctrl+C / Enter 是否为选区刚结束时由外部注入的无扫描码合成按键。
+fn synthetic_copy_shortcut_ignored(scan_code: u8, since_release: Option<Duration>) -> bool {
+    scan_code == 0 && since_release.is_some_and(|elapsed| elapsed < SYNTHETIC_COPY_GUARD)
+}
 
 fn shift_down() -> bool {
     unsafe { (GetKeyState(0x10) & (0x8000u16 as i16)) != 0 }
@@ -164,8 +260,10 @@ enum Tool {
 enum ButtonAction {
     Tool(Tool),
     Color(usize),
+    ColorSlider,
     WidthSlider,
     Undo,
+    Redo,
     Copy,
     Save,
     Pin,
@@ -183,13 +281,16 @@ impl ButtonAction {
             ButtonAction::Tool(Tool::Freehand) => Icon::Pen,
             ButtonAction::Tool(Tool::Text) => Icon::Text,
             ButtonAction::Undo => Icon::Undo,
-            ButtonAction::Copy => Icon::Copy,
+            ButtonAction::Redo => Icon::Redo,
+            ButtonAction::Copy => Icon::Check,
             ButtonAction::Save => Icon::Save,
             ButtonAction::Pin => Icon::Pin,
             ButtonAction::Record => Icon::Video,
             ButtonAction::Ocr => Icon::Scan,
             ButtonAction::Cancel => Icon::Close,
-            ButtonAction::Color(_) | ButtonAction::WidthSlider => return None,
+            ButtonAction::Color(_) | ButtonAction::ColorSlider | ButtonAction::WidthSlider => {
+                return None
+            }
         })
     }
 }
@@ -202,6 +303,7 @@ struct ToolButton {
     icon_px: i32,
     swatch: Option<AnnotRgb>,
     slider: bool,
+    color_slider: bool,
 }
 
 struct TextInput {
@@ -219,6 +321,7 @@ struct MoveDrag {
     start_x: i32,
     start_y: i32,
     original: Annotation,
+    history_pushed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -244,6 +347,7 @@ struct ResizeDrag {
     handle: Corner,
     original: Annotation,
     orig_frame: Rect,
+    history_pushed: bool,
 }
 
 /// 根据拖动的角、光标位置与修饰键计算新的选中框。
@@ -339,20 +443,31 @@ struct Overlay {
     selecting: bool,
     sel_anchor: (i32, i32),
     tool: Tool,
-    color_idx: usize,
+    current_color: AnnotRgb,
+    color_band_pos: f32,
+    /// 最近使用的 3 个颜色（最新在前）。
+    recent_colors: Vec<AnnotRgb>,
     stroke_logical: f32,
     annotations: Vec<Annotation>,
+    undo_stack: Vec<Vec<Annotation>>,
+    redo_stack: Vec<Vec<Annotation>>,
     draft: Option<Annotation>,
     text_input: Option<TextInput>,
     selected_ann: Option<usize>,
     move_drag: Option<MoveDrag>,
     resize_drag: Option<ResizeDrag>,
     slider_dragging: bool,
+    color_slider_dragging: bool,
     ocr_available: bool,
     toolbar: Vec<ToolButton>,
     toolbar_dividers: Vec<Rect>,
     toolbar_bounds: Option<Rect>,
     hover: Option<ButtonAction>,
+    /// 提示是否处于激活状态：首次悬停满 1 秒激活，此后所有按钮悬停立即提示；
+    /// 光标离开按钮区域满 3 秒后退回未激活，需要重新悬停 1 秒触发。
+    tooltip_armed: bool,
+    /// 当前显示的按钮文字提示。
+    tooltip_action: Option<ButtonAction>,
     /// 光标下可点选的窗口矩形（浮层客户区坐标，仅在尚未建立选区时存在）。
     hover_window: Option<Rect>,
     /// 按下鼠标时暂存的候选窗口：抬起前未发生拖动则选中整个窗口。
@@ -361,6 +476,10 @@ struct Overlay {
     snap_windows: Vec<Rect>,
     /// 本次框选按下时的原始光标位置，用于区分点击窗口与拖拽选区。
     click_origin: (i32, i32),
+    /// 截图选区完成的时间，用于过滤紧随其后的合成复制快捷键。
+    pointer_released_at: Option<Instant>,
+    /// 当前光标在浮层客户区的位置（用于绘制批注画笔粗细/颜色预览圆）。
+    cursor: Option<(i32, i32)>,
 }
 
 impl Drop for Overlay {
@@ -374,6 +493,29 @@ impl Drop for Overlay {
             }
         }
     }
+}
+
+/// 绘制批注十字光标中心的画笔预览圆：圆半径对应当前线宽（直径即笔画粗细），
+/// 整个圆面填充当前画笔颜色，边缘按底色明暗选择深/浅对比描边以便在任意截图上可见。
+fn paint_brush_cursor(
+    c: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    stroke_px: f32,
+    scale: f32,
+    color: AnnotRgb,
+) {
+    let s = scale.max(0.5);
+    let r = (stroke_px * 0.5).max(1.0);
+    let lum = 299 * color.r as u32 + 587 * color.g as u32 + 114 * color.b as u32;
+    let ring = if lum > 150_000 {
+        Rgba::new(20, 24, 32, 235)
+    } else {
+        Rgba::new(255, 255, 255, 240)
+    };
+    c.fill_circle(cx, cy, r + 1.25 * s, Rgba::new(0, 0, 0, 96));
+    c.fill_circle(cx, cy, r, Rgba::opaque(color.r, color.g, color.b));
+    c.stroke_circle(cx, cy, r, (1.25 * s).max(1.0), ring);
 }
 
 unsafe fn make_font(px: i32, weight: i32) -> HFONT {
@@ -439,18 +581,32 @@ pub(crate) fn compose_annotated_region(
         }
     }
     if !annotations.is_empty() {
-        // 用临时 DIBSection + 内存 DC 以与浮层预览相同的 GDI 绘制函数合成标注。
-        if let Some(mut dib) = Dib::new(w, h) {
-            if let Some(dc) = MemDc::new() {
-                if let Some(old) = gdi::select_object(dc.0, HGDIOBJ(dib.bmp.0)) {
-                    unsafe {
-                        dib.as_mut_slice().copy_from_slice(&data);
-                        for a in annotations {
-                            draw::draw_annotation(dc.0, a, -sel.x, -sel.y, font, scale);
+        // 形状标注用自绘抗锯齿 SDF 画布合成，避免 GDI 折线/椭圆/多边形的明显锯齿；
+        // 文本标注仍交给 GDI（系统字体抗锯齿 + 复杂字形排版）。
+        {
+            let mut canvas = Canvas::new(&mut data, w, h);
+            for a in annotations {
+                canvas.draw_annotation_aa(a, -sel.x, -sel.y, scale);
+            }
+        }
+        let has_text = annotations
+            .iter()
+            .any(|a| matches!(a, Annotation::Text { .. }));
+        if has_text {
+            if let Some(mut dib) = Dib::new(w, h) {
+                if let Some(dc) = MemDc::new() {
+                    if let Some(old) = gdi::select_object(dc.0, HGDIOBJ(dib.bmp.0)) {
+                        unsafe {
+                            dib.as_mut_slice().copy_from_slice(&data);
+                            for a in annotations {
+                                if matches!(a, Annotation::Text { .. }) {
+                                    draw::draw_annotation(dc.0, a, -sel.x, -sel.y, font, scale);
+                                }
+                            }
+                            let _ = GdiFlush();
+                            data.copy_from_slice(dib.as_slice());
+                            gdi::restore_object(dc.0, old);
                         }
-                        let _ = GdiFlush();
-                        data.copy_from_slice(dib.as_slice());
-                        gdi::restore_object(dc.0, old);
                     }
                 }
             }
@@ -463,6 +619,92 @@ pub(crate) fn compose_annotated_region(
 }
 
 impl Overlay {
+    /// 批注工具（非文字、未在拖拽/缩放/移动、非录屏选区）且选区已建立时显示画笔预览圆。
+    fn brush_preview_enabled(&self) -> bool {
+        !self.selecting
+            && !self.select_for_record
+            && !self.toolbar.is_empty()
+            && self.text_input.is_none()
+            && matches!(
+                self.tool,
+                Tool::Rect | Tool::Circle | Tool::Arrow | Tool::Freehand
+            )
+            && self.move_drag.is_none()
+            && self.resize_drag.is_none()
+            && !self.slider_dragging
+            && !self.color_slider_dragging
+    }
+
+    /// 光标位于选区内、避开工具条/缩放手柄/已有标注时，返回预览圆需要重绘的包围盒。
+    fn brush_preview_rect_at(&self, cx: i32, cy: i32) -> Option<Rect> {
+        if !self.brush_preview_enabled() {
+            return None;
+        }
+        let sel = self.sel?;
+        if !rect_contains(sel, cx, cy) {
+            return None;
+        }
+        if self.toolbar_hit(cx, cy).is_some() {
+            return None;
+        }
+        if self.handle_hit(cx, cy).is_some() {
+            return None;
+        }
+        if self.hit_annotation(cx, cy).is_some() {
+            return None;
+        }
+        let pad = (self.stroke() as f32 * 0.5 + 4.0 * self.scale.max(0.5) + 2.0).ceil() as i32;
+        Some(Rect {
+            x: cx - pad,
+            y: cy - pad,
+            w: pad * 2 + 1,
+            h: pad * 2 + 1,
+        })
+    }
+
+    fn update_cursor_preview(&mut self, cx: i32, cy: i32) {
+        let old = self
+            .cursor
+            .and_then(|(x, y)| self.brush_preview_rect_at(x, y));
+        self.cursor = Some((cx, cy));
+        let new = self.brush_preview_rect_at(cx, cy);
+        let dirty = match (old, new) {
+            (Some(a), Some(b)) => Some(union_rect(a, b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        if let Some(d) = dirty {
+            self.invalidate_clamped(d);
+        }
+    }
+
+    /// 线宽/颜色/工具变化后立即重绘当前光标位置的预览圆，无需移动鼠标。
+    fn invalidate_brush_preview(&self) {
+        if let Some((cx, cy)) = self.cursor {
+            if let Some(r) = self.brush_preview_rect_at(cx, cy) {
+                self.invalidate_clamped(r);
+            }
+        }
+    }
+
+    fn paint_brush_preview(&self, c: &mut Canvas) {
+        let Some((cx, cy)) = self.cursor else {
+            return;
+        };
+        if self.brush_preview_rect_at(cx, cy).is_none() {
+            return;
+        }
+        let color = self.current_color;
+        paint_brush_cursor(
+            c,
+            cx as f32 + 0.5,
+            cy as f32 + 0.5,
+            self.stroke() as f32,
+            self.scale,
+            color,
+        );
+    }
+
     fn new(hwnd: HWND, screen: CapturedScreen, opts: CaptureOptions, select_for_record: bool) -> Option<Overlay> {
         if screen.width <= 0 || screen.height <= 0 {
             return None;
@@ -472,12 +714,12 @@ impl Overlay {
         let back_dib = Dib::new(screen.width, screen.height)?;
         let old_back_obj = gdi::select_object(back_dc.0, HGDIOBJ(back_dib.bmp.0))?;
         let font_px = ((18.0 * scale).round() as i32).max(10);
-        let ui_px = ((12.0 * scale).round() as i32).max(9);
+        let ui_px = ((14.0 * scale).round() as i32).max(10);
         let (font, ui_font, ui_font_bold) = unsafe {
             (
                 make_font(font_px, FW_NORMAL.0 as i32),
-                make_font(ui_px, FW_NORMAL.0 as i32),
-                make_font(ui_px, FW_SEMIBOLD.0 as i32),
+                make_font(ui_px, FW_BOLD.0 as i32),
+                make_font(ui_px, FW_HEAVY.0 as i32),
             )
         };
         // 预计算变暗版整屏（只做一次），拖动时直接 memcpy。
@@ -510,24 +752,33 @@ impl Overlay {
             selecting: false,
             sel_anchor: (0, 0),
             tool: Tool::Rect,
-            color_idx: 0,
+            current_color: PRESET_COLORS[0],
+            color_band_pos: nearest_color_band_pos(PRESET_COLORS[0]),
+            recent_colors: vec![PRESET_COLORS[0], PRESET_COLORS[1], PRESET_COLORS[2]],
             stroke_logical: DEFAULT_STROKE_LOGICAL,
             annotations: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             draft: None,
             text_input: None,
             selected_ann: None,
             move_drag: None,
             resize_drag: None,
             slider_dragging: false,
+            color_slider_dragging: false,
             ocr_available: !select_for_record && ocr::is_available(),
             toolbar: Vec::new(),
             toolbar_dividers: Vec::new(),
             toolbar_bounds: None,
             hover: None,
+            tooltip_armed: false,
+            tooltip_action: None,
             hover_window: None,
             pending_window: None,
             snap_windows: Vec::new(),
             click_origin: (0, 0),
+            pointer_released_at: None,
+            cursor: None,
         })
     }
 
@@ -537,13 +788,23 @@ impl Overlay {
     }
 
     fn current_color(&self) -> AnnotRgb {
-        PRESET_COLORS[self.color_idx.min(PRESET_COLORS.len() - 1)]
+        self.current_color
     }
 
     fn action_active(&self, action: ButtonAction) -> bool {
         match action {
             ButtonAction::Tool(t) => t == self.tool,
-            ButtonAction::Color(i) => i == self.color_idx,
+            ButtonAction::Color(i) => {
+                self.recent_colors.get(i).copied() == Some(self.current_color)
+            }
+            _ => false,
+        }
+    }
+
+    fn button_disabled(&self, action: ButtonAction) -> bool {
+        match action {
+            ButtonAction::Undo => self.undo_stack.is_empty(),
+            ButtonAction::Redo => self.redo_stack.is_empty(),
             _ => false,
         }
     }
@@ -589,17 +850,35 @@ impl Overlay {
                 }
             }
 
-            // 标注先用 GDI 画在底图之上；正在编辑的文字由输入框接管绘制，避免重影。
-            let hdc = self.back_dc.0;
+            // 形状标注用自绘抗锯齿画布直接写入 DIB 内存；文本标注仍用 GDI 叠在其上，
+            // 正在编辑的文字由输入框接管绘制，避免重影。
             let editing = self.text_input.as_ref().and_then(|t| t.editing_index);
+            {
+                let back = std::slice::from_raw_parts_mut(back_ptr, back_len);
+                let mut canvas = Canvas::new(back, self.w, self.h);
+                for (i, a) in self.annotations.iter().enumerate() {
+                    if editing == Some(i) || matches!(a, Annotation::Text { .. }) {
+                        continue;
+                    }
+                    canvas.draw_annotation_aa(a, 0, 0, self.scale);
+                }
+                if let Some(d) = &self.draft {
+                    if !matches!(d, Annotation::Text { .. }) {
+                        canvas.draw_annotation_aa(d, 0, 0, self.scale);
+                    }
+                }
+            }
+            let hdc = self.back_dc.0;
             for (i, a) in self.annotations.iter().enumerate() {
-                if editing == Some(i) {
+                if editing == Some(i) || !matches!(a, Annotation::Text { .. }) {
                     continue;
                 }
                 draw::draw_annotation(hdc, a, 0, 0, self.font, self.scale);
             }
             if let Some(d) = &self.draft {
-                draw::draw_annotation(hdc, d, 0, 0, self.font, self.scale);
+                if matches!(d, Annotation::Text { .. }) {
+                    draw::draw_annotation(hdc, d, 0, 0, self.font, self.scale);
+                }
             }
             let _ = GdiFlush();
 
@@ -711,6 +990,38 @@ impl Overlay {
         c.fill_circle(kx, ky, (kr * 0.55).max(2.0), Rgba::opaque(248, 251, 255));
     }
 
+    fn color_slider_track_rect(&self, b: &ToolButton) -> Rect {
+        let pad = (7.0 * self.scale).round() as i32;
+        let h = (10.0 * self.scale).round().max(6.0) as i32;
+        Rect {
+            x: b.rect.x + pad,
+            y: b.rect.y + (b.rect.h - h) / 2,
+            w: (b.rect.w - pad * 2).max(16),
+            h,
+        }
+    }
+
+    fn paint_color_slider(&self, c: &mut Canvas, b: &ToolButton) {
+        let track = self.color_slider_track_rect(b);
+        let radius = track.h as f32 * 0.5;
+        // 外圈浅色轮廓 + 内部黑→彩色→白多色标渐变，让黑白两端在深色工具条上也清晰可见。
+        c.stroke_rounded_rect(
+            inflate_rect(track, 1),
+            radius + 1.0,
+            1.0,
+            Rgba::new(255, 255, 255, 58),
+        );
+        c.fill_rounded_rect_hgradient_stops(track, radius, COLOR_BAND_RGBA_STOPS);
+        let t = self.color_band_pos.clamp(0.0, 1.0);
+        let kx = track.x as f32 + track.w as f32 * t;
+        let ky = track.y as f32 + track.h as f32 * 0.5;
+        let kr = (6.5 * self.scale).round().max(5.0);
+        let cur = self.current_color;
+        c.fill_circle(kx, ky + 1.0, kr + 1.5, Rgba::new(0, 0, 0, 70));
+        c.fill_circle(kx, ky, kr, Rgba::opaque(cur.r, cur.g, cur.b));
+        c.stroke_circle(kx, ky, kr, (1.6 * self.scale).max(1.2), Rgba::new(255, 255, 255, 235));
+    }
+
     fn paint_chrome(&self, c: &mut Canvas) {
         let s = self.scale;
         let Some(sel) = self.sel else {
@@ -797,6 +1108,7 @@ impl Overlay {
                 Rgba::new(255, 255, 255, 34),
             );
         }
+        self.paint_brush_preview(c);
         if self.selecting || self.toolbar.is_empty() {
             return;
         }
@@ -824,7 +1136,7 @@ impl Overlay {
         }
         for b in &self.toolbar {
             let active = self.action_active(b.action);
-            let disabled = matches!(b.action, ButtonAction::Undo) && self.annotations.is_empty();
+            let disabled = self.button_disabled(b.action);
             let hovered = self.hover == Some(b.action);
             let radius = (7.0 * s).min(b.rect.h as f32 * 0.5);
             if let Some(sw) = b.swatch {
@@ -837,9 +1149,16 @@ impl Overlay {
                 } else if hovered {
                     c.fill_circle(cx, cy, r + 2.5 * s, Rgba::new(255, 255, 255, 36));
                 }
-                // 深色轮廓让白色色点在浅色截图上也可见。
+                // 深色轮廓让白色/黑色色点在任意截图上都可见。
                 c.fill_circle(cx, cy, r + 1.0 * s, Rgba::new(0, 0, 0, 72));
                 c.fill_circle(cx, cy, r, Rgba::opaque(sw.r, sw.g, sw.b));
+                if sw.r > 235 && sw.g > 235 && sw.b > 235 {
+                    c.stroke_circle(cx, cy, r, 1.0 * s, Rgba::new(0, 0, 0, 96));
+                }
+                continue;
+            }
+            if b.color_slider {
+                self.paint_color_slider(c, b);
                 continue;
             }
             if b.slider {
@@ -853,13 +1172,16 @@ impl Overlay {
                 c.stroke_rounded_rect(b.rect, radius, 1.0, Rgba::new(255, 255, 255, 74));
             } else if matches!(b.action, ButtonAction::Cancel) {
                 if hovered {
-                    c.fill_rounded_rect(b.rect, radius, Rgba::new(214, 68, 78, 232));
-                    c.stroke_rounded_rect(b.rect, radius, 1.0, Rgba::new(255, 255, 255, 70));
+                    c.fill_rounded_rect(b.rect, radius, Rgba::new(255, 255, 255, 38));
+                    c.stroke_rounded_rect(b.rect, radius, 1.0, Rgba::new(255, 255, 255, 66));
                 }
             } else if hovered {
                 c.fill_rounded_rect(b.rect, radius, Rgba::new(255, 255, 255, 38));
                 c.stroke_rounded_rect(b.rect, radius, 1.0, Rgba::new(255, 255, 255, 66));
             }
+        }
+        if let Some(rect) = self.tooltip_rect() {
+            self.paint_glass_pill(c, rect);
         }
     }
 
@@ -971,22 +1293,49 @@ impl Overlay {
         }
     }
 
+    /// 悬停满 3 秒后的按钮文字提示气泡位置（位于按钮下方，放不下时移到上方）。
+    fn tooltip_rect(&self) -> Option<Rect> {
+        let action = self.tooltip_action?;
+        let b = self
+            .toolbar
+            .iter()
+            .find(|b| b.action == action && !b.label.is_empty())?;
+        let tw = self.measure_ui_bold(b.label);
+        if tw <= 0 {
+            return None;
+        }
+        let pad_x = (11.0 * self.scale).round().max(7.0) as i32;
+        let bw = tw + pad_x * 2;
+        let th = (28.0 * self.scale).round().max(22.0) as i32;
+        let gap = (4.0 * self.scale).round().max(3.0) as i32;
+        let mut x = b.rect.x + (b.rect.w - bw) / 2;
+        x = x.clamp(4, (self.w - bw - 4).max(4));
+        let mut y = b.rect.y + b.rect.h + gap;
+        if y + th > self.h - 4 {
+            y = b.rect.y - th - gap;
+        }
+        y = y.clamp(4, (self.h - th - 4).max(4));
+        Some(Rect { x, y, w: bw, h: th })
+    }
+
     fn draw_toolbar_content(&self, hdc: HDC) {
         for b in &self.toolbar {
-            if b.swatch.is_some() {
-                continue; // 色点与选中环由抗锯齿画布直接绘制。
+            if b.swatch.is_some() || b.color_slider {
+                continue; // 色点、色带与滑块由抗锯齿画布直接绘制。
             }
             let active = self.action_active(b.action);
-            let disabled = matches!(b.action, ButtonAction::Undo) && self.annotations.is_empty();
+            let disabled = self.button_disabled(b.action);
             let hovered = self.hover == Some(b.action);
             let fg = if disabled {
-                rgb(122, 139, 168)
+                rgb(128, 145, 174)
+            } else if matches!(b.action, ButtonAction::Copy) {
+                rgb(86, 222, 131)
             } else if matches!(b.action, ButtonAction::Cancel) {
-                if hovered { rgb(255, 255, 255) } else { rgb(244, 138, 142) }
+                rgb(255, 96, 104)
             } else if active || hovered {
                 rgb(255, 255, 255)
             } else {
-                rgb(226, 232, 242)
+                rgb(238, 243, 252)
             };
             unsafe {
                 if b.slider {
@@ -1009,8 +1358,13 @@ impl Overlay {
                     );
                     continue;
                 }
-                if b.icon_px <= 0 {
-                    // 纯文字按钮：整块居中。
+                if b.icon_px > 0 {
+                    if let Some(icon) = b.action.icon() {
+                        let x_icon = b.rect.x + (b.rect.w - b.icon_px) / 2;
+                        let y_icon = b.rect.y + (b.rect.h - b.icon_px) / 2;
+                        draw::draw_svg_icon(hdc, icon, x_icon, y_icon, b.icon_px, fg);
+                    }
+                } else if !b.label.is_empty() {
                     draw::draw_text_in_rect(
                         hdc,
                         if active { self.ui_font_bold } else { self.ui_font },
@@ -1024,42 +1378,80 @@ impl Overlay {
                         b.label,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
                     );
-                    continue;
                 }
-                let Some(icon) = b.action.icon() else {
-                    continue;
+            }
+        }
+        // 悬停满 3 秒后弹出的按钮文字提示。
+        if let Some(rect) = self.tooltip_rect() {
+            if let Some(b) = self
+                .tooltip_action
+                .and_then(|a| self.toolbar.iter().find(|b| b.action == a && !b.label.is_empty()))
+            {
+                let rc = RECT {
+                    left: rect.x,
+                    top: rect.y,
+                    right: rect.x + rect.w,
+                    bottom: rect.y + rect.h,
                 };
-                let tw = self.measure_ui(b.label);
-                let gap_ic = (4.0 * self.scale).round() as i32;
-                let content_w = b.icon_px + gap_ic + tw;
-                let x_icon = b.rect.x + ((b.rect.w - content_w) / 2).max(0);
-                let y_icon = b.rect.y + (b.rect.h - b.icon_px) / 2;
-                draw::draw_svg_icon(hdc, icon, x_icon, y_icon, b.icon_px, fg);
-                let text_rc = RECT {
-                    left: x_icon + b.icon_px + gap_ic,
-                    top: b.rect.y,
-                    right: b.rect.x + b.rect.w,
-                    bottom: b.rect.y + b.rect.h,
-                };
-                draw::draw_text_in_rect(
-                    hdc,
-                    if active || hovered { self.ui_font_bold } else { self.ui_font },
-                    fg,
-                    text_rc,
-                    b.label,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
-                );
+                unsafe {
+                    draw::draw_text_in_rect(
+                        hdc,
+                        self.ui_font_bold,
+                        rgb(255, 255, 255),
+                        rc,
+                        b.label,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
+                    );
+                }
             }
         }
     }
 
     // ----- 工具条布局与命中 -----------------------------------------------
 
-    fn measure_ui(&self, text: &str) -> i32 {
-        unsafe { draw::measure_text(self.back_dc.0, self.ui_font, text).0 }
+    fn measure_ui_bold(&self, text: &str) -> i32 {
+        unsafe { draw::measure_text(self.back_dc.0, self.ui_font_bold, text).0 }
+    }
+
+    /// 失效并隐藏当前可见提示（不改变提示是否已激活）。
+    fn hide_tooltip(&mut self) {
+        if let Some(rect) = self.tooltip_rect() {
+            self.invalidate_clamped(inflate_rect(rect, 3));
+        }
+        if self.tooltip_action.take().is_some() {
+            self.invalidate_toolbar();
+        }
+    }
+
+    fn kill_hover_timers(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, HOVER_TIMER_ID);
+            let _ = KillTimer(self.hwnd, HOVER_DISARM_TIMER_ID);
+        }
+    }
+
+    /// 完全重置悬停提示状态（布局重建、关闭浮层等场景）。
+    fn reset_hover_state(&mut self) {
+        self.hide_tooltip();
+        self.hover = None;
+        self.tooltip_armed = false;
+        self.kill_hover_timers();
+    }
+
+    /// 立即显示指定按钮的提示并失效工具条与气泡区域。
+    fn show_tooltip_now(&mut self, action: ButtonAction) {
+        if self.tooltip_action != Some(action) {
+            self.hide_tooltip();
+            self.tooltip_action = Some(action);
+        }
+        self.invalidate_toolbar();
+        if let Some(r) = self.tooltip_rect() {
+            self.invalidate_clamped(inflate_rect(r, 3));
+        }
     }
 
     fn update_toolbar(&mut self) {
+        self.reset_hover_state();
         if self.select_for_record {
             self.toolbar.clear();
             self.toolbar_dividers.clear();
@@ -1070,23 +1462,20 @@ impl Overlay {
             self.toolbar.clear();
             self.toolbar_dividers.clear();
             self.toolbar_bounds = None;
-            self.hover = None;
             return;
         };
-        // 按功能分组，组间用细分隔线隔开：工具 / 颜色 / 粗细滑动条 / 撤销 / 输出(含录屏/OCR) / 取消。
-        // 屏幕较窄时自动换行，避免工具条超出画面。
-        let pad_x = (7.0 * self.scale).round() as i32;
+        // 按功能分组，组间用细分隔线隔开：工具 / 最近颜色+色带 / 粗细 / 撤销重做 / 输出 / 取消。
+        // 按钮默认只显示图标，文字在悬停满 1 秒（已激活后立即）以气泡提示弹出；屏幕较窄时自动换行。
         let gap = (3.0 * self.scale).round() as i32;
         let divider_w = (8.0 * self.scale).round() as i32;
-        let icon_px = (13.0 * self.scale).round().clamp(11.0, 40.0) as i32;
-        let icon_gap = (4.0 * self.scale).round() as i32;
-        let btn_h = (26.0 * self.scale).round().max(20.0) as i32;
+        let icon_px = (15.0 * self.scale).round().clamp(11.0, 40.0) as i32;
+        let btn_h = (24.0 * self.scale).round().max(18.0) as i32;
         let margin = (4.0 * self.scale).round().max(2.0) as i32;
-        let text_w = |label: &str| self.measure_ui(label);
-        let icon_btn_w = |label: &str| (icon_px + icon_gap + text_w(label) + pad_x * 2).max(btn_h + 8);
+        // 图标按钮仅保留很窄的横向内边距，整体更紧凑。
+        let icon_btn_w = btn_h + (2.0 * self.scale).round() as i32;
 
-        // (action, label, swatch, width, slider)
-        type Btn = (ButtonAction, &'static str, Option<AnnotRgb>, i32, bool);
+        // (action, label, swatch, width, width_slider, color_slider)
+        type Btn = (ButtonAction, &'static str, Option<AnnotRgb>, i32, bool, bool);
         let mut groups: Vec<Vec<Btn>> = Vec::new();
 
         let mut tools: Vec<Btn> = Vec::new();
@@ -1097,37 +1486,42 @@ impl Overlay {
             (Tool::Freehand, "画笔"),
             (Tool::Text, "文字"),
         ] {
-            tools.push((ButtonAction::Tool(tool), label, None, icon_btn_w(label), false));
+            tools.push((ButtonAction::Tool(tool), label, None, icon_btn_w, false, false));
         }
         groups.push(tools);
 
         let mut colors: Vec<Btn> = Vec::new();
-        for (i, c) in PRESET_COLORS.iter().enumerate() {
-            colors.push((ButtonAction::Color(i), "", Some(*c), btn_h, false));
+        for (i, c) in self.recent_colors.iter().enumerate() {
+            colors.push((ButtonAction::Color(i), "最近颜色", Some(*c), btn_h, false, false));
         }
+        let color_slider_w = (112.0 * self.scale).round().max(88.0) as i32;
+        colors.push((ButtonAction::ColorSlider, "自由选色", None, color_slider_w, false, true));
         groups.push(colors);
 
-        let slider_w = (132.0 * self.scale).round().max(96.0) as i32;
-        groups.push(vec![(ButtonAction::WidthSlider, "", None, slider_w, true)]);
+        let slider_w = (112.0 * self.scale).round().max(88.0) as i32;
+        groups.push(vec![(ButtonAction::WidthSlider, "线宽", None, slider_w, true, false)]);
 
-        groups.push(vec![(ButtonAction::Undo, "撤销", None, icon_btn_w("撤销"), false)]);
+        groups.push(vec![
+            (ButtonAction::Undo, "撤销 (Ctrl+Z)", None, icon_btn_w, false, false),
+            (ButtonAction::Redo, "重做 (Ctrl+Y)", None, icon_btn_w, false, false),
+        ]);
 
         let mut output: Vec<Btn> = Vec::new();
         for (action, label) in [
-            (ButtonAction::Copy, "复制"),
+            (ButtonAction::Copy, "复制 (Enter / Ctrl+C)"),
             (ButtonAction::Save, "保存"),
         ] {
-            output.push((action, label, None, icon_btn_w(label), false));
+            output.push((action, label, None, icon_btn_w, false, false));
         }
         if self.opts.allow_pin {
-            output.push((ButtonAction::Pin, "贴图", None, icon_btn_w("贴图"), false));
+            output.push((ButtonAction::Pin, "贴图", None, icon_btn_w, false, false));
         }
-        output.push((ButtonAction::Record, "录屏", None, icon_btn_w("录屏"), false));
+        output.push((ButtonAction::Record, "录屏", None, icon_btn_w, false, false));
         if self.ocr_available {
-            output.push((ButtonAction::Ocr, "识别", None, icon_btn_w("识别"), false));
+            output.push((ButtonAction::Ocr, "识别", None, icon_btn_w, false, false));
         }
         groups.push(output);
-        groups.push(vec![(ButtonAction::Cancel, "取消", None, icon_btn_w("取消"), false)]);
+        groups.push(vec![(ButtonAction::Cancel, "取消 (Esc)", None, icon_btn_w, false, false)]);
 
         let group_w: Vec<i32> = groups
             .iter()
@@ -1177,7 +1571,6 @@ impl Overlay {
         self.toolbar_bounds = Some(Rect { x, y, w: total_w, h: total_h });
         self.toolbar.clear();
         self.toolbar_dividers.clear();
-        self.hover = None;
 
         let row_gap = gap.max((3.0 * self.scale).round() as i32);
         let mut row_y = y + margin;
@@ -1195,11 +1588,15 @@ impl Overlay {
                     });
                     cursor += divider_w;
                 }
-                for (bi, (action, label, swatch, bw, slider)) in groups[*gi].iter().enumerate() {
+                for (bi, (action, label, swatch, bw, slider, color_slider)) in groups[*gi].iter().enumerate() {
                     if bi > 0 {
                         cursor += gap;
                     }
-                    let icon_px_for_button = if swatch.is_some() || *slider || action.icon().is_none() {
+                    let icon_px_for_button = if swatch.is_some()
+                        || *slider
+                        || *color_slider
+                        || action.icon().is_none()
+                    {
                         0
                     } else {
                         icon_px
@@ -1211,6 +1608,7 @@ impl Overlay {
                         icon_px: icon_px_for_button,
                         swatch: *swatch,
                         slider: *slider,
+                        color_slider: *color_slider,
                     });
                     cursor += *bw;
                 }
@@ -1374,9 +1772,8 @@ impl Overlay {
         let old = self.selected_ann.and_then(|i| self.annotations.get(i)).map(|a| self.annotation_rect(a));
         self.selected_ann = idx;
         if let Some(a) = idx.and_then(|i| self.annotations.get(i)) {
-            if let Some(ci) = PRESET_COLORS.iter().position(|c| *c == a.color()) {
-                self.color_idx = ci;
-            }
+            self.current_color = a.color();
+            self.color_band_pos = nearest_color_band_pos(a.color());
             if let Some(w) = a.stroke_width() {
                 let logical = (w as f32 / self.scale.max(0.5))
                     .clamp(MIN_STROKE_LOGICAL, MAX_STROKE_LOGICAL);
@@ -1396,13 +1793,32 @@ impl Overlay {
             self.invalidate_clamped(d);
         }
         self.invalidate_toolbar();
+        self.invalidate_brush_preview();
     }
 
-    fn set_stroke_logical(&mut self, value: f32) {
+    fn stroke_target_selected(&self) -> bool {
+        self.selected_ann
+            .and_then(|i| self.annotations.get(i))
+            .and_then(|a| a.stroke_width())
+            .is_some()
+    }
+
+    fn color_target_active(&self) -> bool {
+        self.selected_ann.is_some()
+            || self
+                .text_input
+                .as_ref()
+                .is_some_and(|t| t.editing_index.is_some())
+    }
+
+    fn set_stroke_logical(&mut self, value: f32, record_undo: bool) {
         let v = ((value.clamp(MIN_STROKE_LOGICAL, MAX_STROKE_LOGICAL) * 2.0).round() / 2.0)
             .clamp(MIN_STROKE_LOGICAL, MAX_STROKE_LOGICAL);
         if (v - self.stroke_logical).abs() < 0.01 {
             return;
+        }
+        if record_undo && self.stroke_target_selected() {
+            self.push_undo();
         }
         self.stroke_logical = v;
         let width = self.stroke();
@@ -1419,6 +1835,7 @@ impl Overlay {
             self.invalidate_clamped(inflate_rect(d, 8));
         }
         self.invalidate_toolbar();
+        self.invalidate_brush_preview();
     }
 
     fn update_stroke_from_x(&mut self, x: i32) {
@@ -1428,7 +1845,20 @@ impl Overlay {
         let track = self.slider_track_rect(b);
         let t = ((x - track.x) as f32 / track.w.max(1) as f32).clamp(0.0, 1.0);
         let val = MIN_STROKE_LOGICAL + t * (MAX_STROKE_LOGICAL - MIN_STROKE_LOGICAL);
-        self.set_stroke_logical(val);
+        self.set_stroke_logical(val, false);
+    }
+
+    fn update_color_from_x(&mut self, x: i32) {
+        let Some(b) = self.toolbar.iter().find(|b| b.color_slider) else {
+            return;
+        };
+        let track = self.color_slider_track_rect(b);
+        let t = ((x - track.x) as f32 / track.w.max(1) as f32).clamp(0.0, 1.0);
+        self.current_color = color_band_rgb(t);
+        self.color_band_pos = t;
+        self.apply_color_to_selection(false);
+        self.invalidate_toolbar();
+        self.invalidate_brush_preview();
     }
 
     fn on_mouse_wheel(&mut self, steps: f32) {
@@ -1437,7 +1867,7 @@ impl Overlay {
         }
         // 滚轮与粗细滑动条联动：每格 1 逻辑像素，高精度滚轮按比例增减。
         let delta = if steps.abs() < 0.5 { steps.signum() * 0.5 } else { steps };
-        self.set_stroke_logical(self.stroke_logical + delta);
+        self.set_stroke_logical(self.stroke_logical + delta, true);
     }
 
     fn delete_selected(&mut self) -> bool {
@@ -1448,6 +1878,7 @@ impl Overlay {
             self.selected_ann = None;
             return false;
         }
+        self.push_undo();
         let rect = self.annotation_rect(&self.annotations[idx]);
         self.annotations.remove(idx);
         self.selected_ann = None;
@@ -1465,24 +1896,78 @@ impl Overlay {
         true
     }
 
+    /// 记录一次操作前的标注快照，并清空重做栈。
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= MAX_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.annotations.clone());
+        self.redo_stack.clear();
+    }
+
+    /// 撤销/重做切换标注快照后清理瞬态选中与拖拽状态并刷新选区。
+    fn reset_after_history_change(&mut self) {
+        self.selected_ann = None;
+        self.move_drag = None;
+        self.resize_drag = None;
+        self.draft = None;
+        if self.text_input.as_ref().is_some_and(|t| t.editing_index.is_some()) {
+            self.text_input = None;
+        }
+        if let Some(s) = self.sel {
+            self.invalidate_clamped(inflate_rect(s, 4));
+        }
+        self.invalidate_toolbar();
+    }
+
     fn undo_last(&mut self) {
-        if self.annotations.pop().is_some() {
-            let sel = self.sel;
-            self.selected_ann = None;
-            self.move_drag = None;
-            self.resize_drag = None;
-            if self.text_input.as_ref().is_some_and(|t| t.editing_index.is_some()) {
-                self.text_input = None;
+        if let Some(prev) = self.undo_stack.pop() {
+            let current = std::mem::replace(&mut self.annotations, prev);
+            if self.redo_stack.len() >= MAX_HISTORY {
+                self.redo_stack.remove(0);
             }
-            if let Some(s) = sel {
-                self.invalidate_clamped(inflate_rect(s, 4));
-            }
-            self.invalidate_toolbar();
+            self.redo_stack.push(current);
+            self.reset_after_history_change();
         }
     }
 
-    fn apply_color_to_selection(&mut self) {
-        let c = self.current_color();
+    fn redo_last(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            let current = std::mem::replace(&mut self.annotations, next);
+            if self.undo_stack.len() >= MAX_HISTORY {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(current);
+            self.reset_after_history_change();
+        }
+    }
+
+    fn select_recent_color(&mut self, idx: usize) {
+        let Some(color) = self.recent_colors.get(idx).copied() else {
+            return;
+        };
+        record_recent_color(&mut self.recent_colors, color);
+        self.current_color = color;
+        self.color_band_pos = nearest_color_band_pos(color);
+        self.apply_color_to_selection(true);
+        // 最近颜色顺序变化后重建工具条色点，保证显示的三个色点与最近使用一致。
+        self.update_toolbar();
+        self.invalidate_brush_preview();
+    }
+
+    fn apply_color_to_selection(&mut self, record_undo: bool) {
+        let c = self.current_color;
+        let selected_changed = self
+            .selected_ann
+            .and_then(|i| self.annotations.get(i))
+            .is_some_and(|a| a.color() != c);
+        let editing_changed = self
+            .text_input
+            .as_ref()
+            .is_some_and(|t| t.editing_index.is_some() && t.color != c);
+        if record_undo && (selected_changed || editing_changed) {
+            self.push_undo();
+        }
         let mut edit_changed = false;
         if let Some(t) = self.text_input.as_mut() {
             if t.editing_index.is_some() {
@@ -1510,6 +1995,7 @@ impl Overlay {
             self.invalidate_clamped(inflate_rect(d, 8));
         }
         self.invalidate_toolbar();
+        self.invalidate_brush_preview();
     }
 
     // ----- 失效区 ---------------------------------------------------------
@@ -1586,20 +2072,42 @@ impl Overlay {
         self.invalidate(None);
     }
 
+    fn handle_toolbar_press(&mut self, action: ButtonAction, cx: i32) {
+        self.hide_tooltip();
+        unsafe {
+            let _ = KillTimer(self.hwnd, HOVER_TIMER_ID);
+        }
+        match action {
+            ButtonAction::WidthSlider => {
+                self.slider_dragging = true;
+                if self.stroke_target_selected() {
+                    self.push_undo();
+                }
+                self.update_stroke_from_x(cx);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            ButtonAction::ColorSlider => {
+                self.color_slider_dragging = true;
+                if self.color_target_active() {
+                    self.push_undo();
+                }
+                self.update_color_from_x(cx);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            _ => self.on_toolbar(action),
+        }
+    }
+
     fn on_lbutton_down(&mut self, cx: i32, cy: i32) {
         // 正在编辑文字：点击其它位置视为提交并失去焦点；点工具条则提交后继续执行对应动作。
         if self.text_input.is_some() {
             if let Some(action) = self.toolbar_hit(cx, cy) {
                 self.commit_text();
-                if action == ButtonAction::WidthSlider {
-                    self.slider_dragging = true;
-                    self.update_stroke_from_x(cx);
-                    unsafe {
-                        SetCapture(self.hwnd);
-                    }
-                } else {
-                    self.on_toolbar(action);
-                }
+                self.handle_toolbar_press(action, cx);
             } else {
                 self.commit_text();
                 self.select_annotation(None);
@@ -1608,15 +2116,7 @@ impl Overlay {
         }
         // 工具条
         if let Some(action) = self.toolbar_hit(cx, cy) {
-            if action == ButtonAction::WidthSlider {
-                self.slider_dragging = true;
-                self.update_stroke_from_x(cx);
-                unsafe {
-                    SetCapture(self.hwnd);
-                }
-            } else {
-                self.on_toolbar(action);
-            }
+            self.handle_toolbar_press(action, cx);
             return;
         }
         // 选区内：选中已有标注或开始新标注
@@ -1630,6 +2130,7 @@ impl Overlay {
                                 handle,
                                 original,
                                 orig_frame,
+                                history_pushed: false,
                             });
                             unsafe {
                                 SetCapture(self.hwnd);
@@ -1653,6 +2154,7 @@ impl Overlay {
                             start_x: cx,
                             start_y: cy,
                             original,
+                            history_pushed: false,
                         });
                         unsafe {
                             SetCapture(self.hwnd);
@@ -1698,6 +2200,7 @@ impl Overlay {
         self.move_drag = None;
         self.resize_drag = None;
         self.slider_dragging = false;
+        self.color_slider_dragging = false;
         let raw_px = cx.clamp(0, self.w - 1);
         let raw_py = cy.clamp(0, self.h - 1);
         // 缓存当前可见窗口边界：拖动时端点吸附到窗口边缘，未拖动直接抬起则选中整个窗口。
@@ -1714,12 +2217,15 @@ impl Overlay {
         self.sel_anchor = (px, py);
         self.selecting = true;
         self.draft = None;
+        self.pointer_released_at = None;
         self.annotations.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.selected_ann = None;
         self.toolbar.clear();
         self.toolbar_dividers.clear();
         self.toolbar_bounds = None;
-        self.hover = None;
+        self.reset_hover_state();
         self.sel = Some(Rect { x: px, y: py, w: 0, h: 0 });
         unsafe {
             SetCapture(self.hwnd);
@@ -1733,6 +2239,48 @@ impl Overlay {
         let sy = cy.clamp(0, self.h - 1) + self.oy;
         let remote = winpick::pick_window_at(&winpick::visible_windows(self.hwnd), sx, sy)?;
         overlay_window_rect(remote, self.ox, self.oy, self.w, self.h)
+    }
+
+    /// 切换工具条悬停按钮：未激活时悬停满 1 秒触发提示并进入激活状态；
+    /// 激活后所有按钮悬停立即提示，离开所有按钮满 3 秒退出激活。
+    fn set_hover_action(&mut self, hit: Option<ButtonAction>) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, HOVER_TIMER_ID);
+        }
+        let Some(action) = hit else {
+            self.hide_tooltip();
+            self.hover = None;
+            if self.tooltip_armed {
+                unsafe {
+                    SetTimer(self.hwnd, HOVER_DISARM_TIMER_ID, HOVER_DISARM_DELAY_MS, None);
+                }
+            }
+            self.invalidate_toolbar();
+            return;
+        };
+        unsafe {
+            let _ = KillTimer(self.hwnd, HOVER_DISARM_TIMER_ID);
+        }
+        let has_label = self
+            .toolbar
+            .iter()
+            .any(|b| b.action == action && !b.label.is_empty());
+        if self.hover != Some(action) {
+            self.hide_tooltip();
+        }
+        self.hover = Some(action);
+        if has_label {
+            if self.tooltip_armed {
+                self.show_tooltip_now(action);
+            } else {
+                self.invalidate_toolbar();
+                unsafe {
+                    SetTimer(self.hwnd, HOVER_TIMER_ID, HOVER_TOOLTIP_DELAY_MS, None);
+                }
+            }
+        } else {
+            self.invalidate_toolbar();
+        }
     }
 
     fn update_hover_window(&mut self, cx: i32, cy: i32) {
@@ -1759,12 +2307,17 @@ impl Overlay {
     }
 
     fn on_mouse_move(&mut self, cx: i32, cy: i32) {
+        self.update_cursor_preview(cx, cy);
         if self.slider_dragging {
             self.update_stroke_from_x(cx);
             return;
         }
+        if self.color_slider_dragging {
+            self.update_color_from_x(cx);
+            return;
+        }
         self.apply_cursor(cx, cy);
-        if let Some(drag) = self.resize_drag.take() {
+        if let Some(mut drag) = self.resize_drag.take() {
             let (mut px, mut py) = (cx, cy);
             if let Some(sel) = self.sel {
                 let (qx, qy) = clamp_point_to_rect(sel, px, py);
@@ -1780,6 +2333,10 @@ impl Overlay {
                 shift_down(),
             );
             if new_frame != drag.orig_frame {
+                if !drag.history_pushed {
+                    self.push_undo();
+                    drag.history_pushed = true;
+                }
                 let old_rect = self.annotations.get(drag.index).map(|a| self.annotation_rect(a));
                 let old_bounds = (
                     drag.orig_frame.x as f32,
@@ -1818,8 +2375,7 @@ impl Overlay {
             self.update_hover_window(cx, cy);
             let hit = self.toolbar_hit(cx, cy);
             if hit != self.hover {
-                self.hover = hit;
-                self.invalidate_toolbar();
+                self.set_hover_action(hit);
             }
         }
         if self.selecting {
@@ -1845,10 +2401,14 @@ impl Overlay {
             }
             return;
         }
-        if let Some(drag) = self.move_drag.take() {
+        if let Some(mut drag) = self.move_drag.take() {
             let dx = cx - drag.start_x;
             let dy = cy - drag.start_y;
             if dx != 0 || dy != 0 {
+                if !drag.history_pushed {
+                    self.push_undo();
+                    drag.history_pushed = true;
+                }
                 let old_rect = self.annotations.get(drag.index).map(|a| self.annotation_rect(a));
                 let mut moved = drag.original.clone();
                 moved.translate(dx, dy);
@@ -1932,11 +2492,23 @@ impl Overlay {
     }
 
     fn on_lbutton_up(&mut self, cx: i32, cy: i32) {
+        // 任何一次鼠标抬起（框选、绘制/移动/缩放标注、拖动滑杆）后都重新计时，
+        // 以便忽略紧随其后由全局自动化工具注入的无扫描码 Ctrl+C / Enter。
+        self.pointer_released_at = Some(Instant::now());
         if self.slider_dragging {
             self.slider_dragging = false;
             unsafe {
                 let _ = ReleaseCapture();
             }
+            return;
+        }
+        if self.color_slider_dragging {
+            self.color_slider_dragging = false;
+            record_recent_color(&mut self.recent_colors, self.current_color);
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.update_toolbar();
             return;
         }
         if self.resize_drag.take().is_some() {
@@ -1980,7 +2552,7 @@ impl Overlay {
                 self.toolbar.clear();
                 self.toolbar_dividers.clear();
                 self.toolbar_bounds = None;
-                self.hover = None;
+                self.reset_hover_state();
                 self.invalidate(None);
                 return;
             }
@@ -2008,6 +2580,7 @@ impl Overlay {
             let bounds = bounds_to_rect(draft.bounds(self.font_px, self.scale));
             let count_before = self.annotations.len();
             if keep {
+                self.push_undo();
                 self.annotations.push(draft);
                 let idx = self.annotations.len() - 1;
                 self.select_annotation(Some(idx));
@@ -2041,9 +2614,12 @@ impl Overlay {
             return;
         }
         self.annotations.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.selected_ann = None;
         self.draft = None;
         self.text_input = None;
+        self.pointer_released_at = Some(Instant::now());
         self.update_toolbar();
         self.invalidate(None);
         if self.opts.auto_copy {
@@ -2065,7 +2641,12 @@ impl Overlay {
 
     fn on_capture_changed(&mut self) {
         // 意外丢失鼠标捕获（如 Alt+Tab）时按抬起处理。
+        if self.color_slider_dragging {
+            record_recent_color(&mut self.recent_colors, self.current_color);
+            self.update_toolbar();
+        }
         self.slider_dragging = false;
+        self.color_slider_dragging = false;
         self.move_drag = None;
         self.resize_drag = None;
         if self.selecting || self.draft.is_some() {
@@ -2091,6 +2672,12 @@ impl Overlay {
         self.move_drag = None;
         self.resize_drag = None;
         self.slider_dragging = false;
+        self.color_slider_dragging = false;
+        self.hover = None;
+        self.tooltip_armed = false;
+        self.tooltip_action = None;
+        self.kill_hover_timers();
+        self.pointer_released_at = None;
         self.hover_window = None;
         self.pending_window = None;
         self.snap_windows.clear();
@@ -2099,32 +2686,52 @@ impl Overlay {
         }
     }
 
-    fn on_key_down(&mut self, vk: u16) {
+    fn copy_shortcut_ready(&self) -> bool {
+        !self.select_for_record && self.sel.is_some() && !self.selecting
+    }
+
+    fn on_key_down(&mut self, vk: u16, scan_code: u8) {
         const VK_ESCAPE_U: u16 = 0x1B;
         const VK_RETURN_U: u16 = 0x0D;
         const VK_BACK_U: u16 = 0x08;
         const VK_DELETE_U: u16 = 0x2E;
         const VK_C_U: u16 = 0x43;
+        const VK_Y_U: u16 = 0x59;
+        const VK_Z_U: u16 = 0x5A;
+        let copy_shortcut_allowed = !synthetic_copy_shortcut_ignored(
+            scan_code,
+            self.pointer_released_at.map(|at| at.elapsed()),
+        );
         if vk == VK_ESCAPE_U {
             if self.text_input.is_some() {
                 self.cancel_text();
             } else {
-                self.close();
+                // Esc 与工具条「取消」联动。
+                self.on_toolbar(ButtonAction::Cancel);
             }
-        } else if vk == VK_RETURN_U && self.text_input.is_some() {
-            self.commit_text();
-        } else if self.text_input.is_none() {
-            if ctrl_down() && vk == VK_C_U {
-                // Ctrl+C：与工具条“复制”一致，把选区合成图写入剪贴板后退出截图浮层。
-                if !self.select_for_record && self.sel.is_some() && !self.selecting {
-                    self.copy_selection_and_close();
-                }
-            } else if vk == VK_DELETE_U || vk == VK_BACK_U {
-                self.delete_selected();
-            } else if ctrl_down() && vk == 0x5A {
-                // Ctrl+Z 撤销最近一条标注。
+        } else if self.text_input.is_some() {
+            if vk == VK_RETURN_U {
+                self.commit_text();
+            }
+        } else if vk == VK_RETURN_U {
+            // Enter 与 Ctrl+C 均联动工具条「复制」：复制并退出截图浮层。
+            if copy_shortcut_allowed && self.copy_shortcut_ready() {
+                self.on_toolbar(ButtonAction::Copy);
+            }
+        } else if ctrl_down() && vk == VK_C_U {
+            if copy_shortcut_allowed && self.copy_shortcut_ready() {
+                self.on_toolbar(ButtonAction::Copy);
+            }
+        } else if vk == VK_DELETE_U || vk == VK_BACK_U {
+            self.delete_selected();
+        } else if ctrl_down() && vk == VK_Z_U {
+            if shift_down() {
+                self.redo_last();
+            } else {
                 self.undo_last();
             }
+        } else if ctrl_down() && vk == VK_Y_U {
+            self.redo_last();
         }
     }
 
@@ -2186,9 +2793,11 @@ impl Overlay {
         match t.editing_index {
             Some(idx) if idx < self.annotations.len() => {
                 if trimmed.is_empty() {
+                    self.push_undo();
                     self.annotations.remove(idx);
                     self.selected_ann = None;
                 } else {
+                    self.push_undo();
                     if let Some(Annotation::Text { x, y, text, color }) = self.annotations.get_mut(idx) {
                         *x = t.x;
                         *y = t.y;
@@ -2202,6 +2811,7 @@ impl Overlay {
             }
             _ => {
                 if !trimmed.is_empty() {
+                    self.push_undo();
                     self.annotations.push(Annotation::Text {
                         x: t.x,
                         y: t.y,
@@ -2284,13 +2894,13 @@ impl Overlay {
             ButtonAction::Tool(t) => {
                 self.tool = t;
                 self.invalidate_toolbar();
+                self.invalidate_brush_preview();
             }
-            ButtonAction::Color(i) => {
-                self.color_idx = i.min(PRESET_COLORS.len() - 1);
-                self.apply_color_to_selection();
-            }
+            ButtonAction::Color(i) => self.select_recent_color(i),
+            ButtonAction::ColorSlider => {}
             ButtonAction::WidthSlider => {}
             ButtonAction::Undo => self.undo_last(),
+            ButtonAction::Redo => self.redo_last(),
             ButtonAction::Copy => self.copy_selection_and_close(),
             ButtonAction::Save => {
                 if let Some(img) = self.composite() {
@@ -2394,7 +3004,8 @@ impl Overlay {
                 Some(LRESULT(0))
             }
             WM_KEYDOWN => {
-                self.on_key_down(wparam.0 as u16);
+                let scan_code = ((lparam.0 >> 16) & 0xFF) as u8;
+                self.on_key_down(wparam.0 as u16, scan_code);
                 Some(LRESULT(0))
             }
             WM_CHAR => {
@@ -2415,6 +3026,33 @@ impl Overlay {
                     }
                 }
                 None
+            }
+            WM_TIMER => {
+                if wparam.0 == HOVER_TIMER_ID {
+                    unsafe {
+                        let _ = KillTimer(hwnd, HOVER_TIMER_ID);
+                    }
+                    if let Some(action) = self.hover {
+                        let has_label = self
+                            .toolbar
+                            .iter()
+                            .any(|b| b.action == action && !b.label.is_empty());
+                        if has_label {
+                            self.tooltip_armed = true;
+                            self.show_tooltip_now(action);
+                        }
+                    }
+                    Some(LRESULT(0))
+                } else if wparam.0 == HOVER_DISARM_TIMER_ID {
+                    unsafe {
+                        let _ = KillTimer(hwnd, HOVER_DISARM_TIMER_ID);
+                    }
+                    self.tooltip_armed = false;
+                    self.hide_tooltip();
+                    Some(LRESULT(0))
+                } else {
+                    None
+                }
             }
             WM_CLOSE => {
                 self.close();
@@ -2579,6 +3217,47 @@ mod tests {
         assert!(on_line[0] > 150 && on_line[2] < 120, "freehand pixel={on_line:?}");
     }
     #[test]
+    fn brush_cursor_preview_ring_matches_stroke_width_and_center_uses_current_color() {
+        let (w, h) = (120i32, 120i32);
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        for i in (0..data.len()).step_by(4) {
+            data[i] = 30;
+            data[i + 1] = 30;
+            data[i + 2] = 30;
+            data[i + 3] = 255;
+        }
+        {
+            let mut c = Canvas::new(&mut data, w, h);
+            paint_brush_cursor(&mut c, 60.5, 60.5, 20.0, 1.0, RED);
+        }
+        let pixel = |x: i32, y: i32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [data[i], data[i + 1], data[i + 2], data[i + 3]]
+        };
+        let center = pixel(60, 60);
+        assert!(
+            center[2] > 150 && center[0] < 120,
+            "center must show current brush color: {center:?}"
+        );
+        // 线宽 20px → 半径 10px；距圆心 7px 处也应被当前画笔颜色填满，而不是只有中心小点。
+        let inner = pixel(67, 60);
+        assert!(
+            inner[2] > 150 && inner[0] < 120,
+            "whole preview circle should be filled with brush color: {inner:?}"
+        );
+        let ring = pixel(70, 60);
+        assert!(
+            ring[0] > 150 && ring[1] > 150 && ring[2] > 150,
+            "ring should sit at radius = stroke/2: {ring:?}"
+        );
+        let outside = pixel(80, 60);
+        assert!(
+            outside[0] < 80 && outside[1] < 80 && outside[2] < 80,
+            "outside preview must stay background: {outside:?}"
+        );
+    }
+
+    #[test]
     fn handle_resize_supports_corner_alt_center_and_shift_aspect() {
         let orig = Rect { x: 10, y: 10, w: 100, h: 50 };
         let free = resize_frame(orig, Corner::Se, 210, 120, false, false);
@@ -2592,6 +3271,38 @@ mod tests {
         assert_eq!(nw, Rect { x: 10, y: 10, w: 100, h: 50 });
         let bigger = resize_frame(orig, Corner::Nw, 0, 0, false, false);
         assert_eq!(bigger, Rect { x: 0, y: 0, w: 110, h: 60 });
+    }
+
+    #[test]
+    fn color_band_includes_pure_black_and_white_endpoints() {
+        assert_eq!(color_band_rgb(0.0), AnnotRgb::new(0, 0, 0));
+        assert_eq!(color_band_rgb(1.0), AnnotRgb::new(255, 255, 255));
+        assert_eq!(color_band_rgb(0.16), AnnotRgb::new(255, 0, 0));
+        assert_ne!(color_band_rgb(0.32), color_band_rgb(0.48));
+    }
+
+    #[test]
+    fn recent_colors_keep_three_most_recent_unique_entries() {
+        let mut recent = vec![
+            AnnotRgb::new(255, 59, 48),
+            AnnotRgb::new(255, 204, 0),
+            AnnotRgb::new(52, 199, 89),
+        ];
+        let blue = AnnotRgb::new(10, 132, 255);
+        record_recent_color(&mut recent, blue);
+        assert_eq!(recent, vec![blue, AnnotRgb::new(255, 59, 48), AnnotRgb::new(255, 204, 0)]);
+        record_recent_color(&mut recent, AnnotRgb::new(255, 59, 48));
+        assert_eq!(recent, vec![AnnotRgb::new(255, 59, 48), blue, AnnotRgb::new(255, 204, 0)]);
+        assert_eq!(recent.len(), 3);
+    }
+
+    #[test]
+    fn nearest_color_band_pos_round_trips_sampled_colors() {
+        for t in [0.0f32, 0.16, 0.32, 0.48, 0.62, 0.76, 0.88, 1.0] {
+            let c = color_band_rgb(t);
+            let pos = nearest_color_band_pos(c);
+            assert_eq!(color_band_rgb(pos), c, "t={t} pos={pos}");
+        }
     }
 
     #[test]
@@ -2610,6 +3321,18 @@ mod tests {
         // 完全在屏幕外或裁剪后不足 2px 时丢弃。
         assert_eq!(overlay_window_rect(Rect { x: 0, y: 0, w: 50, h: 50 }, 100, 50, 800, 600), None);
         assert_eq!(overlay_window_rect(Rect { x: 101, y: 51, w: 1, h: 1 }, 100, 50, 800, 600), None);
+    }
+
+    #[test]
+    fn synthetic_copy_shortcut_without_scan_code_is_ignored_right_after_pointer_release() {
+        // 外部注入的 Ctrl+C 常把扫描码置 0（keybd_event/SendInput 未填扫描码），
+        // 在鼠标抬起后的保护窗口内必须忽略，否则绘制批注/移动标注后也会复制并关闭截图浮层。
+        assert!(synthetic_copy_shortcut_ignored(0, Some(Duration::from_millis(300))));
+        assert!(!synthetic_copy_shortcut_ignored(0, Some(Duration::from_millis(2000))));
+        assert!(!synthetic_copy_shortcut_ignored(0, None));
+        // 真实键盘 Enter（0x1C）/ Ctrl+C（0x2E）即使落在保护窗口内也应正常复制并退出。
+        assert!(!synthetic_copy_shortcut_ignored(0x1C, Some(Duration::from_millis(300))));
+        assert!(!synthetic_copy_shortcut_ignored(0x2E, Some(Duration::from_millis(100))));
     }
 
 }

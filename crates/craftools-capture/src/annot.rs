@@ -79,8 +79,20 @@ pub struct ArrowGeom {
     pub line_end: (f32, f32),
 }
 
+/// 默认箭头线宽基准（逻辑像素）：箭头三角形以该线宽为 1 倍基准，随线宽整体等比缩放。
+pub const DEFAULT_ARROW_STROKE_LOGICAL: f32 = 4.0;
+
 /// 计算箭头三角形。线段过短（< 2 px）返回 None。
-pub fn arrow_geometry(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32) -> Option<ArrowGeom> {
+/// `stroke_width` 为标注当前物理线宽；三角形长度/宽度随线宽相对默认线宽等比缩放，
+/// 这样加粗时箭头头部与线条一起变大，而不是只变粗线条。
+pub fn arrow_geometry(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    scale: f32,
+    stroke_width: f32,
+) -> Option<ArrowGeom> {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let dx = x1 - x0;
     let dy = y1 - y0;
@@ -90,7 +102,16 @@ pub fn arrow_geometry(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32) -> Option<
     }
     let ux = dx / len;
     let uy = dy / len;
-    let head_len = (len * 0.30).clamp(9.0 * scale, 22.0 * scale).min(len * 0.6);
+    let base_stroke = (DEFAULT_ARROW_STROKE_LOGICAL * scale).max(1.0);
+    let stroke = if stroke_width.is_finite() && stroke_width > 0.0 {
+        stroke_width
+    } else {
+        base_stroke
+    };
+    let thickness = (stroke / base_stroke).clamp(0.6, 6.0);
+    let head_len = (len * 0.30)
+        .clamp(9.0 * scale * thickness, 22.0 * scale * thickness)
+        .min(len * 0.6);
     let half_w = head_len * 0.42;
     let bx = x1 - ux * head_len;
     let by = y1 - uy * head_len;
@@ -237,6 +258,7 @@ impl Annotation {
                 (d - 1.0).abs() <= tol_norm.max(0.12)
             }
             Annotation::Arrow { x0, y0, x1, y1, width, .. } => {
+                let head_tol = *width as f32 * 2.4;
                 point_segment_distance(
                     px,
                     py,
@@ -244,7 +266,7 @@ impl Annotation {
                     *y0 as f32,
                     *x1 as f32,
                     *y1 as f32,
-                ) <= tol + *width as f32 * 0.5 + 2.0
+                ) <= tol + *width as f32 * 0.5 + head_tol + 2.0
             }
             Annotation::Freehand { points, width, .. } => {
                 let m = tol + *width as f32 * 0.5;
@@ -291,7 +313,8 @@ impl Annotation {
                 let t = (*y0).min(*y1);
                 let r = (*x0).max(*x1);
                 let b = (*y0).max(*y1);
-                let head = (24.0 * scale).ceil() as i32 + margin;
+                // 箭头头部随线宽放大（最粗可达基准线宽的 6 倍），按线宽留足重绘边界。
+                let head = (24.0 * scale).ceil() as i32 + margin + width.saturating_mul(4);
                 (l - head, t - head, r + head, b + head)
             }
             Annotation::Freehand { points, width, .. } => {
@@ -331,7 +354,7 @@ mod tests {
 
     #[test]
     fn arrow_horizontal() {
-        let g = arrow_geometry(0.0, 0.0, 100.0, 0.0, 1.0).unwrap();
+        let g = arrow_geometry(0.0, 0.0, 100.0, 0.0, 1.0, 4.0).unwrap();
         // head_len = clamp(30, 9, 22) = 22
         assert!((g.tip.0 - 100.0).abs() < 1e-4);
         assert!((g.tip.1 - 0.0).abs() < 1e-4);
@@ -346,7 +369,7 @@ mod tests {
 
     #[test]
     fn arrow_vertical_and_short() {
-        let g = arrow_geometry(10.0, 10.0, 10.0, 110.0, 1.0).unwrap();
+        let g = arrow_geometry(10.0, 10.0, 10.0, 110.0, 1.0, 4.0).unwrap();
         assert!((g.line_end.1 - 88.0).abs() < 1e-3);
         // 竖直箭头：两翼水平分布在底边中点两侧 ±22*0.42
         assert!(((g.wing_a.0 - 10.0).abs() - 22.0 * 0.42).abs() < 1e-3);
@@ -354,10 +377,31 @@ mod tests {
         assert!((g.wing_a.0 + g.wing_b.0 - 20.0).abs() < 1e-3);
         assert!(((g.wing_a.1 - 88.0).abs() < 1e-3) && ((g.wing_b.1 - 88.0).abs() < 1e-3));
         // 极短线段返回 None
-        assert!(arrow_geometry(0.0, 0.0, 1.0, 0.0, 1.0).is_none());
+        assert!(arrow_geometry(0.0, 0.0, 1.0, 0.0, 1.0, 4.0).is_none());
         // 短线段：箭头长度不超过线段长度的 60%
-        let s = arrow_geometry(0.0, 0.0, 0.0, 6.0, 1.0).unwrap();
+        let s = arrow_geometry(0.0, 0.0, 0.0, 6.0, 1.0, 4.0).unwrap();
         assert!((s.line_end.1 - 6.0 * 0.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arrow_head_scales_with_stroke_width_instead_of_only_growing_the_shaft() {
+        let thin = arrow_geometry(0.0, 0.0, 400.0, 0.0, 1.0, 4.0).unwrap();
+        let thick = arrow_geometry(0.0, 0.0, 400.0, 0.0, 1.0, 12.0).unwrap();
+        let thin_head = 400.0 - thin.line_end.0;
+        let thick_head = 400.0 - thick.line_end.0;
+        assert!(
+            (thick_head / thin_head - 3.0).abs() < 0.05,
+            "head length should triple with 3x stroke: {thin_head} -> {thick_head}"
+        );
+        let thin_half = (thin.wing_a.1 - thin.line_end.1).abs();
+        let thick_half = (thick.wing_a.1 - thick.line_end.1).abs();
+        assert!(
+            (thick_half / thin_half - 3.0).abs() < 0.05,
+            "head width should triple with 3x stroke: {thin_half} -> {thick_half}"
+        );
+        // 缩放倍率按默认 4 逻辑像素线宽归一：DPI 2x 时 8px 线宽仍为 1 倍基准头部。
+        let hdpi = arrow_geometry(0.0, 0.0, 400.0, 0.0, 2.0, 8.0).unwrap();
+        assert!((400.0 - hdpi.line_end.0 - thin_head * 2.0).abs() < 0.5);
     }
 
     #[test]

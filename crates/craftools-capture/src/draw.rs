@@ -138,7 +138,14 @@ unsafe fn draw_arrow(
     color: COLORREF,
     scale: f32,
 ) {
-    let Some(g) = annot::arrow_geometry(x0 as f32, y0 as f32, x1 as f32, y1 as f32, scale) else {
+    let Some(g) = annot::arrow_geometry(
+        x0 as f32,
+        y0 as f32,
+        x1 as f32,
+        y1 as f32,
+        scale,
+        stroke.max(1) as f32,
+    ) else {
         return;
     };
     let pen = CreatePen(PS_SOLID, stroke.max(1), color);
