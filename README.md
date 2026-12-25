@@ -33,7 +33,7 @@ Craftools 是 **TopUtils · 顶尖工具**（[https://toputils.top](https://topu
 
 > 只保留线上最新版与当前待发布版；完整历史见 [docs/release-notes.md](docs/release-notes.md)。
 
-### 未发布
+### v0.8.0 (2026-12-25)
 
 - 命令面板式启动器与双主题界面重构、50 个自绘 SVG 图标、`app:` / `cmd:` / `bm:` / `content:` 前缀搜索与分类过滤；简洁半透明玻璃材质（真实透出桌面/下层窗口，低饱和中性底色 + 细描边，移除夸张渐变与光晕，提高主窗口与面板不透明度到约 78%/79% 以保证可读性）；主界面顶栏/品牌区/状态栏空白处可拖动调整窗口位置；设置页索引根目录等行垂直居中与按钮对齐修复。
 - 全部 10 项全局动作热键（呼出启动器/区域截图/剪贴板贴图/开始停止录屏/保持唤醒/设置/切换主题/重建索引/检查更新/退出）均可录制、清除与恢复默认并即时热重载，旧配置缺省项保持未绑定；`app:` 与「全部」分类可搜索 Microsoft Store 应用（如 Claude，按显示名 `Claude Desktop` 展示）且应用/命令优先于文件；中文 IME 组合期防误触；托盘左键唤起、右键精简「保持唤醒」二级菜单与「退出」；隐藏窗口时托盘菜单与热键操作通过托盘气泡反馈；保持唤醒按系统空闲时间计时且不显示倒计时；截图工具条更紧凑精致，新增圆形与自由画笔（Shift 画直线）、粗细滑动条并联动鼠标滚轮、标注完成后可选中改色/改粗细/移动/删除、文字可再次编辑且失焦后提交不可再改、选区可直接发起区域录屏或 Windows OCR 识别并复制文本；新增单用户 NSIS 安装包（无需管理员权限）。
@@ -64,10 +64,6 @@ Craftools 是 **TopUtils · 顶尖工具**（[https://toputils.top](https://topu
 - 本轮长截图与工具栏修正：长截图控制条/边框/四角/重叠提示分层窗经 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 从抓屏排除，绿色「上一屏已有」遮罩不会进入最终长图；静止判定只统计有纹理采样列且固定栏需含纹理行，暗色稀疏页面自动滚动不会提前提示到底、底部纯背景留白不会被误当固定底栏；长截图改为横向分块匹配并忽略纯色/渐变块，滚动条移动、固定侧栏/页眉页脚、光标闪烁与小数像素滚动不再误报「未找到重叠」；区块判重引入内容权重（纯色/无边缘渐变不计、单线/极小装饰低权重、文字等密集内容高权重），选区内有动图/视频时也不打断稳定判定与拼接，选区四角新增外侧 L 形框选标记，滚动时在选区顶部以绿色半透明常亮遮罩、分界线与「上一屏已有」标签标出与上一屏重叠的区域（高度带平滑缩放跟随动画，不闪烁），并经低层鼠标滚轮钩子即时抓帧刷新与按系统滚轮行数估算预期位移辅助匹配；长截图控制条新增「自动」滚动，每次目标向下翻选区高度约三分之一并保守估算、按实测位移校准滚轮步长，触底或达高度上限自动停止不可继续，任意键/鼠标移动可暂停并点击「继续」恢复；截图工具条靠近框选结束的鼠标释放点出现（小选区在外侧贴近释放点，选区较大或放不下时进选区内部靠释放点，反向框选跟随释放角），工具条图标描边加粗约 40%；截图/长截图/录屏保存通知可点击，点击后在资源管理器打开目录并选中刚保存的文件；普通截图与长截图均可拖拽选区边缘与四角调整范围（缩放光标、屏幕内且不小于 4px，长截图松手后按新选区重启）；长截图识别并跳过滚动时保持不动的固定群名标题栏与底部输入框，不再因选进聊天窗口固定栏而一直提示「未找到重复」，固定输入框也不会被重复拼进长图；长截图改为「先判固定头尾栏、再扫内容重叠、无重叠首尾直连」：按同位置灰度差与水平强边位置识别固定群名标题栏/地址栏/输入框/半透明悬浮 dock（单侧 ≤30% 且中间至少保留 30%），匹配、静止判定与重叠预览都只处理去栏后的内容区；位移估计使用相对行中位亮度的有符号偏差剖面并扣除行级偏移，逐行扫描候选位移、保留误差最低 50% 列忽略固定侧栏/滚动条/宽动画列，对多个谷底精化后用内容区顶部有纹理行接缝中位数（或 ±2..4 深坑）确认并 ±24 吸附，白底稀疏文字、亮度偏移、宽动画列、固定侧栏与小数像素滚动下都能定位真实滚动高度；内容确实无重叠（滚过整屏/页面切换）时不再报错中止，而是从新帧顶栏下沿第一行有纹理内容直接接到结果底部（跳过新帧顶/底栏，固定底栏只裁一次、顶栏只保留一次），结果提示「无重叠，已首尾直连」，纯色帧与超限仍保护原结果。
 
 - 本轮独立预览窗口：搜索预览改为与启动器分离的独立窗口（Space / Tab 开关），启动器结果列表恢复满宽；预览窗优先贴在启动器侧边并占用屏幕剩余空间放大，保持置顶且不抢输入焦点，标题栏点阵手柄与非按钮区域按下即开始拖动、正文与空白区也可拖动并沿用上次摆放位置、滚轮浏览文本，Markdown（`.md`/`.markdown`）富文本渲染（标题、强调、列表、任务、引用、代码块、表格、可点击链接与按目录解析的相对链接，HTML 图片显示替代文字），文本/Markdown 上限提升到 256 KB 以完整显示 README，预览窗口去掉多余嵌套卡片改为单层整窗表面，启动器隐藏时一并收起；修复键盘上下选择超出可见范围的搜索结果时列表不跟随滚动的问题；官网启动器截图同步改为满宽结果布局。
-
-### v0.1.0 (2026-12-21)
-
-- 首个 MVP：全盘秒搜（无提权索引 + 快照 mmap + RDCW 增量）、预览、截图/标注/贴图、录屏 MP4、保持唤醒、可选组件包管理、单实例托盘与手动更新器；内置 25 个自绘 SVG 图标。
 
 ## 目录结构
 
@@ -113,7 +109,7 @@ pwsh -NoProfile -File .\scripts\package-release.ps1
 pwsh -NoProfile -File .\scripts\package-release.ps1 -Mirror
 ```
 
-生成 `Output\Craftools-v0.1.0-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
+生成 `Output\Craftools-v0.8.0-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
 `-Mirror` 只对本次 cargo 命令生效，不写入任何配置文件。
 
 ### NSIS 安装包（单用户，无需管理员权限）
@@ -126,7 +122,7 @@ pwsh -NoProfile -File .\scripts\build-installer.ps1
 pwsh -NoProfile -File .\scripts\build-installer.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.1.0-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
+生成 `Output\Craftools-v0.8.0-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
 
 ### MSIX 安装包（Microsoft Store）
 
@@ -140,7 +136,7 @@ pwsh -NoProfile -File .\scripts\build-msix.ps1 -IdentityName "<Name>" -Publisher
 pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.1.0-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`）。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。
+生成 `Output\Craftools-v0.8.0-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`）。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。
 
 本地侧载测试（自签名证书需管理员写入本机信任存储，或开启开发者模式）：
 
@@ -170,7 +166,7 @@ pwsh -NoProfile -File .\build.ps1 -SkipTests -Install -Mirror
 
 push、pull_request 与手动触发均不会运行该工作流。MSIX 默认使用 `scripts/build-msix.ps1` 的占位包标识；可在仓库 Settings → Variables 设置 `CRAFTOOLS_MSIX_IDENTITY` 与 `CRAFTOOLS_MSIX_PUBLISHER` 覆盖为合作伙伴中心预占值。
 
-## 当前实现与实测（v0.1.0 + 未发布改动）
+## 当前实现与实测（v0.8.0）
 
 > 用户可感知的版本变更见「近期更新」与 `docs/release-notes.md`；以下为各模块实现状态与实测数据汇总。
 

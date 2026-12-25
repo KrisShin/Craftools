@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "craftools-app"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "craftools-capture",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "craftools-capture"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "craftools-icons",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "craftools-core"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -434,14 +434,14 @@ dependencies = [
 
 [[package]]
 name = "craftools-icons"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "resvg",
 ]
 
 [[package]]
 name = "craftools-index"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "craftools-packs"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "craftools-record"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "image",
