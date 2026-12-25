@@ -47,12 +47,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, DLGC_WANTALLKEYS, DLGC_WANTARROWS,
     DLGC_WANTCHARS, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    MA_NOACTIVATE,
+    IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDC_SIZEALL, MINMAXINFO, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
     SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETDLGCODE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUIT,
-    WM_SETFOCUS,
+    WM_MOUSEACTIVATE, WM_SETFOCUS,
     WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
@@ -152,8 +153,9 @@ unsafe fn inner_ref<'a>(ptr: *mut WindowInner) -> &'a mut WindowInner {
 
 struct WindowInner {
     hwnd: HWND,
-    gfx: Rc<GfxDevice>,
-    surface: WindowSurface,
+    /// 延迟创建的图形设备与呈现目标：首次显示时才初始化，隐藏启动不占用 D3D/DComp 资源。
+    surface: Option<WindowSurface>,
+    gfx: Option<Rc<GfxDevice>>,
     handler: Box<dyn WindowHandler>,
     scale: f32,
     width_dip: f32,
@@ -163,6 +165,7 @@ struct WindowInner {
     min_width: f32,
     min_height: f32,
     resizable: bool,
+    no_activate: bool,
     destroyed: bool,
     dwm: DwmState,
     frames: u64,
@@ -176,28 +179,54 @@ impl WindowInner {
         if self.destroyed {
             return Ok(());
         }
-        let (w_px, h_px) = self.surface.size_px();
+        let Some(gfx) = self.gfx.as_ref().cloned() else {
+            return Ok(());
+        };
+        let Some(surface) = self.surface.as_mut() else {
+            return Ok(());
+        };
+        let (w_px, h_px) = surface.size_px();
         if w_px == 0 || h_px == 0 {
             return Ok(());
         }
         let frame_input = self.input.take_frame();
         unsafe {
-            self.surface.context().BeginDraw();
-            self.surface.context().Clear(Some(&crate::color::Color::TRANSPARENT.to_d2d_premultiplied()));
+            surface.context().BeginDraw();
+            surface.context().Clear(Some(&crate::color::Color::TRANSPARENT.to_d2d_premultiplied()));
         }
         {
             let mut canvas = Canvas {
-                device: &self.gfx,
-                rt: self.surface.render_target(),
+                device: &gfx,
+                rt: surface.render_target(),
                 width: self.width_dip,
                 height: self.height_dip,
                 dpi: self.scale,
             };
             self.handler.paint(&mut canvas, &frame_input);
         }
-        unsafe { self.surface.context().EndDraw(None, None) }.context("窗口 EndDraw 失败")?;
-        self.surface.present()?;
+        unsafe { surface.context().EndDraw(None, None) }.context("窗口 EndDraw 失败")?;
+        surface.present()?;
         self.frames += 1;
+        Ok(())
+    }
+
+    /// 首次显示前创建 D3D/D2D 设备与 DComp 呈现目标；已创建时直接返回。
+    fn ensure_surface(&mut self) -> Result<()> {
+        if self.surface.is_some() {
+            return Ok(());
+        }
+        let gfx = Rc::new(GfxDevice::new()?);
+        let mut rect = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut rect) };
+        let w = (rect.right - rect.left).max(1) as u32;
+        let h = (rect.bottom - rect.top).max(1) as u32;
+        let surface = gfx.create_window_surface(self.hwnd, w, h)?;
+        surface.set_dpi((self.scale * 96.0).round().max(96.0));
+        self.width_dip = w as f32 / self.scale.max(0.1);
+        self.height_dip = h as f32 / self.scale.max(0.1);
+        self.surface = Some(surface);
+        self.gfx = Some(gfx);
+        self.update_region_fallback();
         Ok(())
     }
 
@@ -310,7 +339,22 @@ pub struct WindowHost {
 }
 
 impl WindowHost {
+    /// 创建宿主并立即初始化图形设备（既有探针/示例与离屏使用；隐藏常驻窗口请用 WindowHost::new_auto）。
     pub fn new(gfx: Rc<GfxDevice>, options: WindowOptions, handler: Box<dyn WindowHandler>) -> Result<Self> {
+        Self::build(Some(gfx), options, handler)
+    }
+
+    /// 延迟创建设备：窗口创建时只建立 Win32 窗口与 DWM 属性，首次显示时才初始化
+    /// D3D11/D2D/DComp 呈现目标；隐藏状态的常驻窗口线程因此不占用图形设备内存。
+    pub fn new_auto(options: WindowOptions, handler: Box<dyn WindowHandler>) -> Result<Self> {
+        Self::build(None, options, handler)
+    }
+
+    fn build(
+        gfx: Option<Rc<GfxDevice>>,
+        options: WindowOptions,
+        handler: Box<dyn WindowHandler>,
+    ) -> Result<Self> {
         init_dpi_awareness();
         register_class();
         let hinst = unsafe { GetModuleHandleW(PCWSTR::null()) }.context("GetModuleHandleW 失败")?;
@@ -375,16 +419,21 @@ impl WindowHost {
         let scale = dpi as f32 / 96.0;
         let width_dip = width_px as f32 / scale;
         let height_dip = height_px as f32 / scale;
-        let surface = match gfx.create_window_surface(hwnd, width_px as u32, height_px as u32) {
-            Ok(s) => s,
-            Err(e) => {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
+        let surface = match gfx.as_ref() {
+            Some(g) => match g.create_window_surface(hwnd, width_px as u32, height_px as u32) {
+                Ok(s) => {
+                    s.set_dpi(dpi as f32);
+                    Some(s)
                 }
-                return Err(e);
-            }
+                Err(e) => {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return Err(e);
+                }
+            },
+            None => None,
         };
-        surface.set_dpi(dpi as f32);
         let dwm = apply_dwm(hwnd, options.dark, options.backdrop);
         let inner = Box::new(WindowInner {
             hwnd,
@@ -399,6 +448,7 @@ impl WindowHost {
             min_width: options.min_width.max(0.0),
             min_height: options.min_height.max(0.0),
             resizable: options.resizable,
+            no_activate: options.no_activate,
             destroyed: false,
             dwm,
             frames: 0,
@@ -412,11 +462,17 @@ impl WindowHost {
         }
         let host = Self { inner };
         unsafe { inner_ref(host.inner) }.update_region_fallback();
-        if let Err(e) = host.render_now() {
-            drop(host);
-            return Err(e);
+        if unsafe { inner_ref(host.inner) }.surface.is_some() {
+            if let Err(e) = host.render_now() {
+                drop(host);
+                return Err(e);
+            }
         }
         if options.visible {
+            if let Err(e) = unsafe { inner_ref(host.inner) }.ensure_surface() {
+                drop(host);
+                return Err(e);
+            }
             host.show();
         }
         Ok(host)
@@ -446,7 +502,11 @@ impl WindowHost {
     }
 
     pub fn size_px(&self) -> (u32, u32) {
-        unsafe { inner_ref(self.inner) }.surface.size_px()
+        unsafe { inner_ref(self.inner) }
+            .surface
+            .as_ref()
+            .map(|s| s.size_px())
+            .unwrap_or((0, 0))
     }
 
     pub fn dwm(&self) -> DwmState {
@@ -463,7 +523,7 @@ impl WindowHost {
 
     pub fn show(&self) {
         let inner = unsafe { inner_ref(self.inner) };
-        if inner.destroyed {
+        if inner.destroyed || inner.ensure_surface().is_err() {
             return;
         }
         unsafe {
@@ -476,7 +536,7 @@ impl WindowHost {
     /// 显示但不抢焦点（用于置顶引导/预览等）。
     pub fn show_no_activate(&self) {
         let inner = unsafe { inner_ref(self.inner) };
-        if inner.destroyed {
+        if inner.destroyed || inner.ensure_surface().is_err() {
             return;
         }
         unsafe {
@@ -500,6 +560,22 @@ impl WindowHost {
             return;
         }
         force_foreground(inner.hwnd);
+    }
+
+    /// 以物理像素设置窗口位置与尺寸（预览窗口按启动器位置动态摆放使用）。
+    pub fn set_bounds_px(&self, x: i32, y: i32, w: i32, h: i32) {
+        let inner = unsafe { inner_ref(self.inner) };
+        if inner.destroyed || w <= 0 || h <= 0 {
+            return;
+        }
+        let _ = unsafe { SetWindowPos(inner.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+        inner.width_dip = w as f32 / inner.scale.max(0.1);
+        inner.height_dip = h as f32 / inner.scale.max(0.1);
+        if let Some(surface) = inner.surface.as_mut() {
+            let _ = surface.resize(w as u32, h as u32);
+        }
+        inner.update_region_fallback();
+        self.request_repaint();
     }
 
     /// 切换深色偏好与亚克力请求，立刻重应用 DWM 属性并重绘。
@@ -572,6 +648,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         let inner = &mut *ptr;
         match msg {
+            WM_MOUSEACTIVATE => {
+                if inner.no_activate {
+                    return LRESULT(MA_NOACTIVATE as isize);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_DESTROY => {
                 inner.destroyed = true;
                 PostQuitMessage(0);
@@ -590,9 +672,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_SIZE => {
                 let w = (lp.0 & 0xFFFF) as u32;
                 let h = ((lp.0 >> 16) & 0xFFFF) as u32;
-                if w > 0 && h > 0 && inner.surface.resize(w, h).is_ok() {
+                if w > 0 && h > 0 {
                     inner.width_dip = w as f32 / inner.scale;
                     inner.height_dip = h as f32 / inner.scale;
+                    if let Some(surface) = inner.surface.as_mut() {
+                        let _ = surface.resize(w, h);
+                    }
                     inner.handler.on_resize(inner.width_dip, inner.height_dip);
                     inner.update_region_fallback();
                     let _ = inner.render_frame();
@@ -603,7 +688,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let dpi = ((wp.0 >> 16) & 0xFFFF) as u32;
                 if dpi > 0 {
                     inner.scale = dpi as f32 / 96.0;
-                    inner.surface.set_dpi(dpi as f32);
+                    if let Some(surface) = inner.surface.as_mut() {
+                        surface.set_dpi(dpi as f32);
+                    }
                     if lp.0 != 0 {
                         let suggested = &*(lp.0 as *const RECT);
                         let sw = (suggested.right - suggested.left).max(1);
@@ -617,7 +704,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             sh,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         );
-                        let _ = inner.surface.resize(sw as u32, sh as u32);
+                        if let Some(surface) = inner.surface.as_mut() {
+                            let _ = surface.resize(sw as u32, sh as u32);
+                        }
                         inner.width_dip = sw as f32 / inner.scale;
                         inner.height_dip = sh as f32 / inner.scale;
                         inner.update_region_fallback();
@@ -709,6 +798,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let id = match inner.handler.cursor() {
                         CursorKind::IBeam => IDC_IBEAM,
                         CursorKind::Hand => IDC_HAND,
+                        CursorKind::ResizeHorizontal => IDC_SIZEWE,
+                        CursorKind::SizeAll => IDC_SIZEALL,
                         CursorKind::Arrow => IDC_ARROW,
                     };
                     if let Ok(cur) = LoadCursorW(None, id) {
@@ -725,7 +816,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                let _ = SetFocus(hwnd);
+                if !inner.no_activate {
+                    let _ = SetFocus(hwnd);
+                }
                 let (x, y) = client_dip(lp, inner.scale);
                 inner.input.push(InputEvent::PointerDown {
                     button: PointerButton::Left,
@@ -874,5 +967,32 @@ unsafe fn handle_ime_composition(hwnd: HWND, inner: &mut WindowInner, flags: u32
             }
         }
         let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoopHandler;
+
+    impl WindowHandler for NoopHandler {
+        fn paint(&mut self, _canvas: &mut Canvas<'_>, _input: &FrameInput) {}
+    }
+
+    #[test]
+    fn hidden_auto_host_defers_graphics_device_until_surface_is_created() {
+        let options = WindowOptions {
+            title: "Craftools · 延迟设备测试".to_string(),
+            visible: false,
+            ..Default::default()
+        };
+        let host = WindowHost::new_auto(options, Box::new(NoopHandler)).expect("创建隐藏宿主");
+        assert_eq!(host.size_px(), (0, 0), "隐藏宿主不应提前创建设备与呈现目标");
+        assert_eq!(host.frame_count(), 0);
+        unsafe { inner_ref(host.inner) }
+            .ensure_surface()
+            .expect("首次显示前创建设备与呈现目标");
+        assert!(host.size_px().0 > 0 && host.size_px().1 > 0);
     }
 }

@@ -98,6 +98,10 @@ pub enum CursorKind {
     Arrow,
     IBeam,
     Hand,
+    /// 视频时间轴裁剪手柄。
+    ResizeHorizontal,
+    /// 视频时间轴换序/拖动。
+    SizeAll,
 }
 
 /// 窗口内部使用的输入队列：由 `wnd_proc` 写入，`render_frame` 每帧取出。

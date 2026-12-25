@@ -5,8 +5,8 @@
 ```
                  ┌───────────────────────────────┐
                  │           craftools-app             │  Craftools.exe
-                 │ tray / hotkeys / egui UI /    │
-                 │ preview / settings / updater  │
+                 │ tray / hotkeys / state /       │
+                 │ native D2D UI / updater        │
                  └───┬───────┬───────┬───────┬───┘
                      │       │       │       │
               ┌──────▼──┐ ┌──▼────┐ ┌▼──────┐ ┌▼────────┐ ┌──────────┐
@@ -16,12 +16,13 @@
               └────┬────┘ └───┬───┘ └───────┘ └─────────┘ └──────────┘
                    │          │
                    │    ┌─────▼─────┐
-                   └───►│ craftools-icons │ (44 个内置 SVG，egui 与 GDI 共用)
+                   └───►│ craftools-icons │ (44 个内置 SVG，craftools-ui 与 GDI 共用)
                         └───────────┘
 ```
 
 - 五个功能 crate（`craftools-index` / `craftools-capture` / `craftools-record` / `craftools-packs` / `craftools-icons`）相互独立、可单独 `cargo test -p <crate>`；其中 `craftools-capture` 依赖 `craftools-icons` 复用截图工具条 SVG 图标，并依赖 `craftools-core` 读取组件包目录与写日志；其余不互相依赖。
 - `craftools-core` 提供配置、路径、日志、单实例、热键解析、保持唤醒与更新器等通用能力，被 `craftools-app` 使用；其他 crate 通过参数接收路径/配置，不直接依赖 `craftools-core`。
+- `craftools-ui` 提供原生 Direct2D/DirectComposition 无边框窗口宿主（`WindowHost`）、即时模式控件、`IconSlot`/`IconCache`、`BgraImage`/`ImageCache`、`ThemeSync`、轻量 Markdown 解析与排版，以及启动器、设置/视频编辑、独立预览、OCR/二维码识别四个窗口的模型/命令/桥与 `draw_*`/`run_*` 入口；全部原生窗口只依赖 Windows 系统 API（D3D11/D2D/DComp/DirectWrite/Imaging/Shell），不使用 WebView2/Electron/.NET 或 eframe/egui。
 - 新代码全部 MIT。
 
 ## 2. 进程与线程模型（MVP：单进程）
@@ -30,10 +31,12 @@
 
 | 线程/执行体 | 归属 | 职责 |
 | :--- | :--- | :--- |
-| 主线程 | `craftools-app` (eframe/egui) | 设置页渲染、独立预览窗口、应用事件/索引/托盘接线；启动器查询与文件动作（启动器视图由原生启动器线程承载） |
+| 主线程 | `craftools-app` | 应用事件/索引/托盘接线与文件动作；Win32 线程消息驱动主循环（`winutil::wait_event_loop` + `PostThreadMessageW(WM_APP_WAKE)`，无 eframe/egui），经各窗口桥接管启动器/设置/预览/识别窗口快照与命令 |
 | 原生启动器线程 | `craftools-ui::launcher` | 启动器 D2D/DComp 独立窗口（860×580，最小 640×420）；经 `LauncherBridge` 接收应用快照并回传查询/选择/动作命令，隐藏时停泊等待唤醒 |
+| 原生设置窗口线程 | `craftools-ui::settings` | 设置与视频编辑 D2D/DComp 独立窗口（980×680，最小 760×520，可调整大小）；经 `SettingsBridge` 接收 `SettingsModel` 快照并回传 `SettingsCommand` 命令，隐藏时停泊等待唤醒 |
+| 原生预览窗口线程 | `craftools-ui::preview` | 置顶不抢焦点的独立 D2D/DComp 预览窗口（默认 640×560，标题带可拖动），经 `PreviewBridge` 接收 `PreviewModel` 与物理像素布局并回传关闭/打开本地文件或链接命令；图片/文本/Markdown 在窗口线程内排版缓存 |
 | 系统主题监听线程 | `craftools-app` | 每 700ms 只读查询 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`，仅在变化时通过 `Emitter` 唤醒主循环；不写注册表 |
-| 热键/托盘线程 | `craftools-app` | 创建 message-only 窗口，按 `HOTKEY_ACTIONS` 顺序 `RegisterHotKey` 注册非空绑定（ID 1..=10），`Shell_NotifyIconW` 托盘图标/菜单与隐藏态气泡提示（`NIM_MODIFY` + `NIF_INFO`，保存类通知记录待定位文件路径，点击气泡 `NIN_BALLOONUSERCLICK` 时在后台线程用 `explorer /select,` 定位文件）；收到事件通过 `std::sync::mpsc` 发给 UI、调用 `egui::Context::request_repaint()` 并向隐藏主窗口投递 `WM_PAINT` |
+| 热键/托盘线程 | `craftools-app` | 创建 message-only 窗口，按 `HOTKEY_ACTIONS` 顺序 `RegisterHotKey` 注册非空绑定（ID 1..=10），`Shell_NotifyIconW` 托盘图标/菜单与隐藏态气泡提示（`NIM_MODIFY` + `NIF_INFO`，保存类通知记录待定位文件路径，点击气泡 `NIN_BALLOONUSERCLICK` 时在后台线程用 `explorer /select,` 定位文件）；收到事件通过 `std::sync::mpsc` 发给 UI，并调用 `winutil::wake_event_loop()` 向主线程投递线程消息唤醒主循环 |
 | 索引构建线程池 | `craftools-index` | 多线程目录枚举、写分块快照（rayon 线程池） |
 | 变更监听线程 | `craftools-index` | 每根目录一个 `ReadDirectoryChangesW` 监听，脏目录防抖后重枚举更新内存 delta |
 | 截图浮层线程 | `craftools-capture` | `start_region_capture` 内部创建全屏透明置顶窗口 + 自身消息循环 |
@@ -42,7 +45,8 @@
 | 保持唤醒线程 | `craftools-core::awake` | 独立工作线程调用 `SetThreadExecutionState`，每 30 秒重申状态；定时模式按 `GetLastInputInfo` 系统空闲时长到期，到期/关闭时恢复 `ES_CONTINUOUS` |
 | 组件包下载线程 | `craftools-packs` | 后台下载/校验/解压，状态加锁查询 |
 
-- 截图浮层、贴图窗口、录屏都在独立线程中创建自己的窗口与消息循环，不依赖主线程事件循环，也不阻塞 egui。
+- 截图浮层、贴图窗口、录屏都在独立线程中创建自己的窗口与消息循环，不依赖主线程事件循环。
+- 原生窗口线程默认用 `WindowHost::new_auto`：创建时只建 Win32 窗口与 DWM 属性，首次显示才创建 D3D11/D2D/DComp 设备与呈现目标（`GfxDevice` 延迟初始化），隐藏常驻时不占用图形设备内存。
 - 所有跨线程通知只通过通道/原子变量；窗口句柄不跨线程共享。
 
 ## 3. Crate 接口契约
@@ -233,10 +237,10 @@ pub fn rasterize_with_stroke_width(icon: Icon, size: u32, stroke_width: f32) -> 
 1. `Alt+Space` → 热键线程 → 事件通道 → 主线程显示窗口并聚焦输入框。
 2. 每次文本变化调用 `engine.search(query, limit)`（已建索引部分即时返回）。
 3. 引擎内部：解析查询为词项/过滤条件 → 多线程扫描各 chunk 的热区（`name_meta`/`name_off` + 名字池）→ 命中后用冷区字段排序/过滤 → 重建完整路径 → 返回前 limit 条。
-4. 应用层合成结果：结果列表行高固定 38px、图标底板 26px，所有状态共用 `result_row_layout(rect, kind)` 给出的固定几何（高亮铺满整行高度，仅横向内缩 1px；图标、两行文字起点、大小/修改时间列与行尾操作区坐标均与悬停/选中状态无关）；悬停即时命中（`row_hover_active`，不再有防抖延迟）并用 `animate_bool_with_time`（80ms）平滑过渡底色/描边/文字配色与行尾操作按钮透明度；`result_row_highlight` 在玻璃悬停/选中材质上叠加强调色（深浅主题均清晰），列表行高、图标、文字与各列坐标在所有状态下完全一致。`ScrollArea` 消费滚轮后若本帧存在 `smooth_scroll_delta` 则主动 `request_repaint()` 连续出帧，且应用空闲限流（`should_idle_throttle`）在有输入事件、拖动、在途立即重绘请求（动画）或滚动时不生效。快捷算术表达式（`calc::evaluate`）置顶为首条计算结果；`note:` 前缀查询/保存快捷笔记（`%LOCALAPPDATA%\Craftools\notes.json` 原子持久化），普通查询与「笔记」分类匹配笔记正文与详细描述，新建笔记默认置顶；置顶笔记（`Note.pinned`）固定为搜索框下方的可点击复制胶囊，普通搜索仅在关键词匹配时进入候选（匹配时优先于普通笔记），不再无条件占用结果首项；`app:`/`cmd:`/`bm:`/`note:` 前缀互斥过滤；结果图标经 `shell_icons`（`SHGetFileInfoW` + `GetIconInfo/GetDIBits`，文件优先真实路径再回退扩展名，Store 应用经 Appx 清单读取徽标资产）缓存为纹理，失败回退内置 SVG。结果行悬停经 `step_result_hover` 防抖（停留 45ms 生效、离开 90ms 清除）后在固定行高矩形内以静态底色高亮（`rect_filled`，无动画、无外投影、不改变行矩形高度/位置）；笔记结果行「编辑」在搜索面板内展开正文+详细内容内嵌编辑器（`NoteInlineEditor`，紧凑布局，Ctrl+Enter 保存、Esc 取消，不跳转设置页）。
+4. 应用层合成结果由 `craftools-ui::launcher` 原生窗口逐帧绘制：结果行高固定 38px、图标底板 26px，所有状态共用同一套行几何（高亮铺满整行、图标/两行文字起点/大小与修改时间列/行尾操作区坐标均与悬停/选中无关），悬停即时命中并以 80ms 即时模式过渡底色、描边与行尾操作按钮透明度；列表滚轮由 `Ui::scroll_area` 消费并保持行命中与滚动偏移对齐。快捷算术表达式（`calc::evaluate`）置顶为首条计算结果；`note:` 前缀查询/保存快捷笔记（`%LOCALAPPDATA%\Craftools\notes.json` 原子持久化），普通查询与「笔记」分类匹配笔记正文与详细描述，新建笔记默认置顶；置顶笔记（`Note.pinned`）固定为搜索框下方的可点击复制胶囊，普通搜索仅在关键词匹配时进入候选（匹配时优先于普通笔记），不再无条件占用结果首项；`app:`/`cmd:`/`bm:`/`note:` 前缀互斥过滤；结果图标使用 `IconSlot` 统一文件类型 SVG（暂不接入系统 Shell 图标）；笔记结果行「编辑」在内嵌编辑器展开正文+详细内容（Ctrl+Enter 保存、Esc 取消，不跳转设置页）。
 5. 状态栏显示 `stats()`：已索引条目数、是否正在扫描、缓存大小。
 6. `Enter` 的打开/定位动作由 app 通过 `ShellExecuteW` / `explorer /select,` 完成；计算结果复制数值到剪贴板，笔记项复制正文或写入新笔记；隐藏窗口时按 `keep_last_results` 决定是否清空上一次查询与结果。
-7. D2D 前端阶段 4 起，启动器视图由 `craftools-ui::launcher` 原生窗口承载：应用线程通过 `LauncherBridge` 下发 `LauncherModel` 快照并消费 `LauncherCommand` 命令，搜索、索引与文件动作仍在应用线程执行；设置页与独立预览窗口在后续阶段迁移前继续由 eframe 承载。原生启动器结果行暂用统一 `IconSlot` 文件类型图标（系统 Shell 图标尚未接入）。主题偏好为 `system` 时，系统主题监听线程触发解析后的主题实时同步到 egui、DWM 背景与原生窗口 `ThemeSync`。
+7. 启动器、设置/视频编辑、独立预览与 OCR/二维码结果窗口均由 `craftools-ui` 原生 D2D/DComp 窗口承载：应用主线程通过各窗口桥下发 `LauncherModel`/`SettingsModel`/`PreviewModel` 快照并消费上行命令，搜索、索引、文件动作与配置持久化仍在应用线程执行；独立预览窗口按启动器与显示器工作区动态布局，标题带可拖动、不抢焦点，图片/文本/Markdown 在窗口线程内排版缓存。主题偏好为 `system` 时，系统主题监听线程触发解析后的主题实时同步到各原生窗口 `ThemeSync` 与 DWM 背景。
 
 ### 4.2 截图 / 贴图
 
@@ -249,7 +253,7 @@ pub fn rasterize_with_stroke_width(icon: Icon, size: u32, stroke_width: f32) -> 
 
 1. `F9`（或截图工具条「录屏」）→ 未录制时先通过 `craftools-capture::start_region_select_for_record` 进入选区浮层（不展示标注工具，松手回传 `CaptureAction::Record(rect)`），随后 `craftools-app::record_ui::start_countdown` 创建分层叠加窗：选区外侧 4px 状态色边框（倒计时琥珀 / 录制红 / 暂停橙）、居中 3 秒倒计时（`Esc` 或右键取消）与悬浮控制条（停止/暂停继续/麦克风/系统声音/点击标记；无 waveIn 录音设备时隐藏麦克风按钮，WASAPI loopback 默认开启，无播放设备时置为不可用）。
 2. 倒计时结束经 `AppEvent::RecordCountdownDone` 回到主线程调用 `Recorder::start`（线程：GDI 采集帧 → 可选点击圆环叠加 → Media Foundation SinkWriter H.264 + 可选麦克风 PCM 与 WASAPI loopback 系统声音混音 AAC → MP4）；控制条与 `F9` 通过事件切换暂停/麦克风/系统声音/点击标记或停止保存，`AppEvent::RecordStopRequested` 结束录制后销毁叠加窗。
-3. 录制结束发送 `AppEvent::RecordingFinished`，成功时 `CraftoolsApp::open_record_manager` 探测媒体信息并加载首帧预览后进入设置「视频编辑」页面：单列预览 + 片段时间轴 + 导出设置（MP4/GIF 格式、导出画质、GIF 帧率、排除音轨）；同时发送「录屏已保存到 <路径>」托盘气泡，点击气泡在资源管理器中选中该文件；支持系统文件对话框多选视频及「添加视频」追加片段，每个片段保存独立源裁剪范围 `[source_in, source_out]`——时间轴顶部点阵手柄拖动整段换序、片段两端手柄独立裁剪头尾、播放指针处「剪断」拆分为两段（同一源文件可多段），预览/缩略图按各段有效时长与源范围解析；导出调用 `craftools-record::editor::export_recording_segments`（按各段独立源范围裁剪后顺序拼接，`plan_clips` 保留跨段输出偏移与音轨同步；MP4 目标码率以源视频实际码率设上限）在后台线程执行，经 `AppEvent::RecordExportFinished` 回到 UI 线程更新结果。
+3. 录制结束发送 `AppEvent::RecordingFinished`，成功时 `CraftoolsApp::open_record_manager` 探测媒体信息并加载首帧预览后进入设置「视频编辑」页面：单列预览 + 片段时间轴 + 导出设置（MP4/GIF 格式、导出画质、GIF 帧率、排除音轨）；同时发送「录屏已保存到 <路径>」托盘气泡，点击气泡在资源管理器中选中该文件；支持系统文件对话框多选视频及「添加视频」追加片段，每个片段保存独立源裁剪范围 `[source_in, source_out]`——时间轴顶部点阵手柄拖动整段换序、片段两端手柄独立裁剪头尾、播放指针处「剪断」拆分为两段（同一源文件可多段），预览/缩略图按各段有效时长与源范围解析；导出调用 `craftools-record::editor::export_recording_segments`（按各段独立源范围裁剪后顺序拼接，`plan_clips` 保留跨段输出偏移与音轨同步；MP4 目标码率以源视频实际码率设上限）在后台线程执行，经 `AppEvent::RecordExportFinished` 回到 UI 线程更新结果。D2D 前端阶段 5 起视频编辑与设置页由 `craftools-ui::settings` 原生窗口承载：应用线程通过 `SettingsBridge` 下发 `SettingsModel` 快照并消费 `SettingsCommand` 命令，预览帧/胶片缩略图以共享像素的 `BgraImage` 经 `ImageCache` 转 D2D 位图；时间轴裁剪/换序/拖动定位在原生窗口状态中即时反馈并回传命令，文本编辑由原生窗口本地持有，仅在失焦或点击动作按钮时提交文本，应用通过 nonce 通知重置缓冲区；系统目录/文件选择对话框挂起期间桥接 `modal_active` 阻止失焦自动隐藏。
 4. 录制期间托盘提示/状态变化与日志记录区域尺寸/音轨/麦克风/系统声音/点击标记；失败时通知 UI 并关闭叠加层。
 
 ### 4.4 组件包与更新
@@ -260,16 +264,18 @@ pub fn rasterize_with_stroke_width(icon: Icon, size: u32, stroke_width: f32) -> 
 
 ### 4.5 窗口玻璃、拖动与设置页
 
-- 玻璃合成：透明清屏 + 自绘圆角玻璃；暗色主题下 `winutil::set_backdrop(hwnd, true, true)` 设 `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW` 启用 Acrylic 模糊，浅色主题为 `DWMSBT_NONE`；两种主题都保留 winit 的空 blur-behind 区域以保持 GL 逐像素 alpha。`refresh_window_chrome` 在主题切换时重设背景。
+- 玻璃合成：`WindowHost` 创建 `WS_POPUP | WS_EX_NOREDIRECTIONBITMAP` 无边框窗口，D2D 透明清屏 + 自绘圆角玻璃后由 DirectComposition visual 合成；暗色主题且请求亚克力时设 `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW`，浅色或未请求时为 `DWMSBT_NONE`；DWM 圆角属性不可用时自动退回 `SetWindowRgn` 圆角区域。主题经 `ThemeSync` 跨线程同步各原生窗口重应用 DWM 属性并重绘。
 - 玻璃边框抗锯齿：自定义渐变底板与方向性亮边网格按圆角半径自适应加密圆弧采样（每角 8–32 段），并在轮廓外扩 0.85px 的透明羽化环（渐变网格外圈与亮边外环顶点 alpha=0），替代固定 6 段无羽化多边形网格；玻璃卡片、按钮、输入框、复选框与徽章统一受益。
 - 设置页「索引状态」卡片：标题行整合状态徽章与右上「重建索引」按钮；条目/文件/目录/缓存改为四列嵌入玻璃指标瓦片（千分位计数与 MB 缓存）；跳过排除项徽章与操作说明合并到底部提示行；排除规则滚动区按 26px 行高 + 6px 间距精确设置 160px 高度，完整显示 5 行避免半截文字。
-- 窗口显隐：主窗口固定无边框工具窗口样式（无 caption/frame，`WS_EX_TOOLWINDOW`）并禁用 DWM 过渡；隐藏使用原生 `ShowWindow(SW_HIDE)`，显示使用 `ShowWindow(SW_SHOW)` + 置前，不再经视口淡出/`SW_RESTORE`，首帧在渲染前隐藏。隐藏/显示时同时发送 `ViewportCommand::Visible(false/true)` 与 winit 视口可见状态同步：否则 eframe 0.32 首帧渲染后的 `post_rendering` 会强制 `set_visible(true)`，留下空的灰色半透明窗口。首帧期间还通过主窗口子类化拦截 `ShowWindow`/`SetWindowLong(WS_VISIBLE)` 的强制显示（`WM_WINDOWPOSCHANGING` 清 `SWP_SHOWWINDOW`、`WM_STYLECHANGING` 清 `WS_VISIBLE`），并在首帧前把窗口暂移到屏幕外、首次唤起时还原居中位置，确保启动过程不会出现任何可见帧。
+- 窗口显隐：全部界面由 `WindowHost` 原生窗口承载，创建时 `visible=false` 保持隐藏；显示使用 `ShowWindow(SW_SHOW)` + `AttachThreadInput` 置前（预览窗口用 `SW_SHOWNA` 与 `WS_EX_NOACTIVATE` 不抢焦点），隐藏使用 `ShowWindow(SW_HIDE)`，无视口淡出/首帧闪现；预览首次显示时按启动器所在显示器工作区计算物理像素位置与尺寸（`PreviewLayout` + `WindowHost::set_bounds_px`），此后位置由 Win32 窗口自身保留。
 - 退出路径：`AppEvent::Quit` 先停录屏、保持唤醒与 `SearchEngine::shutdown_fast()`（停止后台线程并丢弃内存 delta，不再同步重扫大 chunk，避免界面线程阻塞数秒），再等待托盘线程完成图标移除/热键注销（最多 300ms）并直接退出进程；丢弃的增量由下次启动的目录 mtime 对账重新发现。`SearchEngine::shutdown()` 保留给 CLI 等需要落盘 delta 的调用方。
-- 窗口拖动：顶栏/品牌区/状态栏空白处的 egui 拖动感应触发 `winutil::begin_window_drag`，主循环每帧 `tick_window_drag` 按 `GetCursorPos` 增量 `SetWindowPos`，不进入系统模态移动循环；拖动期间保持即时重绘。
+- 窗口拖动：各原生窗口在 `WindowOptions.drag_band` 指定的顶栏区域由 `WM_NCHITTEST` 返回 `HTCAPTION` 走系统移动，右侧关闭/操作按钮区域通过 `drag_exclude_right` 排除；窗口样式不含 caption，不进入 egui 式逐帧拖动。
 - 设置页「搜索索引」仅展示索引统计/进度、重建按钮与跳过搜索黑名单（排除规则），不展示或增删索引根目录；快捷键列表使用固定行高居中布局。
 - 内存显示口径：页脚与状态栏通过 `winutil::process_private_working_set_bytes`（`PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize`）读取活动专用工作集并缓存 1 秒，与任务管理器「内存」列一致；共享 DLL/驱动代码页与索引文件映射页不计入该数值。GPU 专用显存独立统计。
-- 低风险内存优化：预览纹理最大边长 `preview::MAX_TEX_DIM = 1024`（图片/视频帧/PDF/BGRA 帧统一经 `fit_dimensions` 限制，ColorImage 峰值约 4 MB）；截图浮层只保留原图 `screen` 与后台 DIB 两份全屏缓冲，`compose_back` 每帧用 `dim_screen_into` 压暗写入；`IconCache` Shell 图标缓存上限 256 项、`RecordManagerState.filmstrips` 源视频缓存上限 32 项均按 LRU 淘汰；`cleanup_chunks_dir` 同时清理未引用的遗留 `.t10c` 文件。
-- 字体内存：`setup_fonts` 经 `map_font_static` 只读映射 `C:\Windows\Fonts` 字体为 `'static` 切片并故意保留视图（文件后备页不计入专用工作集），用 `FontData::from_static` 让 epaint 走 `FontRef` 借用，避免 `from_owned` 的 `FontVec` 二次克隆；映射失败回退读取后 `Box::leak`。`demo/glow_probe` 探针数据见 ADR-041。
+- 低风险内存优化：预览图像最大边长 `preview::MAX_TEX_DIM = 1024`（图片/视频帧/PDF/BGRA 帧统一经 `fit_dimensions` 限制，共享 `BgraImage` 峰值约 4 MB，原生 `ImageCache` 上限 96 张 LRU）；截图浮层只保留原图 `screen` 与后台 DIB 两份全屏缓冲，`compose_back` 每帧用 `dim_screen_into` 压暗写入；`RecordManagerState.filmstrips` 源视频缓存上限 32 项按 LRU 淘汰；`cleanup_chunks_dir` 同时清理未引用的遗留 `.t10c` 文件；阶段 7 移除 eframe/egui/glow/winit 依赖并为原生窗口实现延迟 `GfxDevice` 创建。
+- 字体内存：原生窗口全部使用系统 DirectWrite 字体（微软雅黑 UI / Consolas），不再加载或映射字体文件到进程私有内存；egui 的 `setup_fonts`/`map_font_static`/`FontData` 路径已随阶段 7 移除。
+- 设置页原生窗口（阶段 5）：`craftools-ui::settings` 提供左栏 9 个分页（外观/启动器与书签/搜索索引/截图与录屏/视频编辑/保持唤醒/组件包/快捷键/关于与更新）、品牌顶栏与底部状态栏；卡片、按钮、输入框、胶囊与徽章统一走即时模式控件与 `IconSlot` 图标表，主题经 `ThemeSync` 实时同步。视频编辑页的预览帧与胶片缩略图以 `BgraImage` 跨线程共享，`ImageCache` 在原生窗口线程内按图像 id 缓存 D2D 位图（上限 96，LRU 淘汰）。应用侧 `settings_window.rs` 只负责线程生命周期与唤醒回调；`settings.rs` 同步模型并处理命令。旧 egui 设置页/启动器/预览代码与 eframe 离屏光栅化已在阶段 7 删除，`render.rs` 改为调用原生 `draw_launcher_window`/`draw_settings_window` 离屏出图。
+- 独立预览与 Markdown（阶段 6）：应用 `preview.rs` 只负责内容加载与缓存（图片/文本同步读取，视频帧/PDF/Office/音频/压缩包由后台线程加载，结果绑定路径与修改时间），`preview_window.rs` 将选中项与 `PreviewContent` 映射为 `PreviewModel`、按启动器与显示器工作区计算物理像素布局并管理 `PreviewBridge` 命令（关闭/打开本地文件/解析相对链接后打开网址）；`craftools-ui::preview` 绘制标题栏、打开按钮、图片/文本/Markdown 滚动区，`craftools-ui::markdown` 解析标题/段落/强调/行内代码/链接/代码块/引用/列表/任务/分隔线/表格，以 DirectWrite 测量换行并逐段按样式绘制，链接命中区域可点击回传 URL。
 - 保持唤醒：`AwakeController::set_for` 先同步共享状态再异步发送工作线程命令（工作线程失败会纠正为 Off/supported=false）；所有唤醒变更入口（设置页、托盘菜单、启动器/热键）调用 `CraftoolsApp::sync_awake_tray_state` 立即刷新托盘共享快照（含按配置启用的定时项 `options`）。配置 `awake_options`（`AwakeOption { minutes, enabled }`，旧配置缺省默认 30/60/120/240/300/480 全部启用）决定托盘二级菜单动态条目（固定保留「关闭」「永久」），设置页可启停、删除并按天/小时/分新增选项；`tray_awake_item_checked` 将 `None`/`Some(0)` 统一视为永久；`resolve_awake_start_mode` 确保托盘选择时长时始终以非 Off 模式开启，`awake_minutes_label` 支持天/小时/分钟组合标签。持久化：所有开关入口同步写 `config.awake_enabled` 与 `awake_mode`/`awake_minutes`，设置页未开启时改选模式或时长也立即写入配置；启动时 `restore_awake_plan` 在 `awake_enabled` 为真且模式有效时调用 `awake.set` 恢复（定时仍按系统空闲重新计时），主循环检测到从开启变为关闭（空闲到期或系统拒绝）时写回 `awake_enabled=false` 并提示，避免下次启动误恢复。
 - 托盘右键菜单：固定显示精简名称的 搜索 / 截图 / 保持唤醒 / 设置 / 退出，其中「搜索」「截图」通过 Win32 菜单制表符列显示当前绑定的全局快捷键（未绑定时只显示名称），其余固定项与可选功能不显示快捷键列；`AppConfig.tray_menu_items: Vec<String>`（`#[serde(default)]`，默认空）由 `TrayAwakeState.menu_items` 快照同步，经 `TRAY_MENU_OPTIONAL_ACTIONS`（`pin`/`record`/`theme`/`rebuild`/`update`，菜单紧凑名 贴图/录屏/切换主题/重建索引/检查更新）按固定顺序过滤插入到截图与保持唤醒之间；设置页「快捷键」的「托盘右键菜单」分组勾选增删，立即持久化并刷新托盘快照。
 

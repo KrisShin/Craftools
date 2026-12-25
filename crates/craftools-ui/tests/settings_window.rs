@@ -1,0 +1,508 @@
+//! 阶段 5 原生设置窗口（含视频编辑页）离屏集成测试：用 WIC 离屏目标驱动真实
+//! `draw_settings_window`，覆盖九个页签暗/亮出图、页签导航、文本编辑与失焦保存、
+//! 快捷键录制、视频时间轴拖动裁剪/换序/定位与播放控制命令。
+
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
+use craftools_ui::image::BgraImage;
+use craftools_ui::input::Modifiers;
+use craftools_ui::settings::{
+    draw_settings_window, AwakeModeOption, AwakeOptionView, AwakeView, BookmarkView, DurationChoice,
+    FilmstripView, HotkeyRowView, IndexView, PackStatusView, PackView, RuleView, SettingsCommand,
+    SettingsModel, SettingsNoteView, SettingsState, SettingsTab, ThemeOption, TrayChoiceView,
+    TrayMenuOptionView, UpdateView, VideoClipView, VideoEditorView,
+};
+use craftools_ui::{
+    Color, FrameInput, GfxDevice, IconCache, InputEvent, Offscreen, Palette, PointerButton,
+    ThemeMode, UiState,
+};
+
+const W: f32 = craftools_ui::settings::DEFAULT_WIDTH;
+const H: f32 = craftools_ui::settings::DEFAULT_HEIGHT;
+
+struct Harness {
+    gfx: GfxDevice,
+    palette: Palette,
+    icons: IconCache,
+    ui: UiState,
+    state: SettingsState,
+    model: SettingsModel,
+}
+
+impl Harness {
+    fn new(model: SettingsModel) -> Self {
+        Self::with_theme(model, ThemeMode::Dark)
+    }
+
+    fn with_theme(model: SettingsModel, mode: ThemeMode) -> Self {
+        Self {
+            gfx: GfxDevice::new().expect("D3D11/D2D 设备应可创建"),
+            palette: Palette::for_mode(mode).with_liquid(true),
+            icons: IconCache::new(),
+            ui: UiState::new(),
+            state: SettingsState::new(),
+            model,
+        }
+    }
+
+    fn render(&mut self, input: &FrameInput) -> Offscreen {
+        let Harness { gfx, palette, icons, ui, state, model } = self;
+        gfx.render_offscreen(W, H, 1.0, Color::TRANSPARENT, |canvas| {
+            draw_settings_window(canvas, palette, icons, input, ui, state, model, true);
+        })
+        .expect("离屏渲染应成功")
+    }
+
+    fn idle(&mut self) {
+        let _ = self.render(&FrameInput::default());
+    }
+
+    fn keys(&mut self, events: Vec<InputEvent>) {
+        let _ = self.render(&FrameInput {
+            events,
+            pointer: None,
+            pointer_down: false,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        let _ = self.render(&FrameInput {
+            events: vec![
+                InputEvent::PointerMove { x, y },
+                InputEvent::PointerDown { button: PointerButton::Left, x, y, modifiers: Modifiers::NONE },
+            ],
+            pointer: Some((x, y)),
+            pointer_down: true,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+        let _ = self.render(&FrameInput {
+            events: vec![InputEvent::PointerUp { button: PointerButton::Left, x, y, modifiers: Modifiers::NONE }],
+            pointer: Some((x, y)),
+            pointer_down: false,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+    }
+
+    fn pointer_down(&mut self, x: f32, y: f32) {
+        let _ = self.render(&FrameInput {
+            events: vec![
+                InputEvent::PointerMove { x, y },
+                InputEvent::PointerDown { button: PointerButton::Left, x, y, modifiers: Modifiers::NONE },
+            ],
+            pointer: Some((x, y)),
+            pointer_down: true,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+    }
+
+    fn pointer_move(&mut self, x: f32, y: f32) {
+        let _ = self.render(&FrameInput {
+            events: vec![InputEvent::PointerMove { x, y }],
+            pointer: Some((x, y)),
+            pointer_down: true,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+    }
+
+    fn pointer_up(&mut self, x: f32, y: f32) {
+        let _ = self.render(&FrameInput {
+            events: vec![InputEvent::PointerUp { button: PointerButton::Left, x, y, modifiers: Modifiers::NONE }],
+            pointer: Some((x, y)),
+            pointer_down: false,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, delta: f32) {
+        let _ = self.render(&FrameInput {
+            events: vec![InputEvent::Wheel { delta, x, y, modifiers: Modifiers::NONE }],
+            pointer: Some((x, y)),
+            pointer_down: false,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+    }
+
+    fn take_commands(&mut self) -> Vec<SettingsCommand> {
+        self.state.take_commands()
+    }
+}
+
+fn gradient_image(id: u64, w: u32, h: u32) -> BgraImage {
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let b = (40 + (x * 160 / w.max(1))) as u8;
+            let g = (70 + (y * 120 / h.max(1))) as u8;
+            let r = (90 + ((x + y) * 100 / (w + h).max(1))) as u8;
+            data.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    BgraImage::new(id, w, h, data).expect("合成图像尺寸合法")
+}
+
+fn sample_video() -> VideoEditorView {
+    let a = gradient_image(1001, 320, 180);
+    let frame_a1 = gradient_image(1002, 160, 90);
+    let frame_a2 = gradient_image(1003, 160, 90);
+    let frame_b1 = gradient_image(1004, 160, 90);
+    VideoEditorView {
+        clips: vec![
+            VideoClipView {
+                id: 1,
+                name: "demo-a.mp4".to_string(),
+                path: r"D:\Videos\demo-a.mp4".to_string(),
+                info_duration: 4.0,
+                source_in: 0.2,
+                source_out: 2.7,
+            },
+            VideoClipView {
+                id: 2,
+                name: "demo-b.mp4".to_string(),
+                path: r"D:\Videos\demo-b.mp4".to_string(),
+                info_duration: 3.5,
+                source_in: 0.0,
+                source_out: 3.0,
+            },
+        ],
+        format_gif: false,
+        quality: 78,
+        gif_fps: 12,
+        include_audio: true,
+        info_width: 1920,
+        info_height: 1080,
+        info_duration: 5.5,
+        info_fps: 30.0,
+        info_has_audio: true,
+        play_time: 1.2,
+        playing: false,
+        can_split: true,
+        export_secs: 5.5,
+        gif_too_long: false,
+        exporting: false,
+        last_output: None,
+        error: None,
+        preview: Some(a),
+        filmstrips: vec![
+            FilmstripView { path: r"D:\Videos\demo-a.mp4".to_string(), frames: vec![frame_a1, frame_a2] },
+            FilmstripView { path: r"D:\Videos\demo-b.mp4".to_string(), frames: vec![frame_b1] },
+        ],
+    }
+}
+
+fn base_model(tab: SettingsTab) -> SettingsModel {
+    let rules = vec![
+        RuleView { id: "node_modules".to_string(), pattern: "node_modules".to_string(), kind_label: "目录名".to_string(), enabled: true },
+        RuleView { id: "appdata".to_string(), pattern: r"C:\Users\*\AppData".to_string(), kind_label: "路径前缀".to_string(), enabled: false },
+    ];
+    SettingsModel {
+        version: "0.8.1".to_string(),
+        tab,
+        tab_nonce: 1,
+        status: Some(craftools_ui::settings::SettingsStatus { text: "设置已保存".to_string(), ok: true }),
+        theme_pref: ThemeOption::System,
+        system_light: false,
+        resolved_theme_light: false,
+        start_with_windows: true,
+        packaged: false,
+        keep_last_results: true,
+        bookmarks: vec![
+            BookmarkView { name: "项目文档".to_string(), url: "https://toputils.top/docs".to_string() },
+            BookmarkView { name: "工作台".to_string(), url: "https://toputils.top/work".to_string() },
+        ],
+        notes: vec![
+            SettingsNoteView { id: 11, summary: "买牛奶".to_string(), detail: "周末采购".to_string(), pinned: true, has_desc: true },
+            SettingsNoteView { id: 12, summary: "会议纪要".to_string(), detail: "阶段 5 迁移".to_string(), pinned: false, has_desc: false },
+        ],
+        note_edit: None,
+        text_sync_nonce: 1,
+        awake_input_nonce: 0,
+        index: IndexView {
+            engine_error: None,
+            entries: 832_676,
+            files: 805_123,
+            dirs: 27_553,
+            cache_bytes: 36_700_000,
+            scanning: false,
+            progress_scanned: 0,
+            progress_total: 0,
+            excluded_entries: 1_286,
+            rules,
+            extra_exclusions: "node_modules\n.cache".to_string(),
+            whitelist: r"D:\WorkSpace".to_string(),
+        },
+        screenshot_dir: r"C:\Users\Kris\Pictures\Craftools".to_string(),
+        screenshot_default: r"C:\Users\Kris\Pictures\Craftools\Screenshots".to_string(),
+        recording_dir: r"C:\Users\Kris\Videos\Craftools".to_string(),
+        recording_default: r"C:\Users\Kris\Videos\Craftools\Recordings".to_string(),
+        fps: 30,
+        has_record_manager: true,
+        video: Some(sample_video()),
+        video_error: None,
+        awake: AwakeView {
+            mode: AwakeModeOption::SystemAndDisplay,
+            minutes: Some(60),
+            duration_choices: vec![
+                DurationChoice { minutes: None, label: "无限期".to_string() },
+                DurationChoice { minutes: Some(30), label: "30 分钟".to_string() },
+                DurationChoice { minutes: Some(60), label: "1 小时".to_string() },
+                DurationChoice { minutes: Some(120), label: "2 小时".to_string() },
+            ],
+            options: vec![
+                AwakeOptionView { minutes: 30, label: "30 分钟".to_string(), enabled: true },
+                AwakeOptionView { minutes: 60, label: "1 小时".to_string(), enabled: true },
+            ],
+            status_on: true,
+            status_supported: true,
+            status_mode_label: "系统与屏幕唤醒".to_string(),
+            status_duration_label: "空闲 60 分钟后自动关闭".to_string(),
+        },
+        packs: vec![PackView {
+            id: "ppocr-v6".to_string(),
+            name: "PP-OCRv6 运行时".to_string(),
+            version: "1.2.0".to_string(),
+            kind: "ocr".to_string(),
+            size_label: "86.4 MB".to_string(),
+            description: "包含 PP-OCRv6 模型与 ONNX Runtime，截图文字识别自动优先使用。".to_string(),
+            status: PackStatusView::Installed { version: "1.2.0".to_string(), size_label: "86.4 MB".to_string() },
+        }],
+        tray_click_action: "launcher".to_string(),
+        tray_click_actions: vec![
+            TrayChoiceView { value: "launcher".to_string(), label: "启动器".to_string() },
+            TrayChoiceView { value: "settings".to_string(), label: "设置".to_string() },
+            TrayChoiceView { value: "screenshot".to_string(), label: "截图".to_string() },
+        ],
+        tray_menu_options: vec![
+            TrayMenuOptionView { value: "pin".to_string(), menu_label: "贴图".to_string(), desc: "剪贴板贴图".to_string(), selected: false },
+            TrayMenuOptionView { value: "record".to_string(), menu_label: "录屏".to_string(), desc: "开始/停止录屏".to_string(), selected: true },
+        ],
+        hotkeys: vec![
+            HotkeyRowView { action: "toggle_search".to_string(), label: "显示/隐藏启动器".to_string(), binding: "Alt+Space".to_string(), recording: false },
+            HotkeyRowView { action: "screenshot".to_string(), label: "区域截图".to_string(), binding: "Ctrl+Shift+A".to_string(), recording: false },
+            HotkeyRowView { action: "record".to_string(), label: "开始/停止录屏".to_string(), binding: String::new(), recording: false },
+        ],
+        data_dir: r"C:\Users\Kris\AppData\Local\Tools10".to_string(),
+        log_file: r"C:\Users\Kris\AppData\Local\Tools10\logs\craftools.log".to_string(),
+        update: UpdateView::Available { latest: "0.9.0".to_string(), notes: "原生设置窗口与视频编辑器迁移。".to_string() },
+    }
+}
+
+#[test]
+fn all_tabs_render_dark_and_light_with_rich_content() {
+    let snapshot_dir = std::env::var("CRAFTOOLS_D2D_SNAPSHOT_DIR").ok();
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        for tab in SettingsTab::ALL {
+            let mut h = Harness::with_theme(base_model(tab), mode);
+            h.idle();
+            let off = h.render(&FrameInput::default());
+            let (ow, oh) = off.size_px();
+            assert_eq!((ow, oh), (W as u32, H as u32));
+            let rgba = off.read_rgba().expect("读取像素");
+            let mut min_l = 255u8;
+            let mut max_l = 0u8;
+            for px in rgba.as_chunks::<4>().0.iter().step_by(29) {
+                let l = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+                min_l = min_l.min(l);
+                max_l = max_l.max(l);
+            }
+            assert!(max_l.saturating_sub(min_l) > 40, "{tab:?}/{mode:?} 画面层次不足");
+            if let Some(dir) = &snapshot_dir {
+                let path = std::path::Path::new(dir)
+                    .join(format!("settings_{tab:?}_{}_980x680@1.0.png", mode.as_str()).to_lowercase());
+                off.save_png(&path).expect("应写出设置窗口快照");
+                assert!(path.is_file());
+            }
+        }
+    }
+}
+
+#[test]
+fn clicking_navigation_items_switches_tab_and_reports_tab_changed() {
+    let mut h = Harness::new(base_model(SettingsTab::Index));
+    h.idle();
+    let rects = h.state.last_nav_rects.clone();
+    assert_eq!(rects.len(), SettingsTab::ALL.len());
+    let (_, capture_r) = rects.iter().find(|(t, _)| *t == SettingsTab::Capture).copied().expect("截图页签");
+    h.click(capture_r.x + capture_r.w * 0.5, capture_r.y + capture_r.h * 0.5);
+    assert_eq!(h.state.tab, SettingsTab::Capture);
+    assert_eq!(h.take_commands(), vec![SettingsCommand::TabChanged(SettingsTab::Capture)]);
+    // 再次点击当前页签不重复上报。
+    h.click(capture_r.x + capture_r.w * 0.5, capture_r.y + capture_r.h * 0.5);
+    assert!(h.take_commands().is_empty());
+}
+
+#[test]
+fn model_tab_nonce_forces_ui_to_switch_requested_tab() {
+    let mut h = Harness::new(base_model(SettingsTab::Index));
+    h.idle();
+    assert_eq!(h.state.tab, SettingsTab::Index);
+    h.model.tab = SettingsTab::VideoEditor;
+    h.model.tab_nonce += 1;
+    h.idle();
+    assert_eq!(h.state.tab, SettingsTab::VideoEditor);
+}
+
+#[test]
+fn capture_directory_editor_keeps_typed_text_until_focus_loss_then_saves() {
+    let mut h = Harness::new(base_model(SettingsTab::Capture));
+    h.idle();
+    // 截图目录输入框位于内容区第一张卡片顶部（content_x + CARD_PAD, scroll_top + CARD_PAD + 28 + 10 + 18 + 6）。
+    let ex = craftools_ui::settings::PAD + craftools_ui::settings::NAV_W + 10.0;
+    let cy_top = 8.0 + craftools_ui::settings::TOP_BAR_H + 8.0 + 36.0;
+    let ix = ex + 14.0;
+    let dir_y = cy_top + 14.0 + 28.0 + 10.0 + 18.0 + 6.0;
+    h.click(ix + 30.0, dir_y + 17.0);
+    assert!(h.take_commands().is_empty(), "聚焦编辑框不应立即上报保存");
+    // 选中全部后输入新路径。
+    h.keys(vec![InputEvent::KeyDown { vk: 0x41, modifiers: Modifiers { ctrl: true, shift: false, alt: false } }]);
+    let mut events: Vec<InputEvent> = vec![
+        InputEvent::KeyDown { vk: 0x41, modifiers: Modifiers { ctrl: true, shift: false, alt: false } },
+    ];
+    for ch in "D:\\Shots".encode_utf16() {
+        events.push(InputEvent::Char { ch });
+    }
+    h.keys(events);
+    // 点击空白区域使编辑器失焦，应上报包含新路径的 SaveDirs。
+    h.click(ix + 300.0, cy_top + 430.0);
+    let cmds = h.take_commands();
+    let saved = cmds.iter().find_map(|c| match c {
+        SettingsCommand::SaveDirs { screenshot_dir, explicit, .. } => Some((screenshot_dir.clone(), *explicit)),
+        _ => None,
+    });
+    assert_eq!(saved, Some(("D:\\Shots".to_string(), false)), "失焦保存应携带输入的新目录且非显式保存: {cmds:?}");
+}
+
+#[test]
+fn recording_hotkey_captures_vk_and_escape_cancels() {
+    let mut model = base_model(SettingsTab::Shortcuts);
+    model.hotkeys[0].recording = true;
+    let mut h = Harness::new(model);
+    h.idle();
+    h.keys(vec![InputEvent::KeyDown {
+        vk: 0x79,
+        modifiers: Modifiers { ctrl: true, shift: false, alt: true },
+    }]);
+    assert_eq!(
+        h.take_commands(),
+        vec![SettingsCommand::HotkeyCapture { vk: 0x79, ctrl: true, shift: false, alt: true }]
+    );
+    h.keys(vec![InputEvent::KeyDown { vk: 0x1B, modifiers: Modifiers::NONE }]);
+    assert_eq!(h.take_commands(), vec![SettingsCommand::HotkeyCancelRecord]);
+
+    // 非录制状态下按键不产生热键命令。
+    let mut idle = Harness::new(base_model(SettingsTab::Shortcuts));
+    idle.idle();
+    idle.keys(vec![InputEvent::KeyDown { vk: 0x79, modifiers: Modifiers::NONE }]);
+    assert!(idle.take_commands().is_empty());
+}
+
+#[test]
+fn escape_without_recording_returns_to_launcher() {
+    let mut h = Harness::new(base_model(SettingsTab::Index));
+    h.idle();
+    h.keys(vec![InputEvent::KeyDown { vk: 0x1B, modifiers: Modifiers::NONE }]);
+    assert_eq!(h.take_commands(), vec![SettingsCommand::BackToLauncher]);
+}
+
+#[test]
+fn timeline_scrub_reports_timeline_time_for_clicked_position() {
+    let mut h = Harness::new(base_model(SettingsTab::VideoEditor));
+    h.idle();
+    let tl = h.state.last_timeline_rect;
+    let inner_x = tl.x + 2.0;
+    let inner_w = tl.w - 4.0;
+    let body_y = tl.y + 2.0 + 16.0 + (tl.h - 20.0) * 0.5;
+    let click_x = inner_x + inner_w * 0.25;
+    h.pointer_down(click_x, body_y);
+    let cmds = h.take_commands();
+    let t = cmds.iter().find_map(|c| match c {
+        SettingsCommand::VideoScrub { time } => Some(*time),
+        _ => None,
+    }).expect("拖动缩略图空白处应上报播放定位");
+    assert!((t - 5.5 * 0.25).abs() < 0.05, "定位时间应按总时长比例换算，实际 {t}");
+    h.pointer_up(click_x, body_y);
+}
+
+#[test]
+fn timeline_trim_handle_reports_clamped_source_out_range() {
+    let mut h = Harness::new(base_model(SettingsTab::VideoEditor));
+    h.idle();
+    let tl = h.state.last_timeline_rect;
+    let inner_x = tl.x + 2.0;
+    let inner_w = tl.w - 4.0;
+    let first_right = inner_x + inner_w * (2.5 / 5.5);
+    let body_y = tl.y + 2.0 + 16.0 + (tl.h - 20.0) * 0.5;
+    let press_x = first_right - 6.0;
+    h.pointer_down(press_x, body_y);
+    let _ = h.take_commands();
+    h.pointer_move(press_x - 40.0, body_y);
+    let cmds = h.take_commands();
+    let trim = cmds.iter().find_map(|c| match c {
+        SettingsCommand::VideoSetTrim { clip_id, source_in, source_out } => Some((*clip_id, *source_in, *source_out)),
+        _ => None,
+    }).expect("拖动右裁剪手柄应上报 VideoSetTrim");
+    assert_eq!(trim.0, 1);
+    assert!((trim.1 - 0.2).abs() < 1e-4);
+    assert!(trim.2 < 2.7 && trim.2 > 2.2, "右端应向左缩短，实际 {}", trim.2);
+    h.pointer_up(press_x - 40.0, body_y);
+}
+
+#[test]
+fn timeline_reorder_band_reports_move_across_neighbor_midpoint() {
+    let mut h = Harness::new(base_model(SettingsTab::VideoEditor));
+    h.idle();
+    let tl = h.state.last_timeline_rect;
+    let inner_x = tl.x + 2.0;
+    let inner_w = tl.w - 4.0;
+    let first_right = inner_x + inner_w * (2.5 / 5.5);
+    let band_y = tl.y + 2.0 + 8.0;
+    let second_mid = (first_right + inner_x + inner_w) * 0.5;
+    h.pointer_down(second_mid, band_y);
+    let _ = h.take_commands();
+    // 向左越过第一段中点，应把第二段移动到索引 0。
+    h.pointer_move(inner_x + inner_w * (2.5 / 5.5) * 0.35, band_y);
+    let cmds = h.take_commands();
+    let moved = cmds.iter().find_map(|c| match c {
+        SettingsCommand::VideoMoveClip { clip_id, index } => Some((*clip_id, *index)),
+        _ => None,
+    }).expect("拖动顶部手柄越过邻段中点应上报重排");
+    assert_eq!(moved, (2, 0));
+    h.pointer_up(inner_x + 10.0, band_y);
+}
+
+#[test]
+fn video_controls_emit_play_split_and_export_format_commands() {
+    let mut h = Harness::new(base_model(SettingsTab::VideoEditor));
+    h.idle();
+    let play = h.state.last_video_play_rect;
+    h.click(play.x + play.w * 0.5, play.y + play.h * 0.5);
+    assert!(h.take_commands().contains(&SettingsCommand::VideoPlayToggle));
+    let split = h.state.last_video_split_rect;
+    h.click(split.x + split.w * 0.5, split.y + split.h * 0.5);
+    assert!(h.take_commands().contains(&SettingsCommand::VideoSplit));
+
+    // 向下滚动到导出设置卡片，点击 GIF 格式胶囊。
+    for _ in 0..3 {
+        h.wheel(500.0, 400.0, -320.0);
+    }
+    h.idle();
+    let off = h.ui.scroll_offset(craftools_ui::settings::content_scroll_id());
+    assert!(off > 100.0, "滚轮应滚动设置内容区，实际偏移 {off}");
+    let gif_rect = h
+        .state
+        .last_video_format_rects
+        .iter()
+        .find(|(gif, _)| *gif)
+        .map(|(_, r)| *r)
+        .expect("应记录 GIF 胶囊矩形");
+    h.click(gif_rect.x + gif_rect.w * 0.5, gif_rect.y - off + gif_rect.h * 0.5);
+    let cmds = h.take_commands();
+    assert!(cmds.contains(&SettingsCommand::VideoSetFormat { gif: true }), "点击 GIF 应上报格式切换: {cmds:?}");
+}

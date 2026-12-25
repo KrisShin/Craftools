@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::editor::{clipboard_set_text, EditorOptions, TextEditor};
 use crate::gallery::draw_wallpaper_bitmap;
-use crate::gfx::{Canvas, GfxDevice};
+use crate::gfx::Canvas;
 use crate::glass;
 use crate::icon::{icon_def, IconCache, IconSlot};
 use crate::input::{CursorKind, FrameInput, InputEvent, PointerButton};
@@ -593,7 +593,6 @@ where
         .unwrap_or_else(|| config.palette.is_dark());
     let backdrop = initial_theme.map(|t| t.backdrop).unwrap_or(config.backdrop);
     let theme_sync = config.theme_sync.clone();
-    let gfx = std::rc::Rc::new(GfxDevice::new()?);
     let options = WindowOptions {
         title,
         width: DEFAULT_WIDTH,
@@ -610,7 +609,7 @@ where
         ..Default::default()
     };
     let handler = Box::new(RecognizeHandler::new(config));
-    let host = WindowHost::new(gfx, options, handler)?;
+    let host = WindowHost::new_auto(options, handler)?;
     on_ready(&host);
     let mut last_theme = initial_theme;
     while host.pump_messages() && !host.should_close() && !close.load(Ordering::Relaxed) {

@@ -29,11 +29,15 @@ pub mod gallery;
 pub mod gfx;
 pub mod glass;
 pub mod icon;
+pub mod image;
 pub mod input;
 pub mod launcher;
 pub mod material;
+pub mod markdown;
 pub mod palette;
+pub mod preview;
 pub mod recognize;
+pub mod settings;
 pub mod snapshot;
 pub mod theme_sync;
 pub mod tokens;
@@ -44,15 +48,28 @@ pub mod window;
 pub use color::Color;
 pub use editor::{EditorOptions, TextEditor};
 pub use gfx::{Canvas, GfxDevice, Offscreen};
-pub use icon::IconCache;
+pub use icon::{IconCache, IconSlot};
+pub use image::{BgraImage, ImageCache, ImageUv};
 pub use input::{CursorKind, FrameInput, InputEvent, Modifiers, PointerButton};
 pub use launcher::{
     draw_launcher_window, run_launcher_window, LauncherBridge, LauncherCategory, LauncherCommand,
-    LauncherGlyph, LauncherModel, LauncherRow, LauncherState, RowAction, RowKind, QuickAction, TopAction,
+    LauncherGlyph, LauncherModel, LauncherRow, LauncherState, RowAction, RowKind, QuickAction,
+    StatusBadge, StatusLine, TopAction,
 };
 pub use material::{GlassSystem, Material, MaterialSpec, ShadowSpec};
 pub use palette::{Palette, ThemeMode};
 pub use theme_sync::{ThemeSnapshot, ThemeSync};
+pub use settings::{
+    draw_settings_window, run_settings_window, AwakeModeOption, AwakeOptionView, AwakeView, BookmarkView,
+    DirTarget, DurationChoice, FilmstripView, HotkeyRowView, IndexView, NoteEditView, PackStatusView, PackView,
+    RuleView, SettingsBridge, SettingsCommand, SettingsModel, SettingsNoteView, SettingsState, SettingsStatus,
+    SettingsTab, ThemeOption, TrayChoiceView, TrayMenuOptionView, UpdateView, VideoClipView, VideoEditorView,
+    VideoPathTarget,
+};
+pub use preview::{
+    draw_preview_window, run_preview_window, run_preview_window_with, PreviewBridge, PreviewCommand,
+    PreviewContent, PreviewLayout, PreviewModel, PreviewState, PREVIEW_WINDOW_TITLE,
+};
 pub use recognize::{
     draw_recognize_window, run_window, ExplodeToken, RecognizeConfig, RecognizeKind, RecognizeState,
 };

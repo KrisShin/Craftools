@@ -14,9 +14,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-# egui/eframe 0.31 与 rustc 1.99 组合未验证，改用 crates.io 稳定版 0.32（API 基本一致）。
-eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
-egui = "0.32"
 image = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }

@@ -25,7 +25,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::color::Color;
 use crate::editor::{EditorOptions, TextEditor};
 use crate::gallery::draw_wallpaper_bitmap;
-use crate::gfx::{Canvas, GfxDevice};
+use crate::gfx::Canvas;
 use crate::glass;
 use crate::icon::{IconCache, IconSlot};
 use crate::input::{CursorKind, FrameInput, InputEvent};
@@ -1531,7 +1531,6 @@ where
     F: FnOnce(&WindowHost),
 {
     bridge.set_waiter(std::thread::current());
-    let gfx = std::rc::Rc::new(GfxDevice::new()?);
     let snap = theme_sync.snapshot();
     let options = WindowOptions {
         title: LAUNCHER_WINDOW_TITLE.to_string(),
@@ -1549,7 +1548,7 @@ where
         ..Default::default()
     };
     let handler = Box::new(LauncherHandler::new(Arc::clone(&bridge), Arc::clone(&theme_sync)));
-    let host = WindowHost::new(gfx, options, handler)?;
+    let host = WindowHost::new_auto(options, handler)?;
     let mut shown = false;
     let mut last_focus = bridge.focus_serial();
     let mut last_theme = snap;

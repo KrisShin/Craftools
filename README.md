@@ -42,12 +42,13 @@ Craftools 是 **TopUtils · 顶尖工具**（[https://toputils.top](https://topu
 ```
 crates/
   craftools-core      配置、路径、日志、单实例、简单更新器、保持唤醒（SetThreadExecutionState）、开机自启
-  craftools-icons     内置单色 SVG 图标集与 resvg 光栅化（egui / GDI 共用）
+  craftools-icons     内置单色 SVG 图标集与 resvg 光栅化（craftools-ui / GDI 共用）
   craftools-index     无提权目录索引、分块快照 mmap、查询解析与 SIMD 扫描、RDCW 增量
   craftools-capture   区域截图/标注/复制保存/贴图窗口
   craftools-record    录屏（WGC/GDI + Media Foundation → MP4）
   craftools-packs     可选组件包管理（manifest/下载/校验/安装/卸载）
-  craftools-app       托盘、全局热键、搜索启动器 UI（egui）、预览、设置
+  craftools-ui        原生 Direct2D/DirectComposition 窗口宿主、即时模式控件与启动器/设置/预览/识别窗口绘制
+  craftools-app       托盘、全局热键、应用状态机、预览数据源与各原生窗口桥（无 eframe/egui）
 ```
 
 ## 构建与运行

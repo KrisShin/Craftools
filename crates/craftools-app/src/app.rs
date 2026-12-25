@@ -1,6 +1,5 @@
 //! 应用主体：状态、事件处理与各功能 crate 接线；界面渲染位于 `ui.rs` 与 `settings.rs`。
 
-use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -14,15 +13,17 @@ use craftools_packs::PackManager;
 use craftools_record::{RecordOptions, Recorder};
 
 use crate::hotkeys::{AppEvent, Emitter, TrayAwakeState, TrayControl};
-use crate::icons::IconCache;
 use crate::launcher::{self, AppEntry, Category, CommandId, LauncherItem, NoteAction};
 use crate::launcher_window::LauncherWindowHandle;
+use crate::settings_window::SettingsWindowHandle;
 use crate::notes::{self, Note};
 use crate::ocr_result::{RecognizeKind, RecognizeWindowHandle};
-use crate::preview::{PreviewState, PreviewWindowState};
+use crate::preview::PreviewState;
+use crate::preview_window::{compute_preview_layout, preview_model_for, PreviewWindowHandle};
+use craftools_ui::PreviewCommand;
 use crate::record_ui::{self, RecordingUi};
 use crate::settings::{SettingsState, SettingsTab, UpdateUi};
-use crate::theme::{Palette, ThemeMode, ThemePreference};
+use crate::theme::{ThemeMode, ThemePreference};
 use crate::winutil;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,7 +56,6 @@ pub struct CraftoolsApp {
     pub(crate) theme: ThemeMode,
     /// 跨线程主题同步槽：原生窗口（OCR/启动器）实时跟随主题变化。
     pub(crate) theme_sync: Arc<craftools_ui::ThemeSync>,
-    pub(crate) palette: Palette,
     pub(crate) query: String,
     pub(crate) category: Category,
     pub(crate) items: Vec<LauncherItem>,
@@ -69,12 +69,16 @@ pub struct CraftoolsApp {
 
     pub(crate) preview_open: bool,
     pub(crate) preview: PreviewState,
-    /// 独立预览窗口的共享快照：主窗口写入当前内容的克隆，子视口读取并回传关闭/打开请求。
-    pub(crate) preview_window: Arc<Mutex<PreviewWindowState>>,
-    /// 预览窗口本帧是否要求显示（用于识别首次打开与关闭时保存手工拖放位置）。
+    /// 原生独立预览窗口（独立 UI 线程）。
+    pub(crate) preview_window: Option<PreviewWindowHandle>,
+    /// 预览窗口当前是否处于显示请求态。
     pub(crate) preview_window_visible: bool,
-    /// 用户拖拽后的预览窗口逻辑坐标；关闭后仍保留，下次打开沿用，窗口随用户独立摆放。
-    pub(crate) preview_window_pos: Option<egui::Pos2>,
+    /// 当前预览模型对应的选中项 (路径, 修改时间)，避免重复下发相同内容。
+    pub(crate) preview_model_key: Option<(PathBuf, u32)>,
+    /// 当前已下发的预览内容版本号（后台加载完成时递增）。
+    pub(crate) preview_model_rev: u64,
+    /// 当前预览项的源路径，用于解析 Markdown 相对链接。
+    pub(crate) preview_item_path: Option<PathBuf>,
     /// 截图 OCR / 二维码识别的独立原生结果窗口句柄（None 表示当前未打开）。
     pub(crate) recognize_window: Option<RecognizeWindowHandle>,
     /// 原生启动器窗口（独立 UI 线程）；None 仅出现在离屏出图/测试的示例应用里。
@@ -85,6 +89,20 @@ pub struct CraftoolsApp {
     pub(crate) launcher_dirty: bool,
     /// 上一次同步原生启动器快照的时间（用于定期刷新索引/内存徽章）。
     pub(crate) last_launcher_sync: Instant,
+    /// 原生设置窗口（含视频编辑页，独立 UI 线程）；None 仅出现在离屏示例应用里。
+    pub(crate) settings_window: Option<SettingsWindowHandle>,
+    /// 设置窗口视图快照有变更，等待同步。
+    pub(crate) settings_dirty: bool,
+    /// 上一次同步原生设置快照的时间（用于定期刷新索引/组件包/更新状态）。
+    pub(crate) last_settings_sync: Instant,
+    /// 应用主动要求切换设置页签时递增。
+    pub(crate) settings_tab_nonce: u64,
+    /// 设置页文字缓冲被应用侧重置（打开设置/目录选择结果）时递增。
+    pub(crate) settings_text_nonce: u64,
+    /// 成功新增托盘唤醒选项后递增，通知原生设置窗口清空天/时/分输入。
+    pub(crate) awake_input_nonce: u64,
+    /// 上次推进视频播放/抽帧的时间。
+    pub(crate) last_video_tick: Instant,
 
     pub(crate) status_msg: Option<StatusMsg>,
 
@@ -103,74 +121,58 @@ pub struct CraftoolsApp {
     pub(crate) settings: SettingsState,
     pub(crate) settings_tab: SettingsTab,
 
-    pub(crate) icons: IconCache,
     pub(crate) awake: AwakeController,
     pub(crate) awake_active: Arc<AtomicBool>,
     pub(crate) awake_state: Arc<Mutex<TrayAwakeState>>,
     pub(crate) tray_control: Option<TrayControl>,
-    pub(crate) first_frame: bool,
     pub(crate) stats_cache: Option<(Instant, craftools_index::IndexStats)>,
-    /// 专用工作集缓存（每秒刷新一次，与任务管理器「内存」列同口径，供页脚显示）。
+    /// 专用工作集缓存（每秒最多查询一次）。
     pub(crate) memory_cache: Option<(Instant, u64)>,
-    pub(crate) last_paint: Instant,
     /// 正在录制自定义快捷键的动作（None 表示未录制）。
     pub(crate) hotkey_capture: Option<&'static str>,
     /// 系统亚克力背景是否可用；不可用时液态玻璃自动降级为毛玻璃兜底。
     pub(crate) glass_supported: bool,
-    /// 上次同步窗口圆角区域时的逻辑尺寸（变化时重新裁剪圆角）。
-    pub(crate) last_chrome_size: Option<egui::Vec2>,
-    /// 窗口出现/消失的透明度动画系数（0..=1），由 `update` 每帧推进。
-    pub(crate) window_alpha: f32,
-    /// 正在淡出等待隐藏窗口的起始时间；`None` 表示没有待执行的隐藏。
-    pub(crate) hide_pending: Option<Instant>,
-    /// 最近一次 IME 上屏时间：上屏后的短暂窗口内忽略 Enter，避免输入法回车触发打开动作。
-    pub(crate) ime_commit_at: Option<Instant>,
 }
-
-pub const SEARCH_INPUT_ID: &str = "craftools_search_input";
 
 /// 搜索面板内嵌笔记编辑器状态：与 `note_edit_id/text/desc` 类似，但不离开启动器页面。
 pub(crate) struct NoteInlineEditor {
     pub id: u64,
     pub text: String,
     pub description: String,
-    /// 首次渲染时把键盘焦点交给正文输入框。
-    pub focus_text: bool,
 }
 
 impl CraftoolsApp {
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
         config: AppConfig,
         awake_state: Arc<Mutex<TrayAwakeState>>,
         start_in_settings: bool,
         glass_supported: bool,
     ) -> Self {
-        setup_fonts(&cc.egui_ctx);
-
         let system_light = craftools_core::system_theme::system_uses_light_theme();
         let theme_pref = ThemePreference::from_config(&config.theme);
         let theme = theme_pref.resolve(system_light);
-        let palette = Palette::for_mode(theme).with_liquid(glass_supported);
-        crate::theme::apply(&cc.egui_ctx, &palette);
         let theme_sync = Arc::new(craftools_ui::ThemeSync::new(
             ui_theme_mode(theme),
             glass_supported,
             glass_supported,
         ));
-        let launcher_window = {
-            let wake_ctx = cc.egui_ctx.clone();
-            LauncherWindowHandle::spawn(
-                craftools_ui::LauncherModel::default(),
-                Arc::clone(&theme_sync),
-                move || {
-                    wake_ctx.request_repaint();
-                    winutil::wake_main_window();
-                },
-            )
-        };
+        let launcher_window = LauncherWindowHandle::spawn(
+            craftools_ui::LauncherModel::default(),
+            Arc::clone(&theme_sync),
+            winutil::wake_event_loop,
+        );
+        let settings_window = SettingsWindowHandle::spawn(
+            craftools_ui::SettingsModel::default(),
+            Arc::clone(&theme_sync),
+            winutil::wake_event_loop,
+        );
+        let preview_window = PreviewWindowHandle::spawn(
+            craftools_ui::PreviewModel::default(),
+            Arc::clone(&theme_sync),
+            winutil::wake_event_loop,
+        );
 
-        let (emitter, events_rx) = Emitter::new(cc.egui_ctx.clone());
+        let (emitter, events_rx) = Emitter::new();
 
         let (engine, engine_error) = match build_engine(&config) {
             Ok(e) => (Some(e), None),
@@ -199,7 +201,6 @@ impl CraftoolsApp {
             system_light,
             theme,
             theme_sync,
-            palette,
             query: String::new(),
             category: Category::All,
             items: Vec::new(),
@@ -212,14 +213,23 @@ impl CraftoolsApp {
             list_mode: false,
             preview_open: false,
             preview: PreviewState::new(),
-            preview_window: Arc::new(Mutex::new(PreviewWindowState::new())),
+            preview_window: Some(preview_window),
             preview_window_visible: false,
-            preview_window_pos: None,
+            preview_model_key: None,
+            preview_model_rev: 0,
+            preview_item_path: None,
             recognize_window: None,
             launcher_window: Some(launcher_window),
             launcher_focus_nonce: 0,
             launcher_dirty: true,
             last_launcher_sync: Instant::now(),
+            settings_window: Some(settings_window),
+            settings_dirty: true,
+            last_settings_sync: Instant::now(),
+            settings_tab_nonce: 0,
+            settings_text_nonce: 0,
+            awake_input_nonce: 0,
+            last_video_tick: Instant::now(),
             status_msg: None,
             window_visible: start_in_settings,
             window_focused: false,
@@ -231,21 +241,14 @@ impl CraftoolsApp {
             note_inline_editor: None,
             settings: SettingsState::default(),
             settings_tab: SettingsTab::Index,
-            icons: IconCache::new(),
             awake: AwakeController::new(),
             awake_active: Arc::new(AtomicBool::new(false)),
             awake_state,
             tray_control: None,
-            first_frame: !start_in_settings,
             stats_cache: None,
             memory_cache: None,
-            last_paint: Instant::now(),
             hotkey_capture: None,
             glass_supported,
-            last_chrome_size: None,
-            window_alpha: 0.0,
-            hide_pending: None,
-            ime_commit_at: None,
         };
         app.sync_settings_buffers();
         app.restore_awake();
@@ -255,12 +258,9 @@ impl CraftoolsApp {
         }
         app.sync_launcher_model();
         app.launcher_dirty = false;
+        app.sync_settings_model();
+        app.settings_dirty = false;
         app
-    }
-
-    /// 当前是否由原生启动器窗口承载启动器视图（离屏示例应用没有窗口线程）。
-    pub(crate) fn using_native_launcher(&self) -> bool {
-        self.launcher_window.is_some()
     }
 
     /// 把当前应用状态映射成原生启动器视图快照并推送给窗口线程。
@@ -419,7 +419,6 @@ impl CraftoolsApp {
 
     pub(crate) fn handle_launcher_command(
         &mut self,
-        ctx: &egui::Context,
         cmd: craftools_ui::LauncherCommand,
     ) {
         use craftools_ui::{LauncherCommand as Cmd, QuickAction, RowAction as Act, TopAction};
@@ -453,13 +452,13 @@ impl CraftoolsApp {
             Cmd::ActivateItem(idx) => {
                 if idx < self.items.len() {
                     self.selected = idx;
-                    self.execute_item(ctx, idx);
+                    self.execute_item(idx);
                 }
             }
             Cmd::RevealItem(idx) => {
                 if idx < self.items.len() {
                     self.selected = idx;
-                    self.reveal_item(ctx, idx);
+                    self.reveal_item(idx);
                 }
             }
             Cmd::RowAction { index, action } => {
@@ -471,8 +470,8 @@ impl CraftoolsApp {
                     return;
                 };
                 match action {
-                    Act::Open => self.execute_item(ctx, index),
-                    Act::Reveal => self.reveal_item(ctx, index),
+                    Act::Open => self.execute_item(index),
+                    Act::Reveal => self.reveal_item(index),
                     Act::Copy => {
                         if let Some(text) = item.clipboard_text.clone() {
                             let what = if item.kind == launcher::ItemKind::Note {
@@ -520,7 +519,6 @@ impl CraftoolsApp {
             }
             Cmd::TogglePreview => {
                 self.preview_open = !self.preview_open;
-                ctx.request_repaint();
             }
             Cmd::SaveQueryAsNote => self.save_query_as_note(),
             Cmd::SaveQueryAsPinnedNote => self.save_query_as_pinned_note(),
@@ -532,26 +530,26 @@ impl CraftoolsApp {
                 self.toggle_note_pin(id);
             }
             Cmd::QuickAction(action) => match action {
-                QuickAction::Screenshot => self.handle_event(ctx, AppEvent::Screenshot),
-                QuickAction::Pin => self.handle_event(ctx, AppEvent::PinClipboard),
-                QuickAction::Record => self.handle_event(ctx, AppEvent::ToggleRecord),
-                QuickAction::Awake => self.handle_event(ctx, AppEvent::ToggleAwake),
+                QuickAction::Screenshot => self.handle_event(AppEvent::Screenshot),
+                QuickAction::Pin => self.handle_event(AppEvent::PinClipboard),
+                QuickAction::Record => self.handle_event(AppEvent::ToggleRecord),
+                QuickAction::Awake => self.handle_event(AppEvent::ToggleAwake),
                 QuickAction::Settings => {
                     self.open_settings();
-                    self.show_window(ctx);
+                    self.show_window();
                 }
             },
             Cmd::TopAction(action) => match action {
-                TopAction::Close => self.hide_window(ctx),
+                TopAction::Close => self.hide_window(),
                 TopAction::Settings => {
                     self.open_settings();
-                    self.show_window(ctx);
+                    self.show_window();
                 }
-                TopAction::Theme => self.toggle_theme(ctx),
-                TopAction::Record => self.handle_event(ctx, AppEvent::ToggleRecord),
-                TopAction::Pin => self.handle_event(ctx, AppEvent::PinClipboard),
-                TopAction::Screenshot => self.handle_event(ctx, AppEvent::Screenshot),
-                TopAction::Awake => self.handle_event(ctx, AppEvent::ToggleAwake),
+                TopAction::Theme => self.toggle_theme(),
+                TopAction::Record => self.handle_event(AppEvent::ToggleRecord),
+                TopAction::Pin => self.handle_event(AppEvent::PinClipboard),
+                TopAction::Screenshot => self.handle_event(AppEvent::Screenshot),
+                TopAction::Awake => self.handle_event(AppEvent::ToggleAwake),
             },
             Cmd::RequestHide => {
                 if self.view == View::Launcher && self.window_visible {
@@ -559,7 +557,7 @@ impl CraftoolsApp {
                         // 点击独立预览窗口导致的瞬时失焦不应收起启动器。
                         winutil::focus_main_window();
                     } else {
-                        self.hide_window(ctx);
+                        self.hide_window();
                     }
                 }
             }
@@ -742,72 +740,28 @@ impl CraftoolsApp {
         let _ = self.persist_config();
     }
 
-    /// 录制自定义快捷键：把下一个按键组合写入配置并结束录制。
-    pub(crate) fn capture_hotkey_input(&mut self, ctx: &egui::Context) {
-        let Some(action) = self.hotkey_capture else {
-            return;
-        };
-        let mut binding: Option<String> = None;
-        let mut cancel = false;
-        ctx.input_mut(|i| {
-            for ev in &i.events {
-                if let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = ev
-                {
-                    if *key == egui::Key::Escape && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
-                        cancel = true;
-                        break;
-                    }
-                    if let Some(s) = crate::settings::hotkey_from_egui(*modifiers, *key) {
-                        binding = Some(s);
-                        break;
-                    }
-                }
-            }
-        });
-        if cancel {
-            self.hotkey_capture = None;
-            self.set_status("已取消快捷键录制", true);
-        } else if let Some(s) = binding {
-            self.hotkey_capture = None;
-            self.set_hotkey(action, s);
-        }
-    }
-
-    /// 只应用视觉结果（调色板、DWM 背景与跨线程同步），不写配置、不改偏好。
-    fn apply_theme_visual(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+    /// 只应用视觉结果（主题同步槽），不写配置、不改偏好。
+    fn apply_theme_visual(&mut self, mode: ThemeMode) {
         self.theme = mode;
-        self.glass_supported =
-            winutil::apply_glass_backdrop(true, mode == ThemeMode::Dark);
-        self.palette = Palette::for_mode(mode).with_liquid(self.glass_supported);
-        crate::theme::apply(ctx, &self.palette);
+        self.glass_supported = winutil::backdrop_supported();
         self.theme_sync
             .set(ui_theme_mode(mode), self.glass_supported, self.glass_supported);
         self.launcher_dirty = true;
-        ctx.request_repaint();
+        self.settings_dirty = true;
     }
 
     /// 切换主题偏好并立即生效；`persist` 为 false 用于系统主题变化触发的自动跟随，
     /// 此时保留配置中的 `system` 不变，也不覆盖状态栏提示。
-    pub(crate) fn set_theme_preference(
-        &mut self,
-        ctx: &egui::Context,
-        pref: ThemePreference,
-        persist: bool,
-    ) {
+    pub(crate) fn set_theme_preference(&mut self, pref: ThemePreference, persist: bool) {
         self.theme_pref = pref;
         let mode = pref.resolve(self.system_light);
-        self.apply_theme_visual(ctx, mode);
+        self.apply_theme_visual(mode);
         if persist {
             self.config.theme = pref.as_str().to_string();
             let _ = self.persist_config();
             let text = match pref {
                 ThemePreference::System => {
-                    format!("已切换为跟随系统主题（当前{}）", mode.label())
+                    format!("已跟随系统主题（当前{}）", mode.label())
                 }
                 _ => format!("已切换为{}主题", mode.label()),
             };
@@ -818,23 +772,23 @@ impl CraftoolsApp {
 
     /// 顶栏/托盘/热键切换主题：以当前解析后的主题为准切到相反的固定主题，
     /// 避免跟随系统模式下点击后立即又被系统主题“拉回去”。
-    pub(crate) fn toggle_theme(&mut self, ctx: &egui::Context) {
+    pub(crate) fn toggle_theme(&mut self) {
         let pref = match self.theme.toggle() {
             ThemeMode::Dark => ThemePreference::Dark,
             ThemeMode::Light => ThemePreference::Light,
         };
-        self.set_theme_preference(ctx, pref, true);
+        self.set_theme_preference(pref, true);
     }
 
     /// 接收系统主题变化通知：仅在偏好为“跟随系统”时自动切换，其他偏好只记录状态。
-    pub(crate) fn apply_system_theme(&mut self, ctx: &egui::Context, system_light: bool) {
+    pub(crate) fn apply_system_theme(&mut self, system_light: bool) {
         if self.system_light == system_light {
             return;
         }
         self.system_light = system_light;
         if self.theme_pref == ThemePreference::System {
             let mode = self.theme_pref.resolve(self.system_light);
-            self.apply_theme_visual(ctx, mode);
+            self.apply_theme_visual(mode);
             self.run_search();
             self.set_status(format!("已跟随系统主题切换为{}主题", mode.label()), true);
         }
@@ -914,6 +868,7 @@ impl CraftoolsApp {
     }
 
     pub(crate) fn sync_settings_buffers(&mut self) {
+        self.settings_text_nonce = self.settings_text_nonce.wrapping_add(1);
         self.settings.extra_exclusions = self.config.extra_exclusions.join("\n");
         self.settings.whitelist = self.config.whitelist.join("\n");
         self.settings.screenshot_dir = self.config.screenshot_dir().display().to_string();
@@ -946,43 +901,45 @@ impl CraftoolsApp {
         self.view = View::Settings;
         self.sync_settings_buffers();
         self.launcher_dirty = true;
+        self.settings_dirty = true;
     }
 
-    pub(crate) fn start_in_settings(&mut self, ctx: &egui::Context) {
+    pub(crate) fn start_in_settings(&mut self) {
         self.open_settings();
-        self.show_window(ctx);
+        self.show_window();
     }
 
     /// 从设置页返回启动器：隐藏设置窗口并重新显示原生启动器。
-    pub(crate) fn go_launcher(&mut self, ctx: &egui::Context) {
+    pub(crate) fn go_launcher(&mut self) {
+        if let Some(handle) = &self.settings_window {
+            handle.bridge.request_hide();
+        }
+        if let Some(m) = self.record_manager.as_mut() {
+            m.playing = false;
+        }
         self.view = View::Launcher;
         self.focus_search = true;
         self.list_mode = false;
         self.window_visible = true;
-        self.hide_pending = None;
         // 等下一帧实际观测到前台窗口后再允许失焦自动隐藏，避免窗口尚未完成置前时误收起。
         self.window_focused = false;
-        self.window_alpha = 1.0;
-        winutil::hide_main_window();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.sync_launcher_model();
         self.launcher_dirty = false;
         if let Some(handle) = &self.launcher_window {
             handle.bridge.request_show(true);
         }
-        ctx.request_repaint();
     }
 
     /// 重新唤起启动器：清空上一次查询/结果并聚焦输入框，避免新输入追加在旧查询后。
-    pub(crate) fn show_launcher_fresh(&mut self, ctx: &egui::Context) {
+    pub(crate) fn show_launcher_fresh(&mut self) {
         self.view = View::Launcher;
         self.clear_last_search();
         self.focus_search = true;
         self.list_mode = false;
-        self.show_window(ctx);
+        self.show_window();
     }
 
-    pub(crate) fn hide_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn hide_window(&mut self) {
         if self.closing || !self.window_visible {
             return;
         }
@@ -992,13 +949,16 @@ impl CraftoolsApp {
         // 独立预览窗口随启动器一起隐藏；即使保留上次搜索结果也不应留下孤立预览窗。
         self.preview_open = false;
         self.preview.clear();
+        self.preview_window_visible = false;
+        self.preview_model_key = None;
+        self.preview_item_path = None;
+        self.preview_model_rev = 0;
+        if let Some(handle) = &self.preview_window {
+            handle.bridge.request_hide();
+        }
         if !self.config.keep_last_results {
             self.clear_last_search();
         }
-        // 原生立即隐藏避免收起闪现；同时同步 winit 视口可见状态，否则 eframe 仍认为窗口
-        // 可见：首帧会重新显示空白灰窗，隐藏后热键/托盘事件也难以及时驱动重绘与退出。
-        self.window_alpha = 0.0;
-        self.hide_pending = None;
         match self.view {
             View::Launcher => {
                 if let Some(handle) = &self.launcher_window {
@@ -1006,14 +966,17 @@ impl CraftoolsApp {
                 }
             }
             View::Settings => {
-                winutil::hide_main_window();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                if let Some(handle) = &self.settings_window {
+                    handle.bridge.request_hide();
+                }
+                if let Some(m) = self.record_manager.as_mut() {
+                    m.playing = false;
+                }
             }
         }
         self.launcher_dirty = true;
     }
 
-    /// 清空上一次的查询与结果（关闭“保留上一次搜索结果”时在隐藏窗口时调用）。
     pub(crate) fn clear_last_search(&mut self) {
         self.note_inline_editor = None;
         if self.query.is_empty() && self.items.is_empty() {
@@ -1032,19 +995,17 @@ impl CraftoolsApp {
         }
     }
 
-    pub(crate) fn show_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn show_window(&mut self) {
         self.window_visible = true;
-        self.hide_pending = None;
         // 新视图刚显示、尚未获得前台焦点时不触发失焦自动隐藏。
         self.window_focused = false;
         match self.view {
             View::Launcher => {
-                // 启动器由独立原生窗口承载：eframe 窗口保持隐藏，并同步最新快照后显示原生窗口。
-                self.window_alpha = 1.0;
-                winutil::hide_main_window();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.sync_launcher_model();
                 self.launcher_dirty = false;
+                if let Some(handle) = &self.settings_window {
+                    handle.bridge.request_hide();
+                }
                 if let Some(handle) = &self.launcher_window {
                     handle.bridge.request_show(true);
                 }
@@ -1053,12 +1014,15 @@ impl CraftoolsApp {
                 if let Some(handle) = &self.launcher_window {
                     handle.bridge.request_hide();
                 }
-                winutil::show_main_window();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.sync_settings_model();
+                self.settings_dirty = false;
+                self.last_settings_sync = Instant::now();
+                self.last_video_tick = Instant::now();
+                if let Some(handle) = &self.settings_window {
+                    handle.bridge.request_show(true);
+                }
             }
         }
-        ctx.request_repaint();
     }
 
     pub(crate) fn run_search(&mut self) {
@@ -1076,7 +1040,6 @@ impl CraftoolsApp {
             return;
         }
         let t0 = Instant::now();
-        let p = self.palette.clone();
         self.items = launcher::query_items(
             &q,
             self.category,
@@ -1084,7 +1047,6 @@ impl CraftoolsApp {
             &self.apps,
             &self.config.bookmarks,
             &self.notes,
-            &p,
             200,
         );
         self.last_search_us = t0.elapsed().as_micros() as u64;
@@ -1131,21 +1093,21 @@ impl CraftoolsApp {
         }
     }
 
-    fn open_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+    fn open_path(&mut self, path: &std::path::Path) {
         match winutil::shell_open(path) {
             Ok(()) => {
                 self.set_status(format!("已打开: {}", path.display()), true);
-                self.hide_window(ctx);
+                self.hide_window();
             }
             Err(e) => self.set_status(format!("打开失败: {e:#}"), false),
         }
     }
 
-    fn reveal_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+    fn reveal_path(&mut self, path: &std::path::Path) {
         match winutil::reveal_in_explorer(path) {
             Ok(()) => {
                 self.set_status(format!("已定位: {}", path.display()), true);
-                self.hide_window(ctx);
+                self.hide_window();
             }
             Err(e) => self.set_status(format!("定位失败: {e:#}"), false),
         }
@@ -1159,12 +1121,12 @@ impl CraftoolsApp {
         }
     }
 
-    pub(crate) fn execute_item(&mut self, ctx: &egui::Context, idx: usize) {
+    pub(crate) fn execute_item(&mut self, idx: usize) {
         let Some(item) = self.items.get(idx).cloned() else {
             return;
         };
         if let Some(cmd) = item.command {
-            self.execute_command(ctx, cmd);
+            self.execute_command(cmd);
             return;
         }
         if let Some(action) = item.note_action.clone() {
@@ -1175,7 +1137,7 @@ impl CraftoolsApp {
                 NoteAction::Copy(_) => {
                     if let Some(text) = item.clipboard_text.clone() {
                         if self.copy_text_value(&text, "已复制笔记") {
-                            self.hide_window(ctx);
+                            self.hide_window();
                         }
                     }
                 }
@@ -1184,7 +1146,7 @@ impl CraftoolsApp {
         }
         if let Some(text) = item.clipboard_text.clone() {
             if self.copy_text_value(&text, "已复制计算结果") {
-                self.hide_window(ctx);
+                self.hide_window();
             }
             return;
         }
@@ -1193,14 +1155,14 @@ impl CraftoolsApp {
                 match winutil::activate_aumid(aumid) {
                     Ok(()) => {
                         self.set_status(format!("已启动应用: {}", item.name), true);
-                        self.hide_window(ctx);
+                        self.hide_window();
                     }
                     Err(e) => self.set_status(format!("启动应用失败: {e:#}"), false),
                 }
                 return;
             }
         }
-        self.open_path(ctx, &item.path);
+        self.open_path(&item.path);
     }
 
     /// 复制文本到剪贴板并反馈；成功返回 true。
@@ -1325,7 +1287,6 @@ impl CraftoolsApp {
             id,
             text: note.text.clone(),
             description: note.description.clone(),
-            focus_text: true,
         });
         self.view = View::Launcher;
         self.focus_search = false;
@@ -1410,25 +1371,25 @@ impl CraftoolsApp {
         }
     }
 
-    pub(crate) fn reveal_item(&mut self, ctx: &egui::Context, idx: usize) {
+    pub(crate) fn reveal_item(&mut self, idx: usize) {
         if let Some(item) = self.items.get(idx).cloned() {
             if item.kind == launcher::ItemKind::File {
-                self.reveal_path(ctx, &item.path);
+                self.reveal_path(&item.path);
             }
         }
     }
 
-    fn execute_command(&mut self, ctx: &egui::Context, cmd: CommandId) {
+    fn execute_command(&mut self, cmd: CommandId) {
         match cmd {
-            CommandId::Screenshot => self.handle_event(ctx, AppEvent::Screenshot),
-            CommandId::Pin => self.handle_event(ctx, AppEvent::PinClipboard),
-            CommandId::Record => self.handle_event(ctx, AppEvent::ToggleRecord),
-            CommandId::Awake => self.handle_event(ctx, AppEvent::ToggleAwake),
-            CommandId::Settings => self.handle_event(ctx, AppEvent::OpenSettings),
-            CommandId::Theme => self.toggle_theme(ctx),
+            CommandId::Screenshot => self.handle_event(AppEvent::Screenshot),
+            CommandId::Pin => self.handle_event(AppEvent::PinClipboard),
+            CommandId::Record => self.handle_event(AppEvent::ToggleRecord),
+            CommandId::Awake => self.handle_event(AppEvent::ToggleAwake),
+            CommandId::Settings => self.handle_event(AppEvent::OpenSettings),
+            CommandId::Theme => self.toggle_theme(),
             CommandId::Rebuild => self.rebuild_index(),
             CommandId::Update => self.start_update_check(),
-            CommandId::Quit => self.handle_event(ctx, AppEvent::Quit),
+            CommandId::Quit => self.handle_event(AppEvent::Quit),
         }
     }
 
@@ -1453,13 +1414,13 @@ impl CraftoolsApp {
         });
     }
 
-    pub(crate) fn handle_event(&mut self, ctx: &egui::Context, ev: AppEvent) {
+    pub(crate) fn handle_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::ToggleSearch => {
                 if self.window_visible && self.window_focused && self.view == View::Launcher {
-                    self.hide_window(ctx);
+                    self.hide_window();
                 } else {
-                    self.show_launcher_fresh(ctx);
+                    self.show_launcher_fresh();
                 }
             }
             AppEvent::TrayLeftClick => {
@@ -1467,21 +1428,21 @@ impl CraftoolsApp {
                 match self.config.tray_click_action.as_str() {
                     "settings" => {
                         self.open_settings();
-                        self.show_window(ctx);
+                        self.show_window();
                     }
-                    "screenshot" => self.handle_event(ctx, AppEvent::Screenshot),
-                    "pin" => self.handle_event(ctx, AppEvent::PinClipboard),
-                    "record" => self.handle_event(ctx, AppEvent::ToggleRecord),
-                    "awake" => self.handle_event(ctx, AppEvent::ToggleAwake),
-                    "theme" => self.handle_event(ctx, AppEvent::ToggleTheme),
-                    "rebuild" => self.handle_event(ctx, AppEvent::RebuildIndex),
-                    "update" => self.handle_event(ctx, AppEvent::CheckUpdate),
-                    _ => self.show_launcher_fresh(ctx),
+                    "screenshot" => self.handle_event(AppEvent::Screenshot),
+                    "pin" => self.handle_event(AppEvent::PinClipboard),
+                    "record" => self.handle_event(AppEvent::ToggleRecord),
+                    "awake" => self.handle_event(AppEvent::ToggleAwake),
+                    "theme" => self.handle_event(AppEvent::ToggleTheme),
+                    "rebuild" => self.handle_event(AppEvent::RebuildIndex),
+                    "update" => self.handle_event(AppEvent::CheckUpdate),
+                    _ => self.show_launcher_fresh(),
                 }
             }
             AppEvent::OpenSettings => {
                 self.open_settings();
-                self.show_window(ctx);
+                self.show_window();
             }
             AppEvent::Screenshot => {
                 let em_action = self.emitter.clone();
@@ -1558,8 +1519,8 @@ impl CraftoolsApp {
             },
             AppEvent::ToggleAwake => self.toggle_awake(),
             AppEvent::SetAwake { minutes } => self.set_awake_duration(minutes),
-            AppEvent::ToggleTheme => self.toggle_theme(ctx),
-            AppEvent::SystemThemeChanged { light } => self.apply_system_theme(ctx, light),
+            AppEvent::ToggleTheme => self.toggle_theme(),
+            AppEvent::SystemThemeChanged { light } => self.apply_system_theme(light),
             AppEvent::RebuildIndex => self.rebuild_index(),
             AppEvent::CheckUpdate => self.start_update_check(),
             AppEvent::Quit => {
@@ -1568,6 +1529,12 @@ impl CraftoolsApp {
                     w.close();
                 }
                 if let Some(mut w) = self.launcher_window.take() {
+                    w.close();
+                }
+                if let Some(mut w) = self.settings_window.take() {
+                    w.close();
+                }
+                if let Some(mut w) = self.preview_window.take() {
                     w.close();
                 }
                 self.awake.set(AwakeMode::Off, None);
@@ -1585,7 +1552,7 @@ impl CraftoolsApp {
                 }
                 self.awake.shutdown();
                 craftools_core::log_info!("Craftools 退出");
-                // 隐藏窗口下 eframe 的 CloseRequested 还需额外一帧且不保证派发；清理已完成，直接退出。
+                // 各原生窗口线程与托盘已清理完毕，直接退出进程。
                 std::process::exit(0);
             }
             AppEvent::HotkeysRegistered { failed } => {
@@ -1665,7 +1632,7 @@ impl CraftoolsApp {
             }
             AppEvent::RecordingFinished(res) => match res {
                 Ok(info) => {
-                    self.open_record_manager(ctx, info.output_path.clone(), info.duration_secs, info.frames);
+                    self.open_record_manager(info.output_path.clone(), info.duration_secs, info.frames);
                 }
                 Err(e) => {
                     if !self.window_visible {
@@ -1701,7 +1668,6 @@ impl CraftoolsApp {
                     self.settings.update = UpdateUi::Applied;
                     self.set_status("更新已应用，正在重启…", true);
                     self.closing = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Err(e) => {
                     self.set_status(format!("更新失败: {e}"), false);
@@ -1913,158 +1879,110 @@ impl CraftoolsApp {
         }
     }
 
-    pub(crate) fn handle_launcher_keys(&mut self, ctx: &egui::Context) {
-        if self.note_inline_editor.is_some() {
-            // 笔记内嵌编辑期间键盘输入完全交给编辑框：仅响应 Ctrl+Enter 保存与 Esc 取消，
-            // 不触发结果导航、打开或隐藏窗口。
-            let (save, cancel) = ctx.input_mut(|i| {
-                let save = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
-                let cancel = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-                (save, cancel)
-            });
-            if save {
-                let _ = self.commit_inline_note_editor();
-            } else if cancel {
-                self.cancel_note_editor();
-            }
-            return;
-        }
-        let search_id = egui::Id::new(SEARCH_INPUT_ID);
-        let input_focused = ctx.memory(|m| m.has_focus(search_id));
-        // 中文 IME 组合期间：空格用于选词、回车用于上屏，绝不能被启动器当作快捷键消费。
-        let ime_commit = ctx.input(|i| {
-            i.events
-                .iter()
-                .any(|e| matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(_))))
-        });
-        if ime_commit {
-            self.ime_commit_at = Some(Instant::now());
-        }
-        let recent_commit = self
-            .ime_commit_at
-            .map(|t| t.elapsed() < Duration::from_millis(180))
-            .unwrap_or(false);
-        let ime_composing = winutil::is_ime_composing()
-            || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
-        let ime_active = ime_composing || recent_commit;
-        let space_for_preview = (self.list_mode || !input_focused) && !ime_active;
-
-        let mut down = false;
-        let mut up = false;
-        let mut pgdn = false;
-        let mut pgup = false;
-        let mut enter = false;
-        let mut ctrl_enter = false;
-        let mut copy_path = false;
-        let mut esc = false;
-        let mut space = false;
-        let mut tab = false;
-        ctx.input_mut(|i| {
-            if ime_composing {
-                // 中文 IME 组合/上屏期间 Enter 属于输入法：吞掉按键事件避免 TextEdit
-                // 因回车失焦（焦点丢失后列表接管按键并选中第一项），但绝不触发打开动作。
-                let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-                let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-                let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
-                return;
-            }
-            let ctrl_shift = egui::Modifiers {
-                ctrl: true,
-                shift: true,
-                ..Default::default()
-            };
-            copy_path = i.consume_key(ctrl_shift, egui::Key::C);
-            if recent_commit {
-                // 上屏后的短暂保护窗口：即使 Enter 分帧到达也不执行首项、不使输入框失焦。
-                let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-                let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
-                let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-            } else {
-                ctrl_enter = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
-                enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-                tab = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
-                if space_for_preview {
-                    space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-                }
-            }
-            esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-            down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
-            up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
-            pgdn = i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown);
-            pgup = i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp);
-        });
-
-        if esc {
-            self.hide_window(ctx);
-            return;
-        }
-
-        let n = self.items.len();
-        if n == 0 {
-            return;
-        }
-        let page = 8usize;
-        if down || up || pgdn || pgup {
-            self.list_mode = true;
-        }
-        if down {
-            self.selected = (self.selected + 1).min(n - 1);
-            self.scroll_to_selected = true;
-        }
-        if up {
-            self.selected = self.selected.saturating_sub(1);
-            self.scroll_to_selected = true;
-        }
-        if pgdn {
-            self.selected = (self.selected + page).min(n - 1);
-            self.scroll_to_selected = true;
-        }
-        if pgup {
-            self.selected = self.selected.saturating_sub(page);
-            self.scroll_to_selected = true;
-        }
-        if tab {
-            self.preview_open = !self.preview_open;
-        }
-        if space {
-            self.preview_open = !self.preview_open;
-        }
-        if copy_path {
-            if let Some(item) = self.items.get(self.selected).cloned() {
-                if item.kind == launcher::ItemKind::File {
-                    self.copy_path(&item.path);
-                }
-            }
-        }
-        if enter || ctrl_enter {
-            if ctrl_enter {
-                self.reveal_item(ctx, self.selected);
-            } else {
-                self.execute_item(ctx, self.selected);
-            }
+    /// 预览窗口回传动作在应用侧落地（关闭、打开本地文件/网址）。
+    fn open_preview_action(&mut self, action: crate::preview::PreviewOpenAction) {
+        let res = match &action {
+            crate::preview::PreviewOpenAction::Path(path) => winutil::shell_open(path),
+            crate::preview::PreviewOpenAction::Url(url) => winutil::open_url(url),
+        };
+        match res {
+            Ok(()) => self.set_status(format!("已打开: {}", action.describe()), true),
+            Err(e) => self.set_status(format!("打开失败: {e:#}"), false),
         }
     }
-}
 
-impl eframe::App for CraftoolsApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // eframe 0.32 首帧渲染后会强制 winit set_visible(true)，忽略 with_visible(false)。
-        // 在首帧同时原生隐藏并发送 Visible(false)：egui-winit 会在 post_rendering 之后处理
-        // 视口命令，使最终隐藏状态与 winit 同步，不会留下无内容的灰色半透明空窗。
-        // 窗口过程钩子拦截首帧的显示请求，屏幕外停放作为兜底，保证首帧不会闪现到屏幕。
-        if self.first_frame {
-            self.first_frame = false;
-            winutil::park_main_window_offscreen();
-            winutil::hide_main_window();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    /// 把选中项与预览内容同步到原生预览窗口，并消费窗口回传命令。
+    fn sync_preview_window(&mut self) {
+        let Some(bridge) = self
+            .preview_window
+            .as_ref()
+            .map(|h| Arc::clone(&h.bridge))
+        else {
+            return;
+        };
+        for cmd in bridge.take_commands() {
+            match cmd {
+                PreviewCommand::Close => {
+                    self.preview_open = false;
+                    self.launcher_dirty = true;
+                }
+                PreviewCommand::OpenPath(path) => {
+                    self.open_preview_action(crate::preview::PreviewOpenAction::Path(path));
+                }
+                PreviewCommand::OpenUrl(url) => {
+                    if let Some(action) = crate::preview::resolve_preview_url(
+                        self.preview_item_path.as_deref(),
+                        &url,
+                    ) {
+                        self.open_preview_action(action);
+                    }
+                }
+            }
         }
+        let selected = if self.view == View::Launcher
+            && self.window_visible
+            && self.preview_open
+            && self.note_inline_editor.is_none()
+        {
+            self.items
+                .get(self.selected)
+                .filter(|i| i.previewable)
+                .cloned()
+        } else {
+            None
+        };
+        let Some(item) = selected else {
+            if self.preview_window_visible {
+                self.preview_window_visible = false;
+                self.preview_model_key = None;
+                self.preview_item_path = None;
+                self.preview_model_rev = 0;
+                bridge.request_hide();
+            }
+            return;
+        };
+        self.preview
+            .sync(&item.path, item.is_dir, item.size, item.modified);
+        let key = (item.path.clone(), item.modified);
+        let rev = self.preview.revision();
+        let need_model = self.preview_model_key.as_ref() != Some(&key)
+            || self.preview_model_rev != rev
+            || !self.preview_window_visible;
+        if need_model {
+            self.preview_model_key = Some(key);
+            self.preview_model_rev = rev;
+            self.preview_item_path = Some(item.path.clone());
+            bridge.set_model(preview_model_for(&item, &self.preview.kind));
+        }
+        if !self.preview_window_visible {
+            self.preview_window_visible = true;
+            bridge.set_layout(compute_preview_layout());
+            bridge.request_show();
+        }
+    }
+
+    /// 主循环：处理线程消息与原生窗口桥命令，推进预览、录屏、主题跟随与定时状态。
+    pub fn run_event_loop(&mut self) {
+        while !self.closing {
+            winutil::pump_thread_messages();
+            let delay = self.tick();
+            if self.closing {
+                break;
+            }
+            winutil::wait_event_loop(delay.as_millis().min(1000) as u32);
+        }
+        self.shutdown();
+    }
+
+    fn tick(&mut self) -> Duration {
         let mut had_event = false;
         while let Ok(ev) = self.events_rx.try_recv() {
             had_event = true;
-            self.handle_event(ctx, ev);
+            self.handle_event(ev);
         }
         if had_event {
             self.launcher_dirty = true;
+            self.settings_dirty = true;
         }
         let launcher_cmds = self
             .launcher_window
@@ -2074,70 +1992,33 @@ impl eframe::App for CraftoolsApp {
         if !launcher_cmds.is_empty() {
             self.launcher_dirty = true;
             for cmd in launcher_cmds {
-                self.handle_launcher_command(ctx, cmd);
+                self.handle_launcher_command(cmd);
             }
         }
-
-        // 自定义拖动：每帧按鼠标位移移动窗口，避免系统模态移动循环阻塞重绘导致卡顿。
-        let dragging = winutil::tick_window_drag();
-        let preview_dragging = winutil::tick_preview_window_drag();
-        if dragging || preview_dragging {
-            ctx.request_repaint();
-        }
-
-        // 窗口出现/消失动画：16ms 步进推进透明度；淡出结束后才真正隐藏窗口。
-        let dt = ctx.input(|i| i.stable_dt).min(0.05);
-        if self.window_visible && self.hide_pending.is_none() {
-            if self.window_alpha < 1.0 {
-                self.window_alpha =
-                    (self.window_alpha + dt / crate::glass::tokens::MOTION_BASE).min(1.0);
-                ctx.request_repaint();
-            }
-        } else if self.hide_pending.is_some() {
-            let fade_secs = 0.12;
-            self.window_alpha = (self.window_alpha - dt / fade_secs).max(0.0);
-            if self.window_alpha <= 0.001 {
-                self.window_alpha = 0.0;
-                self.hide_pending = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            } else {
-                ctx.request_repaint();
+        let settings_cmds = self
+            .settings_window
+            .as_ref()
+            .map(|h| h.bridge.take_commands())
+            .unwrap_or_default();
+        if !settings_cmds.is_empty() {
+            self.settings_dirty = true;
+            for cmd in settings_cmds {
+                self.handle_settings_command(cmd);
             }
         }
+        self.sync_preview_window();
+        if self.closing {
+            return Duration::ZERO;
+        }
 
-        // Toast 过期后清除，避免空闲时持续以较高频率重绘。
+        // Toast 过期后清除，避免空闲时持续以较高频率唤醒主循环。
         if let Some(m) = &self.status_msg {
             if m.at.elapsed() > Duration::from_millis(5400) {
                 self.status_msg = None;
                 self.launcher_dirty = true;
+                self.settings_dirty = true;
             }
         }
-
-        // 窗口尺寸变化（拖动/最大化/还原）后重设圆角区域。
-        let chrome_size = ctx.screen_rect().size();
-        if self.last_chrome_size != Some(chrome_size) {
-            self.last_chrome_size = Some(chrome_size);
-            winutil::refresh_window_chrome(self.theme == ThemeMode::Dark);
-        }
-
-        // 透明窗口在锁屏/远程桌面等合成场景下可能被系统持续触发重绘，
-        // 空闲时限流约 15fps；有输入事件、动画（上一帧已请求立即重绘）或滚轮平滑
-        // 滚动在途时全速响应，避免拖慢悬停过渡与列表滚动。
-        let repaint_in_flight = ctx.requested_repaint_last_pass();
-        let (has_events, scrolling) = ctx.input(|i| {
-            (
-                !i.events.is_empty(),
-                i.smooth_scroll_delta != egui::Vec2::ZERO || i.raw_scroll_delta != egui::Vec2::ZERO,
-            )
-        });
-        if should_idle_throttle(dragging, repaint_in_flight, has_events, scrolling) {
-            let min_gap = Duration::from_millis(66);
-            let wait = min_gap.saturating_sub(self.last_paint.elapsed());
-            if !wait.is_zero() {
-                std::thread::sleep(wait);
-            }
-        }
-        self.last_paint = Instant::now();
 
         let awake_status = self.awake.status();
         let was_awake_on = self.awake_active.swap(awake_status.is_on(), Ordering::Relaxed);
@@ -2154,7 +2035,22 @@ impl eframe::App for CraftoolsApp {
         }
         self.sync_awake_tray_state();
 
-        // 失焦自动隐藏：直接查询 Win32 前台窗口，避免 winit 激活状态在外部
+        // 视频编辑页播放/抽帧推进：仅在原生设置窗口可见时运行，隐藏后暂停避免空转。
+        let mut video_busy = false;
+        if self.view == View::Settings && self.window_visible && self.settings_window.is_some() {
+            let dt = self.last_video_tick.elapsed().as_secs_f32().min(0.1);
+            self.last_video_tick = Instant::now();
+            if let Some(m) = self.record_manager.as_mut() {
+                if m.tick(dt) {
+                    self.settings_dirty = true;
+                }
+                video_busy = m.busy();
+            }
+        } else {
+            self.last_video_tick = Instant::now();
+        }
+
+        // 失焦自动隐藏：直接查询 Win32 前台窗口，避免窗口激活状态在外部
         // ShowWindow/SetForegroundWindow 唤起后不同步导致永远判定为“未失焦”。
         // 预览窗口在部分系统环境下仍可能被点击激活，这里立即把键盘焦点交还启动器，
         // 保证点击/拖拽预览不会中断上下键选择与搜索输入。
@@ -2162,38 +2058,10 @@ impl eframe::App for CraftoolsApp {
             winutil::focus_main_window();
         }
         let focused = winutil::main_window_is_foreground();
-        if self.window_visible
-            && self.window_focused
-            && !focused
-            && !self.closing
-        {
-            self.hide_window(ctx);
+        if self.window_visible && self.window_focused && !focused && !self.closing {
+            self.hide_window();
         }
         self.window_focused = focused;
-
-        match self.view {
-            View::Launcher => {
-                // 原生启动器在独立线程处理键盘与 IME；隐藏的 eframe 窗口不再消费启动器按键。
-                if !self.closing && self.launcher_window.is_none() {
-                    self.handle_launcher_keys(ctx);
-                }
-            }
-            View::Settings => {
-                if !self.closing {
-                    if self.hotkey_capture.is_some() {
-                        self.capture_hotkey_input(ctx);
-                    } else {
-                        let esc =
-                            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-                        if esc {
-                            self.go_launcher(ctx);
-                        }
-                    }
-                }
-            }
-        }
-
-        crate::ui::render(self, ctx, frame);
 
         if self.window_visible && self.view == View::Launcher && self.launcher_window.is_some() {
             let now = Instant::now();
@@ -2205,10 +2073,19 @@ impl eframe::App for CraftoolsApp {
                 self.sync_launcher_model();
             }
         }
+        if self.window_visible && self.view == View::Settings && self.settings_window.is_some() {
+            let now = Instant::now();
+            if self.settings_dirty
+                || now.duration_since(self.last_settings_sync) >= Duration::from_millis(200)
+            {
+                self.settings_dirty = false;
+                self.last_settings_sync = now;
+                self.sync_settings_model();
+            }
+        }
 
         let scanning = self.engine.as_ref().map(|e| e.stats().scanning).unwrap_or(false);
-        let window_animating =
-            self.hide_pending.is_some() || (self.window_visible && self.window_alpha < 1.0);
+        let preview_pending = self.preview_window_visible && self.preview.is_pending();
         let toast_animating = self
             .status_msg
             .as_ref()
@@ -2217,26 +2094,29 @@ impl eframe::App for CraftoolsApp {
                 !(240..=4980).contains(&age)
             })
             .unwrap_or(false);
-        let delay = if window_animating || toast_animating {
+        if video_busy {
+            Duration::from_millis(33)
+        } else if toast_animating {
             Duration::from_millis(16)
+        } else if preview_pending {
+            Duration::from_millis(60)
         } else if scanning {
             Duration::from_millis(200)
         } else if self.status_msg.is_some() {
             Duration::from_millis(400)
         } else {
             Duration::from_millis(800)
-        };
-        ctx.request_repaint_after(delay);
+        }
     }
 
-    /// 清屏用完全透明色：整窗玻璃底板由 `theme::paint_window_glass` 以圆角形状绘制，
-    /// 圆角外保持透明透出桌面，玻璃底色本身使用调色板的低不透明度预乘 RGBA。
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn shutdown(&mut self) {
+        if let Some(mut w) = self.preview_window.take() {
+            w.close();
+        }
         if let Some(mut w) = self.launcher_window.take() {
+            w.close();
+        }
+        if let Some(mut w) = self.settings_window.take() {
             w.close();
         }
         if let Some(mut w) = self.recognize_window.take() {
@@ -2390,136 +2270,9 @@ pub fn build_engine(config: &AppConfig) -> anyhow::Result<Arc<SearchEngine>> {
     Ok(engine)
 }
 
-/// 将系统字体文件只读映射为 `'static` 字节切片：字体数据属于文件后备页，不计入任务管理器
-/// 的专用工作集；映射视图在进程生命周期内不解除（退出时系统自动回收）。`FontData::from_static`
-/// 让 epaint 走 `FontRef` 借用路径，避免 `FontData::from_owned` 再克隆一份 `FontVec`
-/// 造成字体内存翻倍（实测 msyh.ttc 约 18.8 MB → 原实现约 37.6 MB 私有常驻）。
-fn map_font_static(path: &std::path::Path) -> Option<&'static [u8]> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Memory::{
-        CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
-    };
-    let file = std::fs::File::open(path).ok()?;
-    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-    if len == 0 {
-        return None;
-    }
-    unsafe {
-        let mapping = CreateFileMappingW(
-            HANDLE(file.as_raw_handle()),
-            None,
-            PAGE_READONLY,
-            0,
-            0,
-            windows::core::PCWSTR::null(),
-        )
-        .ok()?;
-        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
-        let _ = CloseHandle(mapping);
-        if view.Value.is_null() {
-            return None;
-        }
-        Some(std::slice::from_raw_parts(view.Value as *const u8, len))
-    }
-}
-
-/// 优先使用只读文件映射；映射失败时回退为读取到内存并泄漏为 `'static`（仍只保留一份字节）。
-fn load_static_font(path: &std::path::Path) -> Option<&'static [u8]> {
-    if let Some(mapped) = map_font_static(path) {
-        return Some(mapped);
-    }
-    let bytes = std::fs::read(path).ok()?;
-    Some(Box::leak(bytes.into_boxed_slice()))
-}
-
-pub(crate) fn setup_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let candidates = ["msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc"];
-    let mut loaded_name: Option<&str> = None;
-    for name in candidates {
-        let path = std::path::Path::new("C:\\Windows\\Fonts").join(name);
-        let Some(bytes) = load_static_font(&path) else {
-            continue;
-        };
-        if !looks_like_font(bytes) {
-            continue;
-        }
-        fonts.font_data.insert(
-            "cjk".to_owned(),
-            Arc::new(egui::FontData::from_static(bytes)),
-        );
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .push("cjk".to_owned());
-        }
-        loaded_name = Some(name);
-        break;
-    }
-    match loaded_name {
-        Some(name) => {
-            ctx.set_fonts(fonts);
-            craftools_core::log_info!("已加载中文字体: {name}");
-        }
-        None => {
-            craftools_core::log_warn!("未找到可用的系统 CJK 字体，中文可能显示为方块");
-        }
-    }
-}
-
-/// 空闲限流判定：只有在没有拖动、没有在途立即重绘请求（动画/平滑滚动）、没有输入事件
-/// 且当前帧没有滚动增量时才把空闲帧压到约 15fps；其余情况全速渲染保证跟手。
-pub(crate) fn should_idle_throttle(
-    dragging: bool,
-    repaint_in_flight: bool,
-    has_events: bool,
-    scrolling: bool,
-) -> bool {
-    !dragging && !repaint_in_flight && !has_events && !scrolling
-}
-
-fn looks_like_font(bytes: &[u8]) -> bool {
-    if bytes.len() < 12 {
-        return false;
-    }
-    let tag = &bytes[0..4];
-    tag == b"ttcf"
-        || tag == b"OTTO"
-        || tag == b"true"
-        || (bytes[0] == 0x00 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn system_font_is_mapped_readonly_as_static_slice() {
-        let path = std::path::Path::new("C:\\Windows\\Fonts\\msyh.ttc");
-        if !path.exists() {
-            return;
-        }
-        let len = std::fs::metadata(path).expect("font metadata").len() as usize;
-        let mapped = map_font_static(path).expect("mmap system font");
-        assert_eq!(mapped.len(), len);
-        assert!(looks_like_font(mapped), "mapped bytes must keep the font header");
-    }
-
-    #[test]
-    fn idle_throttle_skips_when_scrolling_or_animating_and_applies_only_when_idle() {
-        // 完全空闲才限流到约 15fps。
-        assert!(should_idle_throttle(false, false, false, false));
-        // 悬停颜色过渡进行中（上一帧已请求立即重绘）不限流。
-        assert!(!should_idle_throttle(false, true, false, false));
-        // 滚轮平滑滚动在途不限流。
-        assert!(!should_idle_throttle(false, false, false, true));
-        // 有输入事件或正在拖动窗口不限流。
-        assert!(!should_idle_throttle(false, false, true, false));
-        assert!(!should_idle_throttle(true, false, false, false));
-    }
 
     #[test]
     fn saved_awake_state_is_restored_only_when_enabled_with_a_valid_mode() {

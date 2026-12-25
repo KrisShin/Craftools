@@ -1,32 +1,27 @@
-//! Craftools 应用入口：初始化日志/单实例/配置，启动托盘热键线程与 eframe 窗口。
+//! Craftools 应用入口：初始化日志/单实例/配置，启动托盘热键线程与各原生窗口线程，
+//! 并以线程消息驱动的 Win32 主循环承载应用状态机（不再依赖 eframe/egui）。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod calc;
-mod glass;
 mod hotkeys;
-mod icons;
 mod launcher;
 mod launcher_window;
-mod markdown;
 mod notes;
 mod ocr_result;
 mod preview;
 mod preview_heavy;
+mod preview_window;
 mod record_manager;
 mod record_ui;
 #[cfg(any(test, feature = "render"))]
 mod render;
 mod settings;
-mod shell_icons;
+mod settings_window;
 mod theme;
-mod ui;
-#[cfg(test)]
-mod ui_render_tests;
 mod util;
 mod winutil;
 
-use eframe::egui;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,7 +49,7 @@ fn acquire_single_instance() -> Option<craftools_core::single_instance::SingleIn
     None
 }
 
-fn main() -> eframe::Result<()> {
+fn main() {
     #[cfg(feature = "render")]
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,6 +58,7 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    winutil::init_event_loop_thread();
     let migrated = craftools_core::paths::migrate_legacy_data_dir();
     craftools_core::logging::init();
     if migrated {
@@ -73,7 +69,7 @@ fn main() -> eframe::Result<()> {
     // 单实例：已有实例时静默退出。
     let Some(single) = acquire_single_instance() else {
         craftools_core::log_info!("已有实例在运行，静默退出");
-        return Ok(());
+        return;
     };
     let _single = single;
 
@@ -88,61 +84,37 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Craftools · TopUtils")
-            .with_inner_size([860.0, 580.0])
-            .with_min_inner_size([640.0, 420.0])
-            .with_decorations(false)
-            .with_always_on_top()
-            .with_transparent(true)
-            .with_visible(false),
-        centered: true,
-        ..Default::default()
-    };
-
-    // 托盘/热键线程在创建回调里启动（需要 egui::Context），句柄交回 main 在退出时清理。
+    // 主线程负责应用状态与各原生窗口的命令桥；托盘/热键线程在首次同步前启动，
+    // 句柄由 main 持有并在主循环退出时清理。
     let tray_handle: Arc<Mutex<Option<hotkeys::TrayHandle>>> = Arc::new(Mutex::new(None));
-    let tray_slot = Arc::clone(&tray_handle);
     let awake_state = Arc::new(Mutex::new(hotkeys::TrayAwakeState::default()));
-
-    let run_result = eframe::run_native(
-        "Craftools",
-        options,
-        Box::new(move |cc| {
-            let system_light = craftools_core::system_theme::system_uses_light_theme();
-            let dark = theme::ThemePreference::from_config(&config.theme).resolve(system_light)
-                == theme::ThemeMode::Dark;
-            let backdrop_ok = winutil::apply_glass_backdrop(true, dark);
-            let start_in_settings = std::env::args().any(|a| a == "--settings");
-            let mut app = app::CraftoolsApp::new(
-                cc,
-                config,
-                Arc::clone(&awake_state),
-                start_in_settings,
-                backdrop_ok,
-            );
-            if start_in_settings {
-                app.start_in_settings(&cc.egui_ctx);
-            }
-            let handle = hotkeys::spawn_hotkey_tray(
-                app.emitter.clone(),
-                app.config.hotkeys.clone(),
-                Arc::clone(&awake_state),
-            );
-            app.set_tray_control(handle.control());
-            *tray_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
-            spawn_system_theme_watcher(app.emitter.clone());
-            Ok(Box::new(app))
-        }),
+    let backdrop_ok = winutil::backdrop_supported();
+    let start_in_settings = std::env::args().any(|a| a == "--settings");
+    let mut app = app::CraftoolsApp::new(
+        config,
+        Arc::clone(&awake_state),
+        start_in_settings,
+        backdrop_ok,
     );
+    if start_in_settings {
+        app.start_in_settings();
+    }
+    let handle = hotkeys::spawn_hotkey_tray(
+        app.emitter.clone(),
+        app.config.hotkeys.clone(),
+        Arc::clone(&awake_state),
+    );
+    app.set_tray_control(handle.control());
+    *tray_handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+    spawn_system_theme_watcher(app.emitter.clone());
+
+    app.run_event_loop();
 
     // 退出清理：移除托盘图标、注销热键并等待托盘线程结束。
     if let Some(mut h) = tray_handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
         h.shutdown();
     }
     craftools_core::log_info!("Craftools 退出");
-    run_result
 }
 
 /// 独立线程每 700ms 读取一次系统应用主题（HKCU Personalize\AppsUseLightTheme），

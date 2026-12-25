@@ -3,9 +3,8 @@
 //! 独立线程创建 Win32 message-only 窗口并运行自己的 `GetMessageW` 消息循环：
 //! - 动态注册 4 个可自定义全局热键（配置变更时通过 `WM_TRAY_RELOAD_HOTKEYS` 热更新）；
 //! - `Shell_NotifyIconW` 添加托盘图标，左键唤起主界面，右键弹出菜单及「保持唤醒」二级菜单；
-//! - 事件通过 `std::sync::mpsc` 发给 UI 线程，并用 `egui::Context::request_repaint()` 唤醒界面。
+//! - 事件通过 `std::sync::mpsc` 发给主循环，并用线程消息唤醒主循环的等待。
 
-use eframe::egui;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -252,20 +251,18 @@ pub enum AppEvent {
 #[derive(Clone)]
 pub struct Emitter {
     tx: Sender<AppEvent>,
-    ctx: egui::Context,
 }
 
 impl Emitter {
-    pub fn new(ctx: egui::Context) -> (Self, Receiver<AppEvent>) {
+    pub fn new() -> (Self, Receiver<AppEvent>) {
         let (tx, rx) = channel::<AppEvent>();
-        (Self { tx, ctx }, rx)
+        (Self { tx }, rx)
     }
 
     pub fn send(&self, ev: AppEvent) {
         let _ = self.tx.send(ev);
-        self.ctx.request_repaint();
-        // 隐藏窗口收不到普通重绘，投递 WM_PAINT 主动唤醒 eframe 处理事件。
-        crate::winutil::wake_main_window();
+        // 主循环可能正阻塞等待消息/定时器，投递线程消息立即唤醒处理事件。
+        crate::winutil::wake_event_loop();
     }
 }
 

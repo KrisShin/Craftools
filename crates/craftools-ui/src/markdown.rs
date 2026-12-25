@@ -1,19 +1,36 @@
-//! 轻量 Markdown 预览渲染：纯 Rust 单文件实现，不引入第三方解析库。
+//! 轻量 Markdown 预览解析与原生 D2D 渲染：纯 Rust 解析，不引入第三方解析库。
 //!
 //! 设计取舍：
 //! - 预览只面向本地说明文档，覆盖最常用子集：标题、段落、强调 / 行内代码 / 删除线 / 链接、
 //!   围栏代码块、引用、有序 / 无序 / 任务列表、分隔线与管道表格；未识别或残缺语法按普通文本
 //!   原样显示，绝不吞内容、不执行 HTML。
-//! - 不新增 `pulldown-cmark` 等依赖，避免为了预览功能扩大安装包与供应链面；解析与排版分离，
-//!   解析结果可用纯单测覆盖，egui 只负责绘制。
+//! - 解析与排版分离：解析结果可用纯单测覆盖；原生窗口用 DirectWrite 测量换行并按行内样式
+//!   逐段绘制（粗体/斜体/行内代码/删除线/链接下划线），链接命中区域参与点击检测。
 //! - 渲染遵循当前液态玻璃调色板：正文用次要文字色、标题/加粗用主文字色增强层次，
-//!   链接强调色加下划线并可点击打开，代码块等宽并可横向滚动。
+//!   链接强调色加下划线并可点击打开，代码块等宽；长行与表格自动换行，不再横向滚动。
 
-use crate::glass;
-use crate::theme::Palette;
+use windows::core::w;
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_LINE_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+
+use crate::color::Color;
+use crate::draw;
+use crate::input::CursorKind;
+use crate::palette::Palette;
+use crate::ui::{Rect, TextAlign, Ui, WidgetId};
+
+/// 用给定不透明度重建颜色（`scale_alpha` 只调预乘亮度，不会降低不透明色的 alpha）。
+fn with_opacity(c: Color, factor: f32) -> Color {
+    let (r, g, b) = c.straight_rgb();
+    Color::from_rgba_unmultiplied(r, g, b, (factor.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Block {
+pub enum Block {
     Heading {
         level: u8,
         text: String,
@@ -34,28 +51,28 @@ pub(crate) enum Block {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TableAlign {
+pub enum TableAlign {
     Left,
     Center,
     Right,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ListItem {
+pub struct ListItem {
     pub depth: usize,
     pub kind: ListKind,
     pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ListKind {
+pub enum ListKind {
     Bullet,
     Ordered(u64),
     Task(bool),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct InlineStyle {
+pub struct InlineStyle {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
@@ -64,13 +81,13 @@ pub(crate) struct InlineStyle {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct InlineRun {
+pub struct InlineRun {
     pub text: String,
     pub style: InlineStyle,
     pub link: Option<String>,
 }
 
-pub(crate) fn parse(source: &str) -> Vec<Block> {
+pub fn parse(source: &str) -> Vec<Block> {
     let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     parse_blocks(&lines)
@@ -389,7 +406,7 @@ fn split_table_row(line: &str) -> Vec<String> {
     cells
 }
 
-pub(crate) fn parse_inline(text: &str) -> Vec<InlineRun> {
+pub fn parse_inline(text: &str) -> Vec<InlineRun> {
     let mut out = Vec::new();
     parse_inline_into(text, InlineStyle::default(), None, &mut out);
     out
@@ -768,384 +785,580 @@ fn push_run(out: &mut Vec<InlineRun>, text: String, style: InlineStyle, link: Op
 
 /// 渲染后的可交互动作：点击链接时回传给预览窗口以用系统默认方式打开。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum MarkdownAction {
+pub enum MarkdownAction {
     OpenUrl(String),
 }
 
-/// 绘制 Markdown 预览内容；`max_height` 为滚动区域可用高度。
-pub(crate) fn show(
-    ui: &mut egui::Ui,
-    source: &str,
-    p: &Palette,
-    max_height: f32,
-) -> Option<MarkdownAction> {
-    let blocks = parse(source);
-    let mut action: Option<MarkdownAction> = None;
-    egui::ScrollArea::vertical()
-        .id_salt("craftools_preview_markdown_scroll")
-        .auto_shrink([false, false])
-        .scroll_source(egui::scroll_area::ScrollSource { drag: false, ..Default::default() })
-        .max_height(max_height)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            for (idx, block) in blocks.iter().enumerate() {
-                ui.push_id(idx, |ui| {
-                    if let Some(a) = render_block(ui, block, p) {
-                        if action.is_none() {
-                            action = Some(a);
-                        }
-                    }
-                });
-            }
-            ui.add_space(4.0);
-        });
-    action
-}
-
-fn render_block(ui: &mut egui::Ui, block: &Block, p: &Palette) -> Option<MarkdownAction> {
-    let mut action = None;
-    let wrap_width = ui.available_width();
-    match block {
-        Block::Heading { level, text } => {
-            let size = match level {
-                1 => 20.0,
-                2 => 17.0,
-                3 => 15.0,
-                4 => 13.5,
-                _ => 12.5,
-            };
-            if *level <= 2 {
-                ui.add_space(if *level == 1 { 8.0 } else { 6.0 });
-            } else {
-                ui.add_space(4.0);
-            }
-            action = inline_text(ui, text, size, p.text, p, wrap_width, true);
-            if *level <= 2 {
-                let y = ui.cursor().min.y + 2.0;
-                let rect = egui::Rect::from_min_size(
-                    egui::pos2(ui.max_rect().min.x, y),
-                    egui::vec2(ui.available_width(), 1.0),
-                );
-                ui.painter().rect_filled(
-                    rect,
-                    0.0,
-                    glass::scale_alpha(p.text_muted, if *level == 1 { 0.30 } else { 0.20 }),
-                );
-                ui.add_space(5.0);
-            } else {
-                ui.add_space(3.0);
-            }
-        }
-        Block::Paragraph(text) => {
-            action = inline_text(ui, text, 12.5, p.text_secondary, p, wrap_width, false);
-            ui.add_space(7.0);
-        }
-        Block::Code { lang, code } => {
-            ui.add_space(2.0);
-            egui::Frame::default()
-                .fill(glass::premul(0, 0, 0, if p.bg.r() < 128 { 46 } else { 14 }))
-                .stroke(egui::Stroke::new(1.0_f32, glass::scale_alpha(p.text_muted, 0.35)))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    if let Some(lang) = lang {
-                        ui.label(
-                            egui::RichText::new(lang.as_str())
-                                .size(10.0)
-                                .color(p.text_muted),
-                        );
-                        ui.add_space(3.0);
-                    }
-                    egui::ScrollArea::horizontal()
-                        .id_salt("craftools_preview_md_code")
-                        .auto_shrink([false, true])
-                        .scroll_source(egui::scroll_area::ScrollSource { drag: false, ..Default::default() })
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(code.as_str())
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(p.text),
-                                )
-                                .extend(),
-                            );
-                        });
-                });
-            ui.add_space(8.0);
-        }
-        Block::Quote(inner) => {
-            ui.add_space(2.0);
-            ui.horizontal_top(|ui| {
-                let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(3.0, 8.0), egui::Sense::hover());
-                ui.add_space(8.0);
-                let mut inner_action = None;
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width());
-                    for (i, b) in inner.iter().enumerate() {
-                        ui.push_id(i, |ui| {
-                            if let Some(a) = render_block(ui, b, p) {
-                                if inner_action.is_none() {
-                                    inner_action = Some(a);
-                                }
-                            }
-                        });
-                    }
-                });
-                // 竖线高度跟随引用块实际高度（用分配区域回填）。
-                let height = ui.min_rect().height();
-                let bar = egui::Rect::from_min_size(bar_rect.min, egui::vec2(3.0, height));
-                ui.painter().rect_filled(
-                    bar,
-                    2.0,
-                    glass::scale_alpha(p.accent, 0.75),
-                );
-                action = inner_action;
-            });
-            ui.add_space(4.0);
-        }
-        Block::List(items) => {
-            ui.add_space(1.0);
-            for item in items {
-                let indent = (item.depth * 16) as f32;
-                ui.horizontal_top(|ui| {
-                    ui.add_space(indent + 4.0);
-                    let marker_w = match item.kind {
-                        ListKind::Ordered(n) => {
-                            let s = format!("{n}.");
-                            let w = 18.0 + (s.len() as f32 - 2.0).max(0.0) * 4.0;
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(w, 16.0),
-                                egui::Layout::left_to_right(egui::Align::TOP),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(s)
-                                            .size(12.0)
-                                            .color(p.text_muted),
-                                    );
-                                },
-                            );
-                            w
-                        }
-                        ListKind::Bullet => {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
-                            ui.painter().circle_filled(
-                                egui::pos2(rect.min.x + 5.0, rect.center().y),
-                                2.2,
-                                p.text_muted,
-                            );
-                            14.0
-                        }
-                        ListKind::Task(done) => {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(18.0, 16.0), egui::Sense::hover());
-                            let box_rect = egui::Rect::from_min_size(
-                                egui::pos2(rect.min.x + 1.0, rect.center().y - 5.5),
-                                egui::vec2(11.0, 11.0),
-                            );
-                            if done {
-                                ui.painter().rect_filled(box_rect, 3.0, p.accent);
-                                let c = box_rect.center();
-                                ui.painter().line_segment(
-                                    [egui::pos2(c.x - 3.0, c.y + 0.2), egui::pos2(c.x - 0.8, c.y + 2.5)],
-                                    egui::Stroke::new(1.6_f32, p.bg),
-                                );
-                                ui.painter().line_segment(
-                                    [egui::pos2(c.x - 0.8, c.y + 2.5), egui::pos2(c.x + 3.2, c.y - 2.2)],
-                                    egui::Stroke::new(1.6_f32, p.bg),
-                                );
-                            } else {
-                                ui.painter().rect_stroke(
-                                    box_rect,
-                                    3.0,
-                                    egui::Stroke::new(1.2_f32, glass::scale_alpha(p.text_muted, 0.8)),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            18.0
-                        }
-                    };
-                    let _ = marker_w;
-                    let text_wrap = ui.available_width();
-                    let a = inline_text(ui, &item.text, 12.5, p.text_secondary, p, text_wrap, false);
-                    if action.is_none() {
-                        action = a;
-                    }
-                });
-                ui.add_space(3.5);
-            }
-            ui.add_space(4.0);
-        }
-        Block::Rule => {
-            ui.add_space(6.0);
-            let rect = egui::Rect::from_min_size(
-                ui.cursor().min,
-                egui::vec2(ui.available_width(), 1.0),
-            );
-            ui.allocate_rect(rect, egui::Sense::hover());
-            ui.painter().rect_filled(
-                rect,
-                0.0,
-                glass::scale_alpha(p.text_muted, 0.30),
-            );
-            ui.add_space(8.0);
-        }
-        Block::Table {
-            aligns,
-            header,
-            rows,
-        } => {
-            ui.add_space(2.0);
-            egui::ScrollArea::horizontal()
-                .id_salt("craftools_preview_md_table")
-                .auto_shrink([false, true])
-                .scroll_source(egui::scroll_area::ScrollSource { drag: false, ..Default::default() })
-                .show(ui, |ui| {
-                    egui::Grid::new("craftools_preview_md_grid")
-                        .striped(true)
-                        .spacing([16.0, 6.0])
-                        .min_col_width(56.0)
-                        .show(ui, |ui| {
-                            for (col, cell) in header.iter().enumerate() {
-                                let align = aligns.get(col).copied().unwrap_or(TableAlign::Left);
-                                cell_ui(ui, cell, 12.5, p.text, p, align, true);
-                            }
-                            ui.end_row();
-                            for row in rows {
-                                for (col, cell) in row.iter().enumerate() {
-                                    let align = aligns.get(col).copied().unwrap_or(TableAlign::Left);
-                                    cell_ui(ui, cell, 12.0, p.text_secondary, p, align, false);
-                                }
-                                ui.end_row();
-                            }
-                        });
-                });
-            ui.add_space(8.0);
-        }
+fn make_fmt(
+    dwrite: &IDWriteFactory,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    italic: bool,
+    mono: bool,
+    wrap: bool,
+) -> Option<IDWriteTextFormat> {
+    let family = if mono { w!("Consolas") } else { w!("Microsoft YaHei UI") };
+    let style = if italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL };
+    let fmt = unsafe {
+        dwrite.CreateTextFormat(
+            family,
+            None::<&windows::Win32::Graphics::DirectWrite::IDWriteFontCollection>,
+            weight,
+            style,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("zh-cn"),
+        )
     }
-    action
+    .ok()?;
+    let _ = unsafe { fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING) };
+    let _ = unsafe { fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR) };
+    let _ = unsafe { fmt.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP }) };
+    Some(fmt)
 }
 
-fn cell_ui(
-    ui: &mut egui::Ui,
+fn layout_metrics(layout: &IDWriteTextLayout) -> (f32, f32) {
+    let mut m = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut m) }.is_ok() {
+        (m.widthIncludingTrailingWhitespace, m.height)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn line_metrics(layout: &IDWriteTextLayout) -> Vec<DWRITE_LINE_METRICS> {
+    let mut count = 0u32;
+    // 查询行数时 DWrite 返回 E_NOT_SUFFICIENT_BUFFER 并写入所需行数，不能按错误提前返回。
+    let _ = unsafe { layout.GetLineMetrics(None, &mut count) };
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut lines = vec![DWRITE_LINE_METRICS::default(); count as usize];
+    let mut actual = 0u32;
+    let _ = unsafe { layout.GetLineMetrics(Some(&mut lines), &mut actual) };
+    lines.truncate(actual.min(count) as usize);
+    lines
+}
+
+/// 单个行内样式片段在行内的绘制布局（坐标相对块左上角）。
+pub struct InlineSegment {
+    pub layout: IDWriteTextLayout,
+    pub style: InlineStyle,
+    pub color: Color,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub link: Option<String>,
+}
+
+/// 一段行内文本的换行与样式排版结果。
+pub struct InlineLayout {
+    pub width: f32,
+    pub height: f32,
+    pub segments: Vec<InlineSegment>,
+}
+
+impl InlineLayout {
+    pub fn empty() -> Self {
+        Self { width: 0.0, height: 0.0, segments: Vec::new() }
+    }
+}
+
+struct SpanRun {
+    start: usize,
+    end: usize,
+    style: InlineStyle,
+    link: Option<String>,
+}
+
+/// 按 DirectWrite 实际换行结果排版行内文本：主布局负责换行与行高，片段按各自样式与颜色绘制。
+pub fn layout_inline(
+    ui: &Ui,
     text: &str,
     size: f32,
-    color: egui::Color32,
-    p: &Palette,
-    align: TableAlign,
-    header: bool,
-) {
-    let layout = match align {
-        TableAlign::Left => egui::Layout::left_to_right(egui::Align::Center),
-        TableAlign::Center => egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-        TableAlign::Right => egui::Layout::right_to_left(egui::Align::Center),
-    };
-    ui.allocate_ui_with_layout(egui::vec2(120.0, 18.0), layout, |ui| {
-        let _ = header;
-        // 表格单元格不换行点击链接，避免改变列宽；仍按行内样式绘制。
-        let runs = parse_inline(text);
-        let mut job = egui::text::LayoutJob::default();
-        for run in &runs {
-            job.append(&run.text, 0.0, run_format(&run.style, size, color, p));
-        }
-        ui.add(egui::Label::new(job).selectable(false));
-    });
-}
-
-fn run_format(style: &InlineStyle, size: f32, base_color: egui::Color32, p: &Palette) -> egui::TextFormat {
-    let mut fmt = egui::TextFormat {
-        font_id: egui::FontId::new(size, egui::FontFamily::Proportional),
-        color: base_color,
-        ..Default::default()
-    };
-    if style.bold {
-        fmt.color = p.text;
-        fmt.extra_letter_spacing = 0.15;
-    }
-    if style.italic {
-        fmt.italics = true;
-    }
-    if style.strike {
-        fmt.strikethrough = egui::Stroke::new(1.0_f32, glass::scale_alpha(p.text_muted, 0.9));
-    }
-    if style.link {
-        fmt.color = p.accent;
-        fmt.underline = egui::Stroke::new(1.0_f32, glass::scale_alpha(p.accent, 0.85));
-    }
-    if style.code {
-        fmt.font_id = egui::FontId::new((size - 0.5).max(10.0), egui::FontFamily::Monospace);
-        fmt.background = glass::premul(255, 255, 255, if p.bg.r() < 128 { 20 } else { 120 });
-        fmt.color = p.text;
-        fmt.expand_bg = 1.0;
-    }
-    fmt
-}
-
-/// 绘制一段带行内样式的文本；返回被点击的链接 URL。
-fn inline_text(
-    ui: &mut egui::Ui,
-    text: &str,
-    size: f32,
-    base_color: egui::Color32,
+    base_color: Color,
     p: &Palette,
     wrap_width: f32,
     force_bold: bool,
-) -> Option<MarkdownAction> {
-    let runs = parse_inline(text);
-    if runs.is_empty() {
-        return None;
+) -> InlineLayout {
+    let parsed = parse_inline(text);
+    if parsed.is_empty() {
+        return InlineLayout::empty();
     }
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = wrap_width.max(32.0);
-    let mut links: Vec<(usize, usize, String)> = Vec::new();
-    let mut char_pos = 0usize;
-    for run in &runs {
-        let mut style = run.style;
-        if force_bold {
-            style.bold = true;
-        }
-        let mut fmt = run_format(&style, size, base_color, p);
-        if force_bold && !style.link {
-            fmt.color = p.text;
-        }
-        let chars = run.text.chars().count();
-        if let Some(url) = &run.link {
-            links.push((char_pos, char_pos + chars, url.clone()));
-            fmt.color = p.accent;
-            fmt.underline = egui::Stroke::new(1.0_f32, glass::scale_alpha(p.accent, 0.85));
-        }
-        job.append(&run.text, 0.0, fmt);
-        char_pos += chars;
-    }
-    let galley = ui.fonts(|f| f.layout_job(job));
-    let desired = galley.size();
-    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
-    let painter = ui.painter();
-    painter.galley(rect.min, galley.clone(), base_color);
-    if links.is_empty() {
-        return None;
-    }
-    let link_at = |pos: egui::Pos2| -> Option<usize> {
-        let rel = pos - rect.min;
-        let c = galley.cursor_from_pos(rel);
-        links
-            .iter()
-            .position(|(start, end, _)| c.index >= *start && c.index < *end)
+    let dwrite = &ui.canvas.device.dwrite;
+    let width = wrap_width.max(32.0);
+    let Some(base_fmt) = make_fmt(dwrite, size, DWRITE_FONT_WEIGHT_NORMAL, false, false, true) else {
+        return InlineLayout::empty();
     };
-    if let Some(pointer) = ui.ctx().pointer_hover_pos() {
-        if rect.contains(pointer) && link_at(pointer).is_some() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let mut full = String::new();
+    let mut runs: Vec<SpanRun> = Vec::new();
+    let mut utf16_len = 0usize;
+    for run in &parsed {
+        let len = run.text.encode_utf16().count();
+        if len == 0 {
+            continue;
+        }
+        full.push_str(&run.text);
+        runs.push(SpanRun {
+            start: utf16_len,
+            end: utf16_len + len,
+            style: run.style,
+            link: run.link.clone(),
+        });
+        utf16_len += len;
+    }
+    if runs.is_empty() {
+        return InlineLayout::empty();
+    }
+    let units: Vec<u16> = full.encode_utf16().collect();
+    let Ok(main_layout) = (unsafe { dwrite.CreateTextLayout(&units, &base_fmt, width, 100_000.0) }) else {
+        return InlineLayout::empty();
+    };
+    for r in &runs {
+        let range = DWRITE_TEXT_RANGE { startPosition: r.start as u32, length: (r.end - r.start) as u32 };
+        let bold = r.style.bold || force_bold;
+        if bold {
+            let _ = unsafe { main_layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range) };
+        }
+        if r.style.italic {
+            let _ = unsafe { main_layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range) };
+        }
+        if r.style.code {
+            let _ = unsafe { main_layout.SetFontFamilyName(w!("Consolas"), range) };
+            let _ = unsafe { main_layout.SetFontSize((size - 0.5).max(10.0), range) };
+        }
+        if r.style.link || r.link.is_some() {
+            let _ = unsafe { main_layout.SetUnderline(windows::Win32::Foundation::BOOL(1), range) };
+        }
+        if r.style.strike {
+            let _ = unsafe { main_layout.SetStrikethrough(windows::Win32::Foundation::BOOL(1), range) };
         }
     }
-    if resp.clicked() {
-        if let Some(pointer) = resp.interact_pointer_pos() {
-            if let Some(idx) = link_at(pointer) {
-                return Some(MarkdownAction::OpenUrl(links[idx].2.clone()));
+    let lines = line_metrics(&main_layout);
+    let mut segments = Vec::new();
+    let mut utf16_pos = 0usize;
+    let mut top = 0.0f32;
+    for line in &lines {
+        let vis_len = line.length.saturating_sub(line.newlineLength) as usize;
+        let line_start = utf16_pos;
+        let line_end = (utf16_pos + vis_len).min(utf16_len);
+        let mut x = 0.0f32;
+        if line_end > line_start {
+            for r in &runs {
+                if r.end <= line_start || r.start >= line_end {
+                    continue;
+                }
+                let s = r.start.max(line_start);
+                let e = r.end.min(line_end);
+                if s >= e {
+                    continue;
+                }
+                let seg_units = &units[s..e];
+                let bold = r.style.bold || force_bold;
+                let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+                let seg_size = if r.style.code { (size - 0.5).max(10.0) } else { size };
+                let Some(fmt) = make_fmt(dwrite, seg_size, weight, r.style.italic, r.style.code, false) else {
+                    continue;
+                };
+                let Ok(seg_layout) = (unsafe { dwrite.CreateTextLayout(seg_units, &fmt, 1_000_000.0, 1000.0) }) else {
+                    continue;
+                };
+                let range = DWRITE_TEXT_RANGE { startPosition: 0, length: seg_units.len() as u32 };
+                if r.style.link || r.link.is_some() {
+                    let _ = unsafe { seg_layout.SetUnderline(windows::Win32::Foundation::BOOL(1), range) };
+                }
+                if r.style.strike {
+                    let _ = unsafe { seg_layout.SetStrikethrough(windows::Win32::Foundation::BOOL(1), range) };
+                }
+                let (seg_w, _) = layout_metrics(&seg_layout);
+                let color = if r.link.is_some() || r.style.link {
+                    p.accent
+                } else if r.style.code || bold {
+                    p.text
+                } else {
+                    base_color
+                };
+                segments.push(InlineSegment {
+                    layout: seg_layout,
+                    style: r.style,
+                    color,
+                    x,
+                    y: top,
+                    w: seg_w,
+                    h: line.height,
+                    link: r.link.clone(),
+                });
+                x += seg_w;
+            }
+        }
+        utf16_pos += line.length as usize;
+        top += line.height;
+    }
+    let height = if lines.is_empty() {
+        layout_metrics(&main_layout).1
+    } else {
+        top
+    };
+    InlineLayout { width, height, segments }
+}
+
+
+/// 布局后的一个绘制项（坐标相对 Markdown 内容左上角）。
+pub enum PlanItem {
+    Inline { x: f32, y: f32, layout: InlineLayout },
+    Rule { x: f32, y: f32, w: f32, color: Color },
+    CodeBox {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        lang: Option<String>,
+        lang_h: f32,
+        text: IDWriteTextLayout,
+        text_y: f32,
+    },
+    QuoteBar { x: f32, y: f32, h: f32 },
+    Marker { x: f32, y: f32, kind: ListKind, box_w: f32 },
+    TableRow {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        striped: bool,
+        cells: Vec<(f32, f32, InlineLayout)>,
+    },
+}
+
+/// 完整 Markdown 排版计划；窗口可缓存并在滚动/重绘时复用。
+pub struct MarkdownPlan {
+    pub items: Vec<PlanItem>,
+    pub width: f32,
+    pub height: f32,
+}
+
+fn code_layout(dwrite: &IDWriteFactory, code: &str, width: f32) -> Option<IDWriteTextLayout> {
+    let fmt = make_fmt(dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, false, true, true)?;
+    let units: Vec<u16> = code.encode_utf16().collect();
+    let units = if units.is_empty() { vec![b' ' as u16] } else { units };
+    unsafe { dwrite.CreateTextLayout(&units, &fmt, width.max(8.0), 100_000.0) }.ok()
+}
+
+fn build_blocks(
+    ui: &Ui,
+    blocks: &[Block],
+    p: &Palette,
+    x0: f32,
+    width: f32,
+    y: &mut f32,
+    items: &mut Vec<PlanItem>,
+) {
+    for block in blocks {
+        match block {
+            Block::Heading { level, text } => {
+                let size = match level {
+                    1 => 20.0,
+                    2 => 17.0,
+                    3 => 15.0,
+                    4 => 13.5,
+                    _ => 12.5,
+                };
+                *y += if *level <= 2 { if *level == 1 { 8.0 } else { 6.0 } } else { 4.0 };
+                let layout = layout_inline(ui, text, size, p.text, p, width, true);
+                let h = layout.height;
+                items.push(PlanItem::Inline { x: x0, y: *y, layout });
+                *y += h;
+                if *level <= 2 {
+                    *y += 2.0;
+                    items.push(PlanItem::Rule {
+                        x: x0,
+                        y: *y,
+                        w: width,
+                        color: with_opacity(p.text_muted, if *level == 1 { 0.30 } else { 0.20 }),
+                    });
+                    *y += 1.0 + 5.0;
+                } else {
+                    *y += 3.0;
+                }
+            }
+            Block::Paragraph(text) => {
+                let layout = layout_inline(ui, text, 12.5, p.text_secondary, p, width, false);
+                let h = layout.height;
+                if h > 0.0 {
+                    items.push(PlanItem::Inline { x: x0, y: *y, layout });
+                    *y += h;
+                }
+                *y += 7.0;
+            }
+            Block::Code { lang, code } => {
+                *y += 2.0;
+                let pad = 10.0f32;
+                let inner_w = (width - pad * 2.0).max(40.0);
+                let text_layout = code_layout(&ui.canvas.device.dwrite, code, inner_w);
+                let text_h = text_layout.as_ref().map(|l| layout_metrics(l).1).unwrap_or(16.0).max(16.0);
+                let lang_h = if lang.is_some() { 14.0 } else { 0.0 };
+                let box_h = 8.0 + lang_h + text_h + 8.0;
+                let Some(text) = text_layout else {
+                    *y += box_h + 8.0;
+                    continue;
+                };
+                items.push(PlanItem::CodeBox {
+                    x: x0,
+                    y: *y,
+                    w: width,
+                    h: box_h,
+                    lang: lang.clone(),
+                    lang_h,
+                    text,
+                    text_y: 8.0 + lang_h,
+                });
+                *y += box_h + 8.0;
+            }
+            Block::Quote(inner) => {
+                *y += 2.0;
+                let bar_idx = items.len();
+                items.push(PlanItem::QuoteBar { x: x0, y: *y, h: 0.0 });
+                let inner_x = x0 + 11.0;
+                let inner_w = (width - 11.0).max(40.0);
+                let inner_top = *y;
+                build_blocks(ui, inner, p, inner_x, inner_w, y, items);
+                if let PlanItem::QuoteBar { h, .. } = &mut items[bar_idx] {
+                    *h = (*y - inner_top).max(8.0);
+                }
+                *y += 4.0;
+            }
+            Block::List(list_items) => {
+                *y += 1.0;
+                for item in list_items {
+                    let indent = item.depth as f32 * 16.0 + 4.0;
+                    let x = x0 + indent;
+                    let (kind, marker_w) = match item.kind {
+                        ListKind::Ordered(n) => {
+                            let s = format!("{n}.");
+                            (ListKind::Ordered(n), 18.0 + (s.len() as f32 - 2.0).max(0.0) * 4.0)
+                        }
+                        ListKind::Bullet => (ListKind::Bullet, 14.0),
+                        ListKind::Task(done) => (ListKind::Task(done), 18.0),
+                    };
+                    let row_top = *y;
+                    items.push(PlanItem::Marker { x, y: row_top, kind, box_w: marker_w });
+                    let text_x = x + marker_w;
+                    let text_w = (x0 + width - text_x).max(40.0);
+                    let layout = layout_inline(ui, &item.text, 12.5, p.text_secondary, p, text_w, false);
+                    let h = layout.height.max(16.0);
+                    items.push(PlanItem::Inline { x: text_x, y: row_top, layout });
+                    *y += h + 3.5;
+                }
+                *y += 4.0;
+            }
+            Block::Rule => {
+                *y += 6.0;
+                items.push(PlanItem::Rule { x: x0, y: *y, w: width, color: with_opacity(p.text_muted, 0.30) });
+                *y += 1.0 + 8.0;
+            }
+            Block::Table { aligns, header, rows } => {
+                *y += 2.0;
+                let cols = header.len().max(1);
+                let cell_pad = 8.0f32;
+                let gap = 12.0f32;
+                let mut natural = vec![56.0f32; cols];
+                let mut measure_row = |row: &[String], header_row: bool| {
+                    for (i, cell) in row.iter().enumerate().take(cols) {
+                        let plain: String = parse_inline(cell).into_iter().map(|r| r.text).collect();
+                        let w = ui.measure(
+                            &plain,
+                            if header_row { 12.5 } else { 12.0 },
+                            DWRITE_FONT_WEIGHT_NORMAL,
+                        );
+                        natural[i] = natural[i].max(w + cell_pad * 2.0);
+                    }
+                };
+                measure_row(header, true);
+                for row in rows {
+                    measure_row(row, false);
+                }
+                let total_gap = gap * (cols.saturating_sub(1)) as f32;
+                let avail = (width - total_gap).max(40.0 * cols as f32);
+                let natural_sum: f32 = natural.iter().sum();
+                let col_w: Vec<f32> = if natural_sum <= avail {
+                    natural.clone()
+                } else {
+                    let scale = avail / natural_sum;
+                    natural.iter().map(|w| (w * scale).max(40.0)).collect()
+                };
+                let row_total_w: f32 = col_w.iter().sum::<f32>() + total_gap;
+                let mut col_x = Vec::with_capacity(cols);
+                let mut cx = x0;
+                for w in &col_w {
+                    col_x.push(cx);
+                    cx += *w + gap;
+                }
+                let build_row = |cells: &[String], header_row: bool, striped: bool, items: &mut Vec<PlanItem>, y: &mut f32| {
+                    let mut laid = Vec::with_capacity(cols);
+                    let mut row_h = 18.0f32;
+                    for col in 0..cols {
+                        let text = cells.get(col).map(String::as_str).unwrap_or("");
+                        let wrap_w = (col_w[col] - cell_pad * 2.0).max(24.0);
+                        let color = if header_row { p.text } else { p.text_secondary };
+                        let layout = layout_inline(
+                            ui,
+                            text,
+                            if header_row { 12.5 } else { 12.0 },
+                            color,
+                            p,
+                            wrap_w,
+                            false,
+                        );
+                        row_h = row_h.max(layout.height);
+                        // 单元格内边距：绘制时在 col_x + cell_pad 处开始。
+                        laid.push((col_x[col] + cell_pad, wrap_w + cell_pad, layout));
+                    }
+                    let h = row_h + 6.0;
+                    items.push(PlanItem::TableRow {
+                        x: x0,
+                        y: *y,
+                        w: row_total_w,
+                        h,
+                        striped,
+                        cells: laid,
+                    });
+                    *y += h;
+                };
+                build_row(header, true, false, items, y);
+                for (idx, row) in rows.iter().enumerate() {
+                    let mut padded = row.clone();
+                    padded.resize(cols, String::new());
+                    build_row(&padded, false, idx % 2 == 1, items, y);
+                }
+                let _ = aligns;
+                *y += 8.0;
             }
         }
     }
-    None
+}
+
+/// 对解析后的 Markdown 块做一次排版（供预览窗口缓存）；坐标从 (0,0) 开始。
+pub fn layout_markdown(ui: &Ui, blocks: &[Block], p: &Palette, width: f32) -> MarkdownPlan {
+    let mut items = Vec::new();
+    let mut y = 0.0f32;
+    build_blocks(ui, blocks, p, 0.0, width.max(64.0), &mut y, &mut items);
+    y += 4.0;
+    MarkdownPlan { items, width, height: y }
+}
+
+fn draw_inline_layout(
+    ui: &mut Ui,
+    layout: &InlineLayout,
+    ox: f32,
+    oy: f32,
+    p: &Palette,
+    link_seq: &mut u32,
+    action: &mut Option<MarkdownAction>,
+) {
+    // 先画行内代码底色，再画文字，避免底色覆盖相邻片段的字形。
+    for seg in &layout.segments {
+        if seg.style.code {
+            let bg = if p.is_dark() {
+                Color::white_a(20)
+            } else {
+                Color::white_a(120)
+            };
+            let r = Rect::new(ox + seg.x - 1.5, oy + seg.y + 1.0, seg.w + 3.0, (seg.h - 2.0).max(4.0));
+            ui.fill_rounded(r, 3.0, bg);
+        }
+    }
+    for seg in &layout.segments {
+        let x = ox + seg.x;
+        let y = oy + seg.y;
+        unsafe { draw::draw_layout(ui.canvas.rt, &seg.layout, x, y, seg.color) };
+        if let Some(url) = &seg.link {
+            let rect = Rect::new(x, y, seg.w.max(4.0), seg.h.max(12.0));
+            let id = WidgetId::new(&format!("md_link_{}", *link_seq));
+            *link_seq = link_seq.wrapping_add(1);
+            let resp = ui.interact(id, rect, true);
+            if resp.hovered {
+                ui.state.cursor = CursorKind::Hand;
+            }
+            if resp.clicked && action.is_none() {
+                *action = Some(MarkdownAction::OpenUrl(url.clone()));
+            }
+        }
+    }
+}
+
+/// 绘制排版计划；返回被点击的链接动作。
+pub fn draw_markdown(ui: &mut Ui, plan: &MarkdownPlan, ox: f32, oy: f32, p: &Palette) -> Option<MarkdownAction> {
+    let mut action: Option<MarkdownAction> = None;
+    let mut link_seq = 0u32;
+    for item in &plan.items {
+        match item {
+            PlanItem::Inline { x, y, layout } => {
+                draw_inline_layout(ui, layout, ox + *x, oy + *y, p, &mut link_seq, &mut action);
+            }
+            PlanItem::Rule { x, y, w, color } => {
+                let r = Rect::new(ox + *x, oy + *y, *w, 1.0);
+                ui.fill_rect(r, *color);
+            }
+            PlanItem::CodeBox { x, y, w, h, lang, lang_h, text, text_y } => {
+                let box_rect = Rect::new(ox + *x, oy + *y, *w, *h);
+                let fill = if p.is_dark() { Color::black_a(46) } else { Color::black_a(14) };
+                let stroke = with_opacity(p.text_muted, 0.35);
+                ui.fill_rounded(box_rect, 8.0, fill);
+                ui.stroke_rounded(box_rect, 8.0, stroke, 1.0);
+                if let Some(lang_text) = lang {
+                    let lr = Rect::new(ox + *x + 10.0, oy + *y + 8.0, (*w - 20.0).max(10.0), 13.0);
+                    ui.text(lang_text, lr, 10.0, DWRITE_FONT_WEIGHT_NORMAL, p.text_muted, TextAlign::Leading);
+                }
+                let _ = lang_h;
+                unsafe { draw::draw_layout(ui.canvas.rt, text, ox + *x + 10.0, oy + *y + *text_y, p.text) };
+            }
+            PlanItem::QuoteBar { x, y, h } => {
+                let r = Rect::new(ox + *x, oy + *y, 3.0, *h);
+                ui.fill_rounded(r, 2.0, with_opacity(p.accent, 0.75));
+            }
+            PlanItem::Marker { x, y, kind, box_w } => {
+                let mx = ox + *x;
+                let my = oy + *y;
+                match kind {
+                    ListKind::Bullet => {
+                        ui.ellipse_fill(mx + 5.0, my + 8.0, 2.2, 2.2, p.text_muted);
+                    }
+                    ListKind::Ordered(n) => {
+                        let label = format!("{n}.");
+                        ui.text(
+                            &label,
+                            Rect::new(mx, my + 1.0, *box_w, 16.0),
+                            12.0,
+                            DWRITE_FONT_WEIGHT_NORMAL,
+                            p.text_muted,
+                            TextAlign::Leading,
+                        );
+                    }
+                    ListKind::Task(done) => {
+                        let box_rect = Rect::new(mx + 1.0, my + 2.5, 11.0, 11.0);
+                        if *done {
+                            ui.fill_rounded(box_rect, 3.0, p.accent);
+                            let c = box_rect.center();
+                            ui.line(c.0 - 3.0, c.1 + 0.2, c.0 - 0.8, c.1 + 2.5, p.bg, 1.6);
+                            ui.line(c.0 - 0.8, c.1 + 2.5, c.0 + 3.2, c.1 - 2.2, p.bg, 1.6);
+                        } else {
+                            ui.stroke_rounded(box_rect, 3.0, with_opacity(p.text_muted, 0.8), 1.2);
+                        }
+                    }
+                }
+            }
+            PlanItem::TableRow { x, y, w, h, striped, cells } => {
+                if *striped {
+                    let r = Rect::new(ox + *x, oy + *y, *w, *h);
+                    ui.fill_rounded(r, 4.0, with_opacity(p.text_muted, 0.07));
+                }
+                for (cx, _cell_w, layout) in cells {
+                    draw_inline_layout(ui, layout, ox + *cx, oy + *y + 3.0, p, &mut link_seq, &mut action);
+                }
+            }
+        }
+    }
+    action
 }
 
 #[cfg(test)]
@@ -1324,8 +1537,8 @@ mod tests {
         ))
         .expect("read repository README.md");
         assert!(
-            readme.len() as u64 <= crate::preview::MAX_TEXT_BYTES,
-            "README.md ({} bytes) must fit within the text preview limit",
+            readme.len() as u64 <= 256 * 1024,
+            "README.md ({} bytes) must fit within the 256 KB text preview limit",
             readme.len()
         );
         let blocks = parse(&readme);
@@ -1345,18 +1558,81 @@ mod tests {
         assert!(rendered.contains("[图片] Craftools"), "rendered: {rendered:?}");
         assert!(!rendered.contains("<img"), "raw img tag leaked: {rendered:?}");
     }
-
     #[test]
-    fn markdown_preview_renders_in_headless_egui() {
-        let source = "# 标题\n\n段落 **粗体** 与 [链接](https://example.com)\n\n> 引用\n\n- 项目一\n- [x] 已完成\n\n| A | B |\n| - | -: |\n| 1 | 2 |\n\n```\ncode\n```\n\n---\n";
-        let ctx = egui::Context::default();
-        let p = Palette::dark();
+    fn clicking_markdown_link_emits_open_url_action() {
+        use crate::gfx::GfxDevice;
+        use crate::icon::IconCache;
+        use crate::input::{FrameInput, InputEvent, Modifiers, PointerButton};
+        use crate::ui::{Ui, UiState};
+
+        let gfx = GfxDevice::new().expect("D3D11/D2D device");
+        let palette = Palette::for_mode(crate::ThemeMode::Dark).with_liquid(true);
+        let blocks = parse("访问 [链接](https://example.com/docs)");
+        let mut icons = IconCache::new();
+        let mut state = UiState::new();
+        let empty = FrameInput::default();
+        let mut origin = (0.0f32, 0.0f32);
+        let _ = gfx
+            .render_offscreen(400.0, 120.0, 1.0, Color::TRANSPARENT, |canvas| {
+                let mut ui = Ui::new(canvas, &palette, &mut icons, &empty, &mut state);
+                let plan = layout_markdown(&ui, &blocks, &palette, 360.0);
+                for item in &plan.items {
+                    if let PlanItem::Inline { x, y, layout } = item {
+                        if let Some(seg) = layout.segments.iter().find(|s| s.link.is_some()) {
+                            origin = (
+                                16.0 + x + seg.x + seg.w * 0.5,
+                                16.0 + y + seg.y + seg.h * 0.5,
+                            );
+                        }
+                    }
+                }
+                ui.end_frame();
+            })
+            .expect("offscreen layout");
+        assert!(origin.0 > 16.0, "link hit rect should be laid out");
+        let down = FrameInput {
+            events: vec![InputEvent::PointerDown {
+                button: PointerButton::Left,
+                x: origin.0,
+                y: origin.1,
+                modifiers: Modifiers::NONE,
+            }],
+            pointer: Some(origin),
+            pointer_down: true,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        };
+        let up = FrameInput {
+            events: vec![InputEvent::PointerUp {
+                button: PointerButton::Left,
+                x: origin.0,
+                y: origin.1,
+                modifiers: Modifiers::NONE,
+            }],
+            pointer: Some(origin),
+            pointer_down: false,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        };
         let mut action = None;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                action = show(ui, source, &p, 500.0);
-            });
-        });
-        assert!(action.is_none());
+        for input in [&down, &up] {
+            let mut frame_action = None;
+            let _ = gfx
+                .render_offscreen(400.0, 120.0, 1.0, Color::TRANSPARENT, |canvas| {
+                    let mut ui = Ui::new(canvas, &palette, &mut icons, input, &mut state);
+                    let plan = layout_markdown(&ui, &blocks, &palette, 360.0);
+                    frame_action = draw_markdown(&mut ui, &plan, 16.0, 16.0, &palette);
+                    ui.end_frame();
+                })
+                .expect("offscreen click");
+            if frame_action.is_some() {
+                action = frame_action;
+            }
+        }
+        assert!(
+            matches!(action, Some(MarkdownAction::OpenUrl(ref url)) if url == "https://example.com/docs"),
+            "clicking link should report its URL, got {action:?}"
+        );
     }
+
 }

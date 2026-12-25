@@ -1,34 +1,36 @@
-//! 独立预览窗口的数据源与内容渲染：按文件类型选择离线预览方式。
+//! 独立预览窗口的数据源与内容加载：按文件类型选择离线预览方式，结果经原生预览窗口绘制。
 //!
 //! 设计取舍：
-//! - 图片与纯文本读取快，保持在 UI 线程同步加载；其余类型（视频首帧、PDF 首页、
+//! - 图片与纯文本读取快，保持在主循环同步加载；其余类型（视频首帧、PDF 首页、
 //!   Office 文档、音频标签/封面、压缩包目录以及依赖系统 Shell 缩略图处理器的格式）
-//!   交给后台线程，通过 channel 回传结果，避免第三方缩略图处理器或大文件解析卡住界面。
-//! - 背景线程结果只对应发起请求时的 (路径, 修改时间)；切换选中项后旧结果直接丢弃，
-//!   纹理名称带递增序号，避免异步回包复用到过期或已释放的纹理。
-//! - 预览内容与启动器分属不同原生窗口（独立视口）：启动器仍占满结果列表宽度，预览窗口
-//!   可按屏幕剩余空间放大；共享快照 `PreviewWindowState` 由主窗口逐帧更新，子视口只读快照
-//!   绘制并把关闭/打开请求写回标志，避免跨视口直接借用应用状态。
+//!   交给后台线程，通过 channel 回传结果，避免第三方缩略图处理器或大文件解析卡住主循环。
+//! - 后台线程结果只对应发起请求时的 (路径, 修改时间)；切换选中项后旧结果直接丢弃。
+//! - 预览内容与启动器分属不同原生窗口：启动器保持满宽，预览窗口按屏幕剩余空间摆放；
+//!   图片/重文件缩略图直接产出共享像素的 `BgraImage`，由原生窗口的 `ImageCache` 转 D2D 位图。
 //! - 文件类型能力全部依赖本机已安装的 Windows 组件（Media Foundation、Windows.Data.Pdf、
 //!   Shell 缩略图处理器）；不引入 WebView2，也不联网拉取外部转换服务。
 
-use crate::icons::IconCache;
-use crate::theme::Palette;
-use crate::util;
-use eframe::egui;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
-use craftools_icons::Icon;
+
+use craftools_ui::BgraImage;
+pub(crate) use craftools_ui::PreviewContent as PreviewKind;
 
 /// 文本 / Markdown 预览最多读取的字节数：256 KB 足以完整容纳仓库 README 等说明文档，
 /// 同时仍能避免超大日志占满内存或阻塞 UI 线程。
 pub const MAX_TEXT_BYTES: u64 = 256 * 1024;
-/// 送入 GPU 的纹理最大边长：独立预览窗口通常不超过约 820 逻辑像素，1024 在 1.0×/1.25×
-/// 缩放下接近点对点、1.5× 下仅轻微放大，同时把大图/视频帧/PDF 预览的 ColorImage 与纹理峰值
-/// 限制在约 4 MB（RGBA）级别。
+/// 送入预览窗口的位图最大边长：独立预览窗口通常不超过约 820 逻辑像素，1024 在 1.0×/1.25×
+/// 缩放下接近点对点、1.5× 下仅轻微放大，同时把大图/视频帧/PDF 预览峰值限制在约 4 MB。
 pub(crate) const MAX_TEX_DIM: u32 = 1024;
+
+static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 进程内唯一的预览图像 id（原生窗口按 id 缓存 D2D 位图）。
+pub(crate) fn next_preview_image_id() -> u64 {
+    NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed).max(1)
+}
 
 pub fn extension_lower(path: &Path) -> String {
     path.extension()
@@ -136,47 +138,14 @@ pub(crate) fn base_file_info(ext: &str, size: u64, mtime: &str) -> String {
     format!(
         "{} · {}\n修改时间: {mtime}",
         file_type_label(ext),
-        util::format_size(size)
+        crate::util::format_size(size)
     )
 }
 
-#[derive(Clone)]
-pub enum PreviewKind {
-    Empty,
-    Loading {
-        info: String,
-    },
-    Image {
-        texture: Option<egui::TextureHandle>,
-        info: String,
-        error: Option<String>,
-        openable: bool,
-    },
-    Text {
-        content: String,
-        truncated: bool,
-        omitted: u64,
-        info: String,
-        error: Option<String>,
-        openable: bool,
-    },
-    Markdown {
-        content: String,
-        truncated: bool,
-        omitted: u64,
-        info: String,
-        error: Option<String>,
-        openable: bool,
-    },
-    Info {
-        info: String,
-    },
-}
-
-/// 后台线程返回的原始预览数据（纹理需回到 UI 线程再创建）。
+/// 后台线程返回的原始预览数据。
 pub(crate) enum PreviewPayload {
     Image {
-        image: Option<egui::ColorImage>,
+        image: Option<BgraImage>,
         info: String,
         error: Option<String>,
     },
@@ -193,7 +162,7 @@ pub(crate) enum PreviewPayload {
 }
 
 /// 预览区请求外部动作：打开本地文件（系统默认程序）或打开文档内链接。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewOpenAction {
     Path(PathBuf),
     Url(String),
@@ -208,44 +177,12 @@ impl PreviewOpenAction {
     }
 }
 
-/// 独立预览窗口的共享状态：主窗口写快照，子视口读取并回传操作标志。
-pub(crate) struct PreviewWindowState {
-    pub kind: PreviewKind,
-    pub item_name: String,
-    pub item_icon: Icon,
-    pub item_tint: egui::Color32,
-    pub path: Option<PathBuf>,
-    pub palette: Option<Palette>,
-    pub alpha: f32,
-    /// 子视口专用图标缓存：纹理由同一 egui Context 管理，与主窗口共享 GPU 上下文。
-    pub icons: IconCache,
-    pub action_close: bool,
-    pub action_open: Option<PreviewOpenAction>,
-}
-
-impl PreviewWindowState {
-    pub fn new() -> Self {
-        Self {
-            kind: PreviewKind::Empty,
-            item_name: String::new(),
-            item_icon: Icon::File,
-            item_tint: egui::Color32::WHITE,
-            path: None,
-            palette: None,
-            alpha: 1.0,
-            icons: IconCache::new(),
-            action_close: false,
-            action_open: None,
-        }
-    }
-}
-
 pub struct PreviewState {
     /// (路径, 修改时间)：缓存键。
     key: Option<(PathBuf, u32)>,
     pub kind: PreviewKind,
     pending: Option<Receiver<PreviewPayload>>,
-    tex_seq: u64,
+    revision: u64,
 }
 
 impl Default for PreviewState {
@@ -260,7 +197,7 @@ impl PreviewState {
             key: None,
             kind: PreviewKind::Empty,
             pending: None,
-            tex_seq: 0,
+            revision: 0,
         }
     }
 
@@ -268,25 +205,29 @@ impl PreviewState {
         self.key = None;
         self.kind = PreviewKind::Empty;
         self.pending = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 
-    /// 若选中项（路径或修改时间）变化则重新加载预览内容；后台任务未完成时注册重绘。
-    pub fn sync(
-        &mut self,
-        ctx: &egui::Context,
-        path: &Path,
-        is_dir: bool,
-        size: u64,
-        modified: u32,
-    ) {
+    /// 当前预览内容版本：每次内容变化递增，供主循环判断是否需要下发新模型。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// 后台预览是否仍在加载（供主循环安排下一次轮询）。
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// 若选中项（路径或修改时间）变化则重新加载预览内容。
+    pub fn sync(&mut self, path: &Path, is_dir: bool, size: u64, modified: u32) -> bool {
         let key = (path.to_path_buf(), modified);
         if self.key.as_ref() == Some(&key) {
-            self.poll(ctx);
-            return;
+            return self.poll();
         }
         self.key = Some(key);
         self.pending = None;
-        let mtime = util::format_unix_time(modified);
+        let mtime = crate::util::format_unix_time(modified);
+        self.revision = self.revision.wrapping_add(1);
         if is_dir {
             self.kind = PreviewKind::Info {
                 info: format!(
@@ -294,20 +235,20 @@ impl PreviewState {
                     path.display()
                 ),
             };
-            return;
+            return true;
         }
         let ext = extension_lower(path);
         if is_image_ext(&ext) {
-            self.kind = load_image(ctx, path, size, &mtime);
-            return;
+            self.kind = load_image(path, size, &mtime);
+            return true;
         }
         if ext == "md" || ext == "markdown" {
             self.kind = load_markdown(path, size, &mtime);
-            return;
+            return true;
         }
         if is_text_ext(&ext) {
             self.kind = load_text(path, size, &mtime);
-            return;
+            return true;
         }
         let base_info = base_file_info(&ext, size, &mtime);
         self.kind = PreviewKind::Loading {
@@ -334,22 +275,24 @@ impl PreviewState {
         if spawned.is_err() {
             self.pending = None;
             self.kind = PreviewKind::Info { info: base_info };
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(33));
         }
+        true
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    /// 轮询后台加载结果；返回内容是否发生变化。
+    pub fn poll(&mut self) -> bool {
         let Some(rx) = self.pending.take() else {
-            return;
+            return false;
         };
         match rx.try_recv() {
             Ok(payload) => {
-                self.kind = self.payload_to_kind(ctx, payload);
+                self.kind = payload_to_kind(payload);
+                self.revision = self.revision.wrapping_add(1);
+                true
             }
             Err(TryRecvError::Empty) => {
                 self.pending = Some(rx);
-                ctx.request_repaint_after(Duration::from_millis(33));
+                false
             }
             Err(TryRecvError::Disconnected) => {
                 if let PreviewKind::Loading { info } = &self.kind {
@@ -357,90 +300,78 @@ impl PreviewState {
                         info: format!("{info}\n预览加载失败"),
                     };
                 }
+                self.revision = self.revision.wrapping_add(1);
+                true
             }
-        }
-    }
-
-    fn payload_to_kind(
-        &mut self,
-        ctx: &egui::Context,
-        payload: PreviewPayload,
-    ) -> PreviewKind {
-        match payload {
-            PreviewPayload::Image {
-                image,
-                info,
-                error,
-            } => {
-                let texture = image.map(|image| {
-                    self.tex_seq = self.tex_seq.wrapping_add(1);
-                    ctx.load_texture(
-                        format!("craftools-preview-tex:{}", self.tex_seq),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    )
-                });
-                PreviewKind::Image {
-                    texture,
-                    info,
-                    error,
-                    openable: true,
-                }
-            }
-            PreviewPayload::Text {
-                content,
-                truncated,
-                omitted,
-                info,
-                error,
-            } => PreviewKind::Text {
-                content,
-                truncated,
-                omitted,
-                info,
-                error,
-                openable: true,
-            },
-            PreviewPayload::Info { info } => PreviewKind::Info { info },
         }
     }
 }
 
-fn load_image(ctx: &egui::Context, path: &Path, size: u64, mtime: &str) -> PreviewKind {
+fn payload_to_kind(payload: PreviewPayload) -> PreviewKind {
+    match payload {
+        PreviewPayload::Image { image, info, error } => PreviewKind::Image {
+            image,
+            info,
+            error,
+            openable: true,
+        },
+        PreviewPayload::Text { content, truncated, omitted, info, error } => PreviewKind::Text {
+            content,
+            truncated,
+            omitted,
+            info,
+            error,
+            openable: true,
+        },
+        PreviewPayload::Info { info } => PreviewKind::Info { info },
+    }
+}
+
+fn image_to_bgra(img: image::DynamicImage) -> Option<BgraImage> {
+    let (orig_w, orig_h) = (img.width(), img.height());
+    let rgba = if orig_w > MAX_TEX_DIM || orig_h > MAX_TEX_DIM {
+        let scale = MAX_TEX_DIM as f32 / orig_w.max(orig_h) as f32;
+        let tw = ((orig_w as f32 * scale).round() as u32).max(1);
+        let th = ((orig_h as f32 * scale).round() as u32).max(1);
+        img.thumbnail(tw, th).to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    let (w, h) = rgba.dimensions();
+    let mut bgra = Vec::with_capacity(rgba.as_raw().len());
+    for px in rgba.as_raw().as_chunks::<4>().0 {
+        let a = px[3];
+        if a == 255 {
+            bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        } else {
+            // 透明像素按不透明黑底混合，避免 IGNORE alpha 位图露出未预乘的脏像素。
+            let blend = |c: u8| ((c as u16 * a as u16 + 255 * (255 - a as u16) + 127) / 255) as u8;
+            bgra.extend_from_slice(&[blend(px[2]), blend(px[1]), blend(px[0]), 255]);
+        }
+    }
+    BgraImage::new(next_preview_image_id(), w, h, bgra)
+}
+
+fn load_image(path: &Path, size: u64, mtime: &str) -> PreviewKind {
     match image::open(path) {
         Ok(img) => {
             let (orig_w, orig_h) = (img.width(), img.height());
-            let rgba = if orig_w > MAX_TEX_DIM || orig_h > MAX_TEX_DIM {
-                let scale = MAX_TEX_DIM as f32 / orig_w.max(orig_h) as f32;
-                let tw = ((orig_w as f32 * scale).round() as u32).max(1);
-                let th = ((orig_h as f32 * scale).round() as u32).max(1);
-                img.thumbnail(tw, th).to_rgba8()
-            } else {
-                img.to_rgba8()
-            };
-            let (w, h) = rgba.dimensions();
-            let color_image =
-                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-            let tex = ctx.load_texture(
-                format!("craftools-preview:{}:{}", path.display(), mtime),
-                color_image,
-                egui::TextureOptions::LINEAR,
-            );
+            let image = image_to_bgra(img);
             PreviewKind::Image {
-                texture: Some(tex),
+                image,
                 info: format!(
                     "图片 · {} × {} 像素 · {}\n修改时间: {mtime}",
                     orig_w,
                     orig_h,
-                    util::format_size(size)
+                    crate::util::format_size(size)
                 ),
                 error: None,
                 openable: false,
             }
         }
         Err(e) => PreviewKind::Image {
-            texture: None,
-            info: format!("图片 · {}\n修改时间: {mtime}", util::format_size(size)),
+            image: None,
+            info: format!("图片 · {}\n修改时间: {mtime}", crate::util::format_size(size)),
             error: Some(format!("无法解码图片: {e}")),
             openable: false,
         },
@@ -452,7 +383,6 @@ struct TextRead {
     truncated: bool,
     omitted: u64,
     error: Option<String>,
-    openable: bool,
 }
 
 fn read_text_preview(path: &Path, size: u64) -> TextRead {
@@ -464,7 +394,6 @@ fn read_text_preview(path: &Path, size: u64) -> TextRead {
                 truncated: false,
                 omitted: 0,
                 error: Some(format!("无法打开文件: {e}")),
-                openable: false,
             };
         }
     };
@@ -475,7 +404,6 @@ fn read_text_preview(path: &Path, size: u64) -> TextRead {
             truncated: false,
             omitted: 0,
             error: Some(format!("读取失败: {e}")),
-            openable: false,
         };
     }
     let truncated = buf.len() as u64 > MAX_TEXT_BYTES;
@@ -494,14 +422,13 @@ fn read_text_preview(path: &Path, size: u64) -> TextRead {
         truncated,
         omitted,
         error: None,
-        openable: false,
     }
 }
 
 fn load_text(path: &Path, size: u64, mtime: &str) -> PreviewKind {
     let info = format!(
         "文本预览 · {}\n修改时间: {mtime}",
-        util::format_size(size)
+        crate::util::format_size(size)
     );
     let read = read_text_preview(path, size);
     PreviewKind::Text {
@@ -510,14 +437,14 @@ fn load_text(path: &Path, size: u64, mtime: &str) -> PreviewKind {
         omitted: read.omitted,
         info,
         error: read.error,
-        openable: read.openable,
+        openable: false,
     }
 }
 
 fn load_markdown(path: &Path, size: u64, mtime: &str) -> PreviewKind {
     let info = format!(
         "Markdown 预览 · {}\n修改时间: {mtime}",
-        util::format_size(size)
+        crate::util::format_size(size)
     );
     let read = read_text_preview(path, size);
     PreviewKind::Markdown {
@@ -526,21 +453,13 @@ fn load_markdown(path: &Path, size: u64, mtime: &str) -> PreviewKind {
         omitted: read.omitted,
         info,
         error: read.error,
-        openable: read.openable,
+        openable: false,
     }
 }
 
-fn text_limit_label() -> String {
-    format!("{} KB", MAX_TEXT_BYTES / 1024)
-}
-
-/// 解析 Markdown 链接点击：http/https/mailto 交给系统默认程序，相对路径按文档所在目录解析，
+/// 解析预览窗口回传的链接：http/https/mailto/file 交给系统默认程序，相对路径按文档所在目录解析，
 /// 文档内锚点（`#...`）与不存在的相对路径不触发外部打开。
-fn resolve_markdown_action(
-    path: Option<&Path>,
-    action: crate::markdown::MarkdownAction,
-) -> Option<PreviewOpenAction> {
-    let crate::markdown::MarkdownAction::OpenUrl(url) = action;
+pub(crate) fn resolve_preview_url(path: Option<&Path>, url: &str) -> Option<PreviewOpenAction> {
     if url.starts_with('#') {
         return None;
     }
@@ -550,7 +469,7 @@ fn resolve_markdown_action(
         || lower.starts_with("mailto:")
         || lower.starts_with("file:")
     {
-        return Some(PreviewOpenAction::Url(url));
+        return Some(PreviewOpenAction::Url(url.to_string()));
     }
     let base = path?.parent()?;
     let clean = url.split('#').next().unwrap_or("").split('?').next().unwrap_or("");
@@ -565,223 +484,12 @@ fn resolve_markdown_action(
     }
 }
 
-fn open_row(
-    ui: &mut egui::Ui,
-    icons: &mut IconCache,
-    path: Option<&Path>,
-    p: &crate::theme::Palette,
-    open_request: &mut Option<PreviewOpenAction>,
-) {
-    if let Some(path) = path {
-        if crate::theme::accent_button(
-            ui,
-            icons,
-            Icon::ExternalLink,
-            "用系统程序打开",
-            p,
-            true,
-        )
-        .clicked()
-        {
-            *open_request = Some(PreviewOpenAction::Path(path.to_path_buf()));
-        }
-    }
-}
-
-/// 绘制预览内容；返回用户请求打开的文件或文档链接。
-pub fn show(
-    ui: &mut egui::Ui,
-    kind: &PreviewKind,
-    path: Option<&Path>,
-    icons: &mut IconCache,
-    p: &crate::theme::Palette,
-) -> Option<PreviewOpenAction> {
-    let mut open_request: Option<PreviewOpenAction> = None;
-    ui.add_space(2.0);
-    match kind {
-        PreviewKind::Empty => {
-            ui.add_space(24.0);
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    egui::RichText::new("选中文件后按 Tab / Space 查看预览")
-                        .size(12.0)
-                        .color(p.text_muted),
-                );
-            });
-        }
-        PreviewKind::Loading { info } => {
-            ui.add(
-                egui::Label::new(egui::RichText::new(info).size(11.5).color(p.text_muted)),
-            );
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new("正在生成预览…")
-                        .size(12.0)
-                        .color(p.text_muted),
-                );
-            });
-        }
-        PreviewKind::Image {
-            texture,
-            info,
-            error,
-            openable,
-        } => {
-            ui.add(
-                egui::Label::new(egui::RichText::new(info).size(11.5).color(p.text_muted)),
-            );
-            if let Some(err) = error {
-                ui.colored_label(p.danger, err);
-            }
-            let reserve = if *openable && path.is_some() {
-                38.0
-            } else {
-                0.0
-            };
-            if let Some(tex) = texture {
-                let avail = ui.available_size();
-                let max_h = (avail.y - reserve).max(32.0);
-                let tex_size = tex.size_vec2();
-                if tex_size.x > 0.0 && tex_size.y > 0.0 && avail.x > 16.0 && max_h > 16.0 {
-                    let scale = (avail.x / tex_size.x)
-                        .min(max_h / tex_size.y)
-                        .clamp(0.01, 1.0);
-                    let size = tex_size * scale;
-                    ui.add_space(6.0);
-                    ui.vertical_centered(|ui| {
-                        ui.add(
-                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
-                                .fit_to_exact_size(size)
-                                .corner_radius(6.0),
-                        );
-                    });
-                }
-            }
-            if *openable {
-                ui.add_space(8.0);
-                open_row(ui, icons, path, p, &mut open_request);
-            }
-        }
-        PreviewKind::Text {
-            content,
-            truncated,
-            omitted,
-            info,
-            error,
-            openable,
-        } => {
-            ui.add(
-                egui::Label::new(egui::RichText::new(info).size(11.5).color(p.text_muted)),
-            );
-            if *truncated {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "仅显示前 {}（其余 {} 未显示）",
-                        text_limit_label(),
-                        util::format_size(*omitted)
-                    ))
-                    .size(11.0)
-                    .color(p.warning),
-                );
-            }
-            if let Some(err) = error {
-                ui.colored_label(p.danger, err);
-            }
-            ui.add_space(6.0);
-            let reserve = if *openable && path.is_some() {
-                76.0
-            } else {
-                0.0
-            };
-            let scroll_h = (ui.available_height() - reserve).max(80.0);
-            egui::ScrollArea::both()
-                .id_salt("craftools_preview_text_scroll")
-                .auto_shrink([false, false])
-                .scroll_source(egui::scroll_area::ScrollSource {
-                    drag: false,
-                    ..Default::default()
-                })
-                .max_height(scroll_h)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(content.as_str())
-                                .monospace()
-                                .size(11.5)
-                                .color(p.text),
-                        )
-                        .extend(),
-                    );
-                });
-            if *openable {
-                ui.add_space(8.0);
-                open_row(ui, icons, path, p, &mut open_request);
-            }
-        }
-        PreviewKind::Markdown {
-            content,
-            truncated,
-            omitted,
-            info,
-            error,
-            openable,
-        } => {
-            ui.add(
-                egui::Label::new(egui::RichText::new(info).size(11.5).color(p.text_muted)),
-            );
-            if *truncated {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "仅显示前 {}（其余 {} 未显示）",
-                        text_limit_label(),
-                        util::format_size(*omitted)
-                    ))
-                    .size(11.0)
-                    .color(p.warning),
-                );
-            }
-            if let Some(err) = error {
-                ui.colored_label(p.danger, err);
-            }
-            ui.add_space(6.0);
-            let reserve = if *openable && path.is_some() {
-                76.0
-            } else {
-                0.0
-            };
-            let scroll_h = (ui.available_height() - reserve).max(80.0);
-            if let Some(action) = crate::markdown::show(ui, content, p, scroll_h) {
-                open_request = resolve_markdown_action(path, action);
-            }
-            if *openable {
-                ui.add_space(8.0);
-                open_row(ui, icons, path, p, &mut open_request);
-            }
-        }
-        PreviewKind::Info { info } => {
-            ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(info.as_str())
-                        .size(12.0)
-                        .color(p.text_secondary),
-                ),
-            );
-            ui.add_space(10.0);
-            open_row(ui, icons, path, p, &mut open_request);
-        }
-    }
-    open_request
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn markdown_extensions_route_to_rendered_markdown_preview() {
-        let ctx = egui::Context::default();
         for ext in ["md", "markdown"] {
             let path = std::env::temp_dir().join(format!(
                 "craftools-preview-md-test-{}-{}.{}",
@@ -791,19 +499,11 @@ mod tests {
             ));
             std::fs::write(&path, "# 标题\n\n**粗体**").expect("write temp markdown");
             let mut state = PreviewState::new();
-            state.sync(&ctx, &path, false, 20, 1);
+            state.sync(&path, false, 20, 1);
             let _ = std::fs::remove_file(&path);
             assert!(
                 matches!(state.kind, PreviewKind::Markdown { ref content, .. } if content.contains("**粗体**")),
-                "expected Markdown preview for .{ext}, got {:?}",
-                match &state.kind {
-                    PreviewKind::Markdown { .. } => "Markdown",
-                    PreviewKind::Text { .. } => "Text",
-                    PreviewKind::Info { .. } => "Info",
-                    PreviewKind::Loading { .. } => "Loading",
-                    PreviewKind::Image { .. } => "Image",
-                    PreviewKind::Empty => "Empty",
-                }
+                "expected Markdown preview for .{ext}"
             );
         }
     }
@@ -816,7 +516,6 @@ mod tests {
 
     #[test]
     fn readme_sized_text_under_256kb_is_not_truncated() {
-        let ctx = egui::Context::default();
         let path = std::env::temp_dir().join(format!(
             "craftools-preview-big-{}.md",
             std::process::id()
@@ -830,7 +529,7 @@ mod tests {
         std::fs::write(&path, &content).expect("write temp markdown");
         let size = content.len() as u64;
         let mut state = PreviewState::new();
-        state.sync(&ctx, &path, false, size, 1);
+        state.sync(&path, false, size, 1);
         let _ = std::fs::remove_file(&path);
         match &state.kind {
             PreviewKind::Markdown {
@@ -847,7 +546,6 @@ mod tests {
 
     #[test]
     fn text_over_256kb_is_truncated_with_exact_omitted_size() {
-        let ctx = egui::Context::default();
         let path = std::env::temp_dir().join(format!(
             "craftools-preview-over-{}.txt",
             std::process::id()
@@ -855,7 +553,7 @@ mod tests {
         let content = "a".repeat(MAX_TEXT_BYTES as usize + 1234);
         std::fs::write(&path, &content).expect("write temp text");
         let mut state = PreviewState::new();
-        state.sync(&ctx, &path, false, content.len() as u64, 1);
+        state.sync(&path, false, content.len() as u64, 1);
         let _ = std::fs::remove_file(&path);
         match &state.kind {
             PreviewKind::Text {
@@ -879,25 +577,11 @@ mod tests {
         let target = dir.join("docs").join("guide.md");
         std::fs::write(&doc, "# doc").expect("write doc");
         std::fs::write(&target, "# guide").expect("write target");
-        let local = resolve_markdown_action(
-            Some(&doc),
-            crate::markdown::MarkdownAction::OpenUrl("docs/guide.md#start".to_string()),
-        );
+        let local = resolve_preview_url(Some(&doc), "docs/guide.md#start");
         assert!(matches!(local, Some(PreviewOpenAction::Path(ref p)) if p == &target));
-        let anchor = resolve_markdown_action(
-            Some(&doc),
-            crate::markdown::MarkdownAction::OpenUrl("#top".to_string()),
-        );
-        assert!(anchor.is_none());
-        let missing = resolve_markdown_action(
-            Some(&doc),
-            crate::markdown::MarkdownAction::OpenUrl("docs/missing.md".to_string()),
-        );
-        assert!(missing.is_none());
-        let remote = resolve_markdown_action(
-            Some(&doc),
-            crate::markdown::MarkdownAction::OpenUrl("https://toputils.top".to_string()),
-        );
+        assert!(resolve_preview_url(Some(&doc), "#top").is_none());
+        assert!(resolve_preview_url(Some(&doc), "docs/missing.md").is_none());
+        let remote = resolve_preview_url(Some(&doc), "https://toputils.top");
         assert!(matches!(remote, Some(PreviewOpenAction::Url(ref u)) if u == "https://toputils.top"));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -29,6 +29,7 @@ pub fn format_mb(bytes: u64) -> String {
 
 /// 千分位分组计数（如 832676 -> 832,676），用于索引统计卡片的大数字展示。
 // 保持 `% 3` 而不使用 `is_multiple_of`，以维持项目声明的 Rust 1.85+ 兼容性。
+#[allow(dead_code)]
 #[allow(clippy::manual_is_multiple_of)]
 pub fn format_count(n: u64) -> String {
     let digits = n.to_string();

@@ -15,7 +15,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use eframe::egui;
+use craftools_ui::BgraImage;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
 use windows::Storage::StorageFile;
@@ -163,30 +163,34 @@ fn fit_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     )
 }
 
-/// 把自上而下 BGRA 帧缩放到纹理允许的最大边长并转换为 egui 图像。
-fn bgra_to_color_image(w: u32, h: u32, bgra: &[u8]) -> Option<egui::ColorImage> {
+fn next_image_id() -> u64 {
+    crate::preview::next_preview_image_id()
+}
+
+/// 把自上而下 BGRA 帧缩放到纹理允许的最大边长并包装为共享图像快照。
+fn bgra_to_preview_image(w: u32, h: u32, bgra: &[u8]) -> Option<BgraImage> {
     let need = w as usize * h as usize * 4;
     if w == 0 || h == 0 || bgra.len() < need {
         return None;
     }
     let (tw, th) = fit_dimensions(w, h, MAX_TEX_DIM);
-    let mut rgba = Vec::with_capacity(tw as usize * th as usize * 4);
+    let mut out = Vec::with_capacity(tw as usize * th as usize * 4);
     for y in 0..th {
         let sy = (y as u64 * h as u64 / th as u64) as usize;
         for x in 0..tw {
             let sx = (x as u64 * w as u64 / tw as u64) as usize;
             let i = (sy * w as usize + sx) * 4;
-            let px = &bgra[i..i + 4];
-            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            last_channel_push(&mut out, &bgra[i..i + 4]);
         }
     }
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [tw as usize, th as usize],
-        &rgba,
-    ))
+    BgraImage::new(next_image_id(), tw, th, out)
 }
 
-fn image_to_color_image(img: image::DynamicImage) -> Option<egui::ColorImage> {
+fn last_channel_push(out: &mut Vec<u8>, px: &[u8]) {
+    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+}
+
+fn image_to_preview_image(img: image::DynamicImage) -> Option<BgraImage> {
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
         return None;
@@ -198,14 +202,22 @@ fn image_to_color_image(img: image::DynamicImage) -> Option<egui::ColorImage> {
         img.to_rgba8()
     };
     let (w, h) = rgba.dimensions();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
-        rgba.as_raw(),
-    ))
+    let mut bgra = Vec::with_capacity(rgba.as_raw().len());
+    for px in rgba.as_raw().as_chunks::<4>().0 {
+        let a = px[3];
+        if a == 255 {
+            bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        } else {
+            // 透明像素按不透明黑底混合，避免 IGNORE alpha 位图露出未预乘的脏像素。
+            let blend = |c: u8| ((c as u16 * a as u16 + 255 * (255 - a as u16) + 127) / 255) as u8;
+            bgra.extend_from_slice(&[blend(px[2]), blend(px[1]), blend(px[0]), 255]);
+        }
+    }
+    BgraImage::new(next_image_id(), w, h, bgra)
 }
 
 /// 通过 Shell 缩略图处理器获取文件缩略图（支持 Office/PDF/音视频/图片等已注册格式）。
-fn shell_thumbnail(path: &Path, size: i32) -> Option<egui::ColorImage> {
+fn shell_thumbnail(path: &Path, size: i32) -> Option<BgraImage> {
     let _com = ComGuard::sta();
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     // Shell 解析名要求 Windows 反斜杠路径，搜索结果经统一路径格式化后一般已满足，
@@ -221,13 +233,13 @@ fn shell_thumbnail(path: &Path, size: i32) -> Option<egui::ColorImage> {
                 SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
             )
             .ok()?;
-        let image = hbitmap_to_color_image(hbmp);
+        let image = hbitmap_to_preview_image(hbmp);
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
         image
     }
 }
 
-unsafe fn hbitmap_to_color_image(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<egui::ColorImage> {
+unsafe fn hbitmap_to_preview_image(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<BgraImage> {
     let mut bm = BITMAP::default();
     let got = GetObjectW(
         HGDIOBJ(hbmp.0),
@@ -273,16 +285,25 @@ unsafe fn hbitmap_to_color_image(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -
         return None;
     }
     let has_alpha = (0..buf.len()).step_by(4).any(|i| buf[i + 3] != 0);
-    for i in (0..buf.len()).step_by(4) {
-        buf.swap(i, i + 2);
-        if !has_alpha {
-            buf[i + 3] = 255;
+    if has_alpha {
+        // GDI 32bpp 位图的 alpha 通常不可靠；只有整张图存在非零 alpha 才保留，否则视为不透明。
+        for px in buf.as_chunks_mut::<4>().0.iter_mut() {
+            if px[3] == 0 {
+                px[3] = 255;
+            }
+        }
+    } else {
+        for px in buf.as_chunks_mut::<4>().0.iter_mut() {
+            px[3] = 255;
         }
     }
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [bw as usize, bh as usize],
-        &buf,
-    ))
+    // GDI 位图本身即 BGRA，alpha 已被强制为不透明；直接包装为预览图像快照。
+    let (tw, th) = fit_dimensions(bw as u32, bh as u32, MAX_TEX_DIM);
+    if tw == bw as u32 && th == bh as u32 {
+        Some(BgraImage::new(next_image_id(), tw, th, buf)?)
+    } else {
+        bgra_to_preview_image(bw as u32, bh as u32, &buf)
+    }
 }
 
 fn load_shell_or_info(path: &Path, info: String) -> Result<PreviewPayload> {
@@ -321,7 +342,7 @@ fn load_video_preview(path: &Path, size: u64, mtime: &str) -> Result<PreviewPayl
         .unwrap_or(0.0);
     let frame_error = match craftools_record::extract_frame(path, t) {
         Ok((w, h, bgra)) => {
-            if let Some(image) = bgra_to_color_image(w, h, &bgra) {
+            if let Some(image) = bgra_to_preview_image(w, h, &bgra) {
                 return Ok(PreviewPayload::Image {
                     image: Some(image),
                     info,
@@ -372,7 +393,7 @@ fn load_pdf_preview(path: &Path, size: u64, mtime: &str) -> Result<PreviewPayloa
     }
 }
 
-fn render_pdf_first_page(path: &Path) -> Result<(u32, egui::ColorImage)> {
+fn render_pdf_first_page(path: &Path) -> Result<(u32, BgraImage)> {
     let _com = ComGuard::mta();
     let hpath = HSTRING::from(path.to_string_lossy().as_ref());
     let file = StorageFile::GetFileFromPathAsync(&hpath)
@@ -409,7 +430,7 @@ fn render_pdf_first_page(path: &Path) -> Result<(u32, egui::ColorImage)> {
     let mut bytes = vec![0u8; len as usize];
     reader.ReadBytes(&mut bytes).context("读取 PDF 渲染数据失败")?;
     let img = image::load_from_memory(&bytes).context("解码 PDF 页面 PNG 失败")?;
-    let color = image_to_color_image(img).ok_or_else(|| anyhow!("PDF 页面为空"))?;
+    let color = image_to_preview_image(img).ok_or_else(|| anyhow!("PDF 页面为空"))?;
     Ok((pages, color))
 }
 
@@ -919,7 +940,7 @@ struct AudioTags {
     title: Option<String>,
     artist: Option<String>,
     album: Option<String>,
-    cover: Option<egui::ColorImage>,
+    cover: Option<BgraImage>,
 }
 
 fn syncsafe(bytes: &[u8]) -> usize {
@@ -983,7 +1004,7 @@ fn decode_id3_text(data: &[u8]) -> Option<String> {
     }
 }
 
-fn parse_apic(frame: &[u8]) -> Option<egui::ColorImage> {
+fn parse_apic(frame: &[u8]) -> Option<BgraImage> {
     let (&encoding, rest) = frame.split_first()?;
     let mime_end = rest.iter().position(|&b| b == 0)?;
     let after_mime = &rest[mime_end + 1..];
@@ -1009,7 +1030,7 @@ fn parse_apic(frame: &[u8]) -> Option<egui::ColorImage> {
         return None;
     }
     let img = image::load_from_memory(&desc[offset..]).ok()?;
-    image_to_color_image(img)
+    image_to_preview_image(img)
 }
 
 fn parse_id3v2(path: &Path) -> Option<AudioTags> {
