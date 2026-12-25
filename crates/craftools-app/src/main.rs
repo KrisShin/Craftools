@@ -9,6 +9,7 @@ mod icons;
 mod launcher;
 mod markdown;
 mod notes;
+mod ocr_result;
 mod preview;
 mod preview_heavy;
 mod record_manager;

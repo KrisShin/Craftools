@@ -88,7 +88,7 @@
 
 ## ADR-016 截图 OCR 使用系统 Windows.Media.Ocr
 
-- **决定**：`craftools-capture::ocr` 通过 WinRT `Windows.Media.Ocr`（`OcrEngine::TryCreateFromUserProfileLanguages` + 预乘 BGRA `SoftwareBitmap` + `RecognizeAsync()`）识别选区原图，小图最近邻放大、超大图降采样；`ocr_available()` 为 false 时工具条不显示 OCR 按钮（能力不可用不展示）；结果经 `copy_text_to_clipboard` 写入剪贴板，异常时提示并保持浮层。只给既有 `windows` 0.58 增加 WinRT features，不新增 crate。
+- **决定**：`craftools-capture::ocr` 通过 WinRT `Windows.Media.Ocr`（`OcrEngine::TryCreateFromUserProfileLanguages` + 预乘 BGRA `SoftwareBitmap` + `RecognizeAsync()`）识别选区原图，小图最近邻放大、超大图降采样；`ocr_available()` 为 false 时工具条不显示 OCR 按钮（能力不可用不展示）；结果经 `copy_text_to_clipboard` 写入剪贴板，异常时提示并保持浮层；该复制交互已由 ADR-051 改为独立结果窗口（可编辑文本域 + 大爆炸分词点选），只给既有 `windows` 0.58 增加 WinRT features，不新增 crate。
 - **原因**：用户需要截图选区后直接 OCR；系统内置 OCR 无需下载组件包、离线可用且不增加进程体积。该能力依赖系统语言包，因此必须按实际可用性隐藏入口，而不是始终展示一个可能失败的按钮。
 
 ## ADR-017 截图标注编辑模型与区域录屏
@@ -356,3 +356,11 @@
 - **方案**：把白色十字（带深色描边）与画笔预览圆栅格化到同一张预乘 BGRA 位图（`render_brush_cursor_image`），用 `CreateIconIndirect` 创建透明 `HCURSOR`（`create_brush_cursor`），热点在位图中心；绘制顺序为十字在下、深色外沿 + 当前颜色整圆 + 对比描边在上，圆天然覆盖十字且不经过系统反相。`Overlay` 通过快捷键 `(线宽, DPI, 颜色)` 缓存光标，键变化时先 `SetCursor` 新句柄再 `DestroyCursor` 旧句柄；鼠标移动、`WM_SETCURSOR` 与粗细/颜色/工具变化都走 `apply_cursor` 选择自定义光标或系统指针，不再在 `paint_chrome` 绘制预览圆，也去掉了移动鼠标时的预览失效重绘。光标由系统光标通道绘制，位置与十字严格同步。
 - **托盘菜单**：固定项「搜索」「截图」用 `tray_menu_label_with_hotkey` 生成 `名称\t绑定`，Win32 菜单将制表符后内容右侧对齐显示为快捷键列；绑定从托盘线程持有的 `HOTKEY_CFG` 读取，为空时只显示名称；其他固定项与可选功能不加宽列。
 - **验证**：`cargo test -p craftools-capture brush_cursor`（中心与圆内像素为当前红色、圆外十字臂仍为白色、边缘透明；1/4/24px 线宽均能创建非空光标句柄）、`cargo test -p craftools-app tray_menu_labels_show_search_and_screenshot_hotkeys` 通过；需真机观察自定义光标观感与托盘菜单快捷键列（未运行 GUI 自动化）。
+
+## ADR-051 截图 OCR 结果窗口（大爆炸分词）与二维码识别
+
+- **问题**：截图 OCR 原先识别成功后直接复制到剪贴板并关闭浮层，用户无法先检查/编辑；系统 OCR 对中文会在字与字之间插入空格，且丢失换行；截图页也缺少二维码识别入口。
+- **方案（OCR 文本清理）**：`ocr::recognize` 按 `OcrResult::Lines()` 逐行读取并保留换行（需 `Foundation_Collections` feature），`tidy_ocr_text` 去掉与中文/全角标点相邻的 OCR 分隔空格，保留英文单词间空格；超大选区按 `OcrEngine::MaxImageDimension` 动态降采样。
+- **方案（结果窗口）**：`CaptureAction::TextRecognized` / `QrDecoded` 把结果交给主程序新增的独立 egui 视口（`ocr_result.rs`）：上半部为可编辑多行文本域，下半部为“大爆炸”词块（中文常见词/双字切分、ASCII 单词与 URL 整体成块、标点单列），支持点击、Shift+点击连选、Ctrl+点击加选、按住拖动连选，复制全文/复制选中按原文间隙恢复英文空格与换行；二维码内容支持打开 http/https 链接。结果窗口使用标准可激活窗口以支持文本编辑与 IME。
+- **方案（二维码）**：`craftools-capture::qr` 使用纯 Rust `rqrr` 0.11（默认关闭 image feature，MIT/Apache-2.0/ISC，约 38 KB 源码；依赖 g2p、lru）解码选区 BGRA 灰度图，依次尝试正常、反色与 ≤480px 时 2× 最近邻放大；未找到时保持浮层并提示。替代方案 WinRT BarcodeScanner 依赖扫码硬件，不适用桌面截图。
+- **验证**：`cargo test -p craftools-capture`（92 通过，7 ignored；含 tidy_ocr_text 中文去空格/英文保留、二维码夹具正常/反色解码与无码返回 None）、`cargo test -p craftools-app ocr_result`（分词与选中文本拼接）、`cargo test --workspace`、`cargo clippy -p craftools-capture -p craftools-app --all-targets` 无新增告警；尚未人工验证真机截图 OCR 结果窗口的交互手感与二维码实拍识别。

@@ -9,6 +9,7 @@ anyhow = { workspace = true }
 craftools-icons = { path = "../craftools-icons" }
 image = { workspace = true }
 png = { workspace = true }
+rqrr = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -29,6 +30,7 @@ windows = { workspace = true, features = [
     "Win32_System_SystemInformation",
     "Win32_System_WinRT",
     "Foundation",
+    "Foundation_Collections",
     "Graphics_Imaging",
     "Media_Ocr",
     "Storage_Streams",

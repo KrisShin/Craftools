@@ -25,6 +25,7 @@ use crate::gdi::{self, Dib, MemDc};
 use crate::ocr;
 use crate::paint::{Canvas, Rgba};
 use crate::pin;
+use crate::qr;
 use crate::save;
 use crate::scrollshot::{self, ScrollAppend, ScrollStitcher};
 use crate::winpick;
@@ -369,6 +370,7 @@ enum ButtonAction {
     LongShot,
     Record,
     Ocr,
+    Qr,
     Cancel,
 }
 
@@ -388,6 +390,7 @@ impl ButtonAction {
             ButtonAction::LongShot => Icon::LongScreenshot,
             ButtonAction::Record => Icon::Video,
             ButtonAction::Ocr => Icon::Scan,
+            ButtonAction::Qr => Icon::QrCode,
             ButtonAction::Cancel => Icon::Close,
             ButtonAction::Color(_) | ButtonAction::ColorSlider | ButtonAction::WidthSlider => {
                 return None
@@ -2450,6 +2453,7 @@ impl Overlay {
         if self.ocr_available {
             output.push((ButtonAction::Ocr, "识别", None, icon_btn_w, false, false));
         }
+        output.push((ButtonAction::Qr, "二维码", None, icon_btn_w, false, false));
         groups.push(output);
         groups.push(vec![(ButtonAction::Cancel, "取消 (Esc)", None, icon_btn_w, false, false)]);
 
@@ -3932,26 +3936,45 @@ impl Overlay {
             Ok(text) => {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
-                    self.notify_action(false, "未识别到可复制文字");
-                    self.show_error("文字识别", "未识别到可复制文字");
+                    self.notify_action(false, "未识别到文字");
+                    self.show_error("文字识别", "未识别到文字");
                 } else {
-                    match clipboard::copy_text_to_clipboard(self.hwnd, trimmed) {
-                        Ok(()) => {
-                            let msg = format!("已识别 {} 字并复制到剪贴板", trimmed.chars().count());
-                            self.notify_action(true, &msg);
-                            self.close();
-                        }
-                        Err(e) => {
-                            self.notify_action(false, &format!("复制识别文字失败: {e:#}"));
-                            self.show_error("复制失败", &e.to_string());
-                        }
+                    // 不再直接复制到剪贴板：把清理过分隔空格的文本交给前台识别结果窗口，
+                    // 用户可在可编辑文本域中修改、按大爆炸分词点选后再选择复制。
+                    if let Some(cb) = &self.opts.on_action {
+                        cb(CaptureAction::TextRecognized { text: trimmed.to_string() });
                     }
+                    self.close();
                 }
             }
             Err(e) => {
                 let msg = format!("文字识别失败: {e:#}");
                 self.notify_action(false, &msg);
                 self.show_error("文字识别失败", &msg);
+            }
+        }
+    }
+
+    fn run_qr(&mut self) {
+        let Some(img) = self.composite_plain() else {
+            self.notify_action(false, "无法生成选区图像");
+            return;
+        };
+        match qr::decode(&img) {
+            Ok(Some(text)) => {
+                if let Some(cb) = &self.opts.on_action {
+                    cb(CaptureAction::QrDecoded { text });
+                }
+                self.close();
+            }
+            Ok(None) => {
+                self.notify_action(false, "未识别到二维码");
+                self.show_error("二维码识别", "未识别到二维码");
+            }
+            Err(e) => {
+                let msg = format!("二维码识别失败: {e:#}");
+                self.notify_action(false, &msg);
+                self.show_error("二维码识别失败", &msg);
             }
         }
     }
@@ -4006,6 +4029,7 @@ impl Overlay {
                 }
             }
             ButtonAction::Ocr => self.run_ocr(),
+            ButtonAction::Qr => self.run_qr(),
             ButtonAction::Cancel => self.close(),
         }
     }

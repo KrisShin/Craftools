@@ -14,7 +14,6 @@ use crate::bgra::{decode_png, parse_dib, ImageBuf};
 use crate::wutil::wide;
 
 const CF_DIB: u32 = 8;
-const CF_UNICODETEXT: u32 = 13;
 const CF_DIBV5: u32 = 17;
 
 /// 打开剪贴板后的自动关闭守卫。
@@ -54,18 +53,6 @@ unsafe fn set_bytes(format: u32, bytes: &[u8]) -> Result<()> {
     if let Err(e) = SetClipboardData(format, HANDLE(hglobal.0)) {
         let _ = GlobalFree(hglobal);
         return Err(e).context("SetClipboardData 失败");
-    }
-    Ok(())
-}
-
-/// 把纯文本写入剪贴板（CF_UNICODETEXT，UTF-16 NUL 结尾）。
-pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<()> {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
-    let _guard = open_clipboard(owner)?;
-    unsafe {
-        EmptyClipboard().context("EmptyClipboard 失败")?;
-        set_bytes(CF_UNICODETEXT, &bytes)?;
     }
     Ok(())
 }

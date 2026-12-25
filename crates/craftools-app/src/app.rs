@@ -17,6 +17,7 @@ use crate::hotkeys::{AppEvent, Emitter, TrayAwakeState, TrayControl};
 use crate::icons::IconCache;
 use crate::launcher::{self, AppEntry, Category, CommandId, LauncherItem, NoteAction};
 use crate::notes::{self, Note};
+use crate::ocr_result::{RecognizeKind, RecognizeWindowState};
 use crate::preview::{PreviewState, PreviewWindowState};
 use crate::record_ui::{self, RecordingUi};
 use crate::settings::{SettingsState, SettingsTab, UpdateUi};
@@ -66,6 +67,8 @@ pub struct CraftoolsApp {
     pub(crate) preview_window_visible: bool,
     /// 用户拖拽后的预览窗口逻辑坐标；关闭后仍保留，下次打开沿用，窗口随用户独立摆放。
     pub(crate) preview_window_pos: Option<egui::Pos2>,
+    /// 截图 OCR / 二维码识别的独立结果窗口状态（None 时销毁子视口）。
+    pub(crate) recognize_window: Arc<Mutex<Option<RecognizeWindowState>>>,
 
     pub(crate) status_msg: Option<StatusMsg>,
 
@@ -175,6 +178,7 @@ impl CraftoolsApp {
             preview_window: Arc::new(Mutex::new(PreviewWindowState::new())),
             preview_window_visible: false,
             preview_window_pos: None,
+            recognize_window: Arc::new(Mutex::new(None)),
             status_msg: None,
             window_visible: start_in_settings,
             window_focused: false,
@@ -415,6 +419,14 @@ impl CraftoolsApp {
         self.run_search();
     }
 
+    /// 打开识别结果窗口（文字识别的“大爆炸”文本域 / 二维码内容）。
+    fn open_recognize_window(&mut self, ctx: &egui::Context, kind: RecognizeKind, text: String) {
+        let state = RecognizeWindowState::new(kind, text, self.palette.clone());
+        *self.recognize_window.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+        // 主窗口通常隐藏在托盘：投递 WM_PAINT 唤醒 eframe，确保子视口本帧被创建。
+        winutil::wake_main_window();
+        ctx.request_repaint();
+    }
     pub(crate) fn set_status(&mut self, text: impl Into<String>, ok: bool) {
         let text = text.into();
         if ok {
@@ -1042,6 +1054,12 @@ impl CraftoolsApp {
             AppEvent::ToggleRecord => self.toggle_record(),
             AppEvent::CaptureAction(action) => match action {
                 CaptureAction::Record(rect) => self.begin_recording_countdown(rect),
+                CaptureAction::TextRecognized { text } => {
+                    self.open_recognize_window(ctx, RecognizeKind::Text, text);
+                }
+                CaptureAction::QrDecoded { text } => {
+                    self.open_recognize_window(ctx, RecognizeKind::Qr, text);
+                }
                 CaptureAction::Notice { ok, text, reveal } => {
                     if !self.window_visible {
                         self.notify_tray_reveal("Craftools 截图", &text, reveal.as_deref());
