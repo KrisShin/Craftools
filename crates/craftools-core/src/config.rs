@@ -72,9 +72,13 @@ pub struct AppConfig {
     /// 保持唤醒模式：`off` / `system` / `system_and_display`
     #[serde(default = "default_awake_mode")]
     pub awake_mode: String,
-    /// 保持唤醒时长（分钟，None=无限期）
+    /// 保持唤醒时长（分钟，None=无限期）；持久化保存，升级/重装后仍使用上次选择。
     #[serde(default)]
     pub awake_minutes: Option<u32>,
+    /// 保持唤醒当前是否开启：升级/重装/重启后按 `awake_mode` 与 `awake_minutes` 自动恢复；
+    /// 定时到期或用户关闭时写回 false，避免下次启动误恢复。
+    #[serde(default)]
+    pub awake_enabled: bool,
     /// 托盘「保持唤醒」二级菜单的定时选项列表与启用状态（旧配置缺省为默认选项）
     #[serde(default = "default_awake_options")]
     pub awake_options: Vec<AwakeOption>,
@@ -186,6 +190,7 @@ impl Default for AppConfig {
             liquid_glass: default_liquid_glass(),
             awake_mode: default_awake_mode(),
             awake_minutes: None,
+            awake_enabled: false,
             awake_options: default_awake_options(),
             bookmarks: Vec::new(),
             keep_last_results: default_keep_last_results(),
@@ -359,6 +364,28 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.tray_menu_items, vec!["pin", "record", "theme"]);
+    }
+
+    #[test]
+    fn legacy_config_without_awake_enabled_defaults_to_off() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(!cfg.awake_enabled);
+        assert_eq!(cfg.awake_minutes, None);
+    }
+
+    #[test]
+    fn awake_enabled_mode_and_minutes_round_trip_through_config() {
+        let cfg = AppConfig {
+            awake_mode: "system".to_string(),
+            awake_minutes: Some(120),
+            awake_enabled: true,
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(back.awake_enabled);
+        assert_eq!(back.awake_mode, "system");
+        assert_eq!(back.awake_minutes, Some(120));
     }
 
     #[test]

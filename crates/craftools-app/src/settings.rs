@@ -129,9 +129,7 @@ impl CraftoolsApp {
         let mut start_check_update = false;
         let mut start_download = false;
         let mut pack_action: Option<PackAction> = None;
-        let mut awake_action: Option<(AwakeMode, Option<u32>)> = None;
-        let mut awake_options_changed = false;
-        let mut awake_options_msg: Option<(String, bool)> = None;
+        let mut awake_ui = AwakeUiOut::default();
 
         let rules = craftools_index::default_exclusion_rules();
         let pack_entries = self.packs.manifest().packs.clone();
@@ -300,9 +298,7 @@ impl CraftoolsApp {
                                         ui,
                                         &p,
                                         awake_status,
-                                        &mut awake_action,
-                                        &mut awake_options_changed,
-                                        &mut awake_options_msg,
+                                        &mut awake_ui,
                                     );
                                 }
                                 SettingsTab::Packs => {
@@ -389,10 +385,11 @@ impl CraftoolsApp {
             }
             None => {}
         }
-        if let Some((mode, minutes)) = awake_action {
+        if let Some((mode, minutes)) = awake_ui.action {
             self.awake.set(mode, minutes);
             self.awake_active.store(mode.is_on(), Ordering::Relaxed);
             self.config.awake_mode = mode.as_str().to_string();
+            self.config.awake_enabled = mode.is_on();
             if mode.is_on() {
                 self.config.awake_minutes = minutes.filter(|m| *m > 0);
             }
@@ -411,11 +408,18 @@ impl CraftoolsApp {
                 self.set_status("保持唤醒已关闭", true);
             }
         }
-        if awake_options_changed {
+        // 未开启时在设置页改选模式或时长同样写入配置，升级/重装后选择不丢失。
+        if awake_ui.prefs_changed {
+            self.config.awake_mode = self.settings.awake_mode.as_str().to_string();
+            self.config.awake_minutes = self.settings.awake_minutes.filter(|m| *m > 0);
             self.sync_awake_tray_state();
             let _ = self.persist_config();
         }
-        if let Some((msg, ok)) = awake_options_msg {
+        if awake_ui.options_changed {
+            self.sync_awake_tray_state();
+            let _ = self.persist_config();
+        }
+        if let Some((msg, ok)) = awake_ui.options_msg {
             self.set_status(msg, ok);
         }
         if start_check_update {
@@ -1284,14 +1288,21 @@ fn parse_awake_duration_input(days: &str, hours: &str, mins: &str) -> Result<u32
     Ok(total)
 }
 
+/// 保持唤醒设置卡片的交互结果：聚合为一个出参，避免函数参数过多。
+#[derive(Default)]
+struct AwakeUiOut {
+    action: Option<(AwakeMode, Option<u32>)>,
+    prefs_changed: bool,
+    options_changed: bool,
+    options_msg: Option<(String, bool)>,
+}
+
 fn ui_awake_settings(
     app: &mut CraftoolsApp,
     ui: &mut egui::Ui,
     p: &Palette,
     awake_status: craftools_core::AwakeStatus,
-    awake_action: &mut Option<(AwakeMode, Option<u32>)>,
-    awake_options_changed: &mut bool,
-    awake_options_msg: &mut Option<(String, bool)>,
+    out: &mut AwakeUiOut,
 ) {
     settings_card(ui, p, |ui| {
         ui.set_width(ui.available_width());
@@ -1314,8 +1325,9 @@ fn ui_awake_settings(
                 if theme::glass_pill(ui, None, None, label, selected, p, 32.0).clicked() && !selected
                 {
                     app.settings.awake_mode = mode;
+                    out.prefs_changed = true;
                     if awake_status.is_on() {
-                        *awake_action = Some((mode, app.settings.awake_minutes));
+                        out.action = Some((mode, app.settings.awake_minutes));
                     }
                 }
             }
@@ -1349,10 +1361,12 @@ fn ui_awake_settings(
                                 awake_duration_label(opt),
                             )
                             .changed()
-                            && awake_status.is_on()
                         {
-                            *awake_action =
-                                Some((app.settings.awake_mode, app.settings.awake_minutes));
+                            out.prefs_changed = true;
+                            if awake_status.is_on() {
+                                out.action =
+                                    Some((app.settings.awake_mode, app.settings.awake_minutes));
+                            }
                         }
                     }
                 });
@@ -1401,8 +1415,8 @@ fn ui_awake_settings(
         if let Some((idx, enabled)) = toggled {
             if let Some(opt) = app.config.awake_options.get_mut(idx) {
                 opt.enabled = enabled;
-                *awake_options_changed = true;
-                *awake_options_msg = Some((
+                out.options_changed = true;
+                out.options_msg = Some((
                     format!(
                         "已{}托盘唤醒选项：{}",
                         if enabled { "启用" } else { "停用" },
@@ -1415,8 +1429,8 @@ fn ui_awake_settings(
         if let Some(idx) = remove_idx {
             if idx < app.config.awake_options.len() {
                 let removed = app.config.awake_options.remove(idx);
-                *awake_options_changed = true;
-                *awake_options_msg = Some((
+                out.options_changed = true;
+                out.options_msg = Some((
                     format!(
                         "已删除托盘唤醒选项：{}",
                         crate::hotkeys::awake_option_label(Some(removed.minutes))
@@ -1472,7 +1486,7 @@ fn ui_awake_settings(
                             .find(|o| o.minutes == minutes)
                         {
                             existing.enabled = true;
-                            *awake_options_msg = Some((
+                            out.options_msg = Some((
                                 format!(
                                     "选项已存在，已启用：{}",
                                     crate::hotkeys::awake_option_label(Some(minutes))
@@ -1485,7 +1499,7 @@ fn ui_awake_settings(
                                 enabled: true,
                             });
                             app.config.awake_options.sort_by_key(|o| o.minutes);
-                            *awake_options_msg = Some((
+                            out.options_msg = Some((
                                 format!(
                                     "已新增托盘唤醒选项：{}",
                                     crate::hotkeys::awake_option_label(Some(minutes))
@@ -1496,10 +1510,10 @@ fn ui_awake_settings(
                         app.settings.awake_new_days.clear();
                         app.settings.awake_new_hours.clear();
                         app.settings.awake_new_mins.clear();
-                        *awake_options_changed = true;
+                        out.options_changed = true;
                     }
                     Err(e) => {
-                        *awake_options_msg = Some((e.to_string(), false));
+                        out.options_msg = Some((e.to_string(), false));
                     }
                 }
             }
@@ -1524,14 +1538,14 @@ fn ui_awake_settings(
                         .color(p.text_secondary),
                 );
                 if theme::accent_button(ui, &mut app.icons, Icon::Close, "关闭", p, false).clicked() {
-                    *awake_action = Some((AwakeMode::Off, None));
+                    out.action = Some((AwakeMode::Off, None));
                 }
             } else {
                 theme::badge(ui, "未启用", p.text_muted, p.surface_alt);
                 if theme::accent_button(ui, &mut app.icons, Icon::Coffee, "开始保持唤醒", p, true)
                     .clicked()
                 {
-                    *awake_action = Some((app.settings.awake_mode, app.settings.awake_minutes));
+                    out.action = Some((app.settings.awake_mode, app.settings.awake_minutes));
                 }
             }
         });

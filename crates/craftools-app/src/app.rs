@@ -202,11 +202,38 @@ impl CraftoolsApp {
             ime_commit_at: None,
         };
         app.sync_settings_buffers();
+        app.restore_awake();
         app.reconcile_autostart();
         if let Some(err) = app.engine_error.clone() {
             app.set_status(format!("索引引擎初始化失败: {err}"), false);
         }
         app
+    }
+
+    /// 启动时恢复上次保持唤醒状态：升级/重装会重启进程，若配置记录着开启意图，
+    /// 按保存的模式与时长重新生效；定时模式仍按系统空闲时间重新计时。
+    fn restore_awake(&mut self) {
+        let configured = AwakeMode::from_label(&self.config.awake_mode);
+        if let Some((mode, minutes)) = restore_awake_plan(
+            self.config.awake_enabled,
+            configured,
+            self.config.awake_minutes,
+        ) {
+            self.settings.awake_mode = mode;
+            self.settings.awake_minutes = minutes;
+            self.awake.set(mode, minutes);
+            self.awake_active.store(true, Ordering::Relaxed);
+            craftools_core::log_info!(
+                "已恢复保持唤醒：{}（{}）",
+                mode.label(),
+                awake_duration_label(minutes)
+            );
+        } else if self.config.awake_enabled {
+            // 配置为开启但模式无法识别（如 off），丢弃无效意图。
+            self.config.awake_enabled = false;
+            let _ = self.persist_config();
+        }
+        self.sync_awake_tray_state();
     }
 
     /// 启动时对账开机自启：MSIX 打包版每次把配置意图同步到系统启动任务（商店版只能由
@@ -297,6 +324,7 @@ impl CraftoolsApp {
                 // 记住上次选择的时长，下次开启时可一键恢复（单次修改语义）。
                 self.awake.set(AwakeMode::Off, None);
                 self.awake_active.store(false, Ordering::Relaxed);
+                self.config.awake_enabled = false;
                 self.set_status("已关闭保持唤醒", true);
             }
             Some(m) => {
@@ -309,6 +337,7 @@ impl CraftoolsApp {
                 self.awake_active.store(true, Ordering::Relaxed);
                 self.config.awake_mode = mode.as_str().to_string();
                 self.config.awake_minutes = duration;
+                self.config.awake_enabled = true;
                 self.settings.awake_mode = mode;
                 self.settings.awake_minutes = duration;
                 let text = format!(
@@ -1167,6 +1196,8 @@ impl CraftoolsApp {
             self.awake.set(AwakeMode::Off, None);
             self.set_status("已关闭保持唤醒", true);
             self.awake_active.store(false, Ordering::Relaxed);
+            self.config.awake_enabled = false;
+            let _ = self.persist_config();
         } else {
             let mode = if self.settings.awake_mode.is_on() {
                 self.settings.awake_mode
@@ -1178,6 +1209,7 @@ impl CraftoolsApp {
             self.settings.awake_minutes = minutes;
             self.config.awake_mode = mode.as_str().to_string();
             self.config.awake_minutes = minutes;
+            self.config.awake_enabled = true;
             let _ = self.persist_config();
             self.awake.set(mode, minutes);
             let text = format!(
@@ -1562,8 +1594,18 @@ impl eframe::App for CraftoolsApp {
         self.last_paint = Instant::now();
 
         let awake_status = self.awake.status();
-        self.awake_active
-            .store(awake_status.is_on(), Ordering::Relaxed);
+        let was_awake_on = self.awake_active.swap(awake_status.is_on(), Ordering::Relaxed);
+        if was_awake_on && !awake_status.is_on() && self.config.awake_enabled {
+            // 定时到达到期（或系统调用失败）由工作线程自动关闭：同步清除配置中的开启意图，
+            // 否则下次升级/重启会把已到期的保持唤醒重新恢复。
+            self.config.awake_enabled = false;
+            let _ = self.persist_config();
+            let text = "保持唤醒已自动关闭（空闲到期或系统拒绝）";
+            if !self.window_visible {
+                self.notify_tray("保持唤醒", text);
+            }
+            self.set_status(text, true);
+        }
         self.sync_awake_tray_state();
 
         // 失焦自动隐藏：直接查询 Win32 前台窗口，避免 winit 激活状态在外部
@@ -1654,6 +1696,16 @@ pub(crate) fn awake_duration_label(minutes: Option<u32>) -> String {
         None | Some(0) => "无限期".to_string(),
         Some(m) => crate::hotkeys::awake_minutes_label(m),
     }
+}
+
+/// 启动时是否恢复保持唤醒以及恢复用的模式/时长：只有配置标记开启且模式有效才恢复；
+/// 时长 `Some(0)` 与 `None` 统一表示无限期。
+pub(crate) fn restore_awake_plan(
+    enabled: bool,
+    mode: AwakeMode,
+    minutes: Option<u32>,
+) -> Option<(AwakeMode, Option<u32>)> {
+    (enabled && mode.is_on()).then(|| (mode, minutes.filter(|m| *m > 0)))
 }
 
 /// 解析从托盘选择时长时应使用的唤醒模式：优先配置中已开启的模式，其次设置页
@@ -1902,6 +1954,24 @@ mod tests {
         step_result_hover(&mut debounced, &mut pending, &mut since, None, 0.20);
         step_result_hover(&mut debounced, &mut pending, &mut since, None, 0.29);
         assert_eq!(debounced, None);
+    }
+
+    #[test]
+    fn saved_awake_state_is_restored_only_when_enabled_with_a_valid_mode() {
+        assert_eq!(
+            restore_awake_plan(true, AwakeMode::System, Some(120)),
+            Some((AwakeMode::System, Some(120)))
+        );
+        assert_eq!(
+            restore_awake_plan(true, AwakeMode::SystemAndDisplay, None),
+            Some((AwakeMode::SystemAndDisplay, None))
+        );
+        assert_eq!(
+            restore_awake_plan(true, AwakeMode::SystemAndDisplay, Some(0)),
+            Some((AwakeMode::SystemAndDisplay, None))
+        );
+        assert_eq!(restore_awake_plan(false, AwakeMode::System, Some(30)), None);
+        assert_eq!(restore_awake_plan(true, AwakeMode::Off, Some(30)), None);
     }
 
     #[test]
