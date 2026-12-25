@@ -159,20 +159,14 @@ pub fn update_note_content(
     Some(old)
 }
 
-/// 判断笔记正文或详细描述是否包含关键字（ASCII 忽略大小写，中文按子串匹配）。
+/// 判断笔记正文或详细描述是否匹配查询：空格分割多关键字 AND，支持字面量、
+/// 拼音（全拼/首字母）与模糊匹配，与启动器文件/应用搜索保持同一语义。
 pub fn note_matches(note: &Note, needle: &str) -> bool {
     let n = needle.trim();
     if n.is_empty() {
         return true;
     }
-    let contains = |hay: &str| {
-        if n.is_ascii() {
-            hay.to_ascii_lowercase().contains(&n.to_ascii_lowercase())
-        } else {
-            hay.to_lowercase().contains(&n.to_lowercase())
-        }
-    };
-    contains(&note.text) || contains(&note.description)
+    craftools_index::match_text_query(&[&note.text, &note.description], n).is_some()
 }
 
 /// 笔记展示用的补充文案：有详细描述时用描述，否则退回正文单行化。
@@ -353,5 +347,23 @@ mod tests {
         assert!(note_matches(&notes[0], "新内容"));
         assert!(note_matches(&notes[0], "第二行"));
         assert!(!note_matches(&notes[0], "原始内容"));
+    }
+
+    #[test]
+    fn note_matching_accepts_pinyin_multi_keyword_and_single_character_typos() {
+        let note = Note {
+            id: 1,
+            text: "年度报告：发布清单".into(),
+            created_at: 0,
+            pinned: false,
+            pin_explicit: true,
+            description: "Release report checklist".into(),
+        };
+        assert!(note_matches(&note, "ndbg"));
+        assert!(note_matches(&note, "niandubaogao"));
+        assert!(note_matches(&note, "报告 release"));
+        assert!(note_matches(&note, "release 报告"));
+        assert!(!note_matches(&note, "报告 missing"));
+        assert!(note_matches(&note, "reprot"), "single-character typo");
     }
 }

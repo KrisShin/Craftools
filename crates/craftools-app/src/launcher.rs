@@ -323,9 +323,23 @@ pub struct AppEntry {
 
 impl AppEntry {
     fn matches(&self, needle: &str) -> bool {
-        contains_case_insensitive(&self.name, needle)
-            || contains_case_insensitive(&self.keywords, needle)
+        matches_primary_and_aux(&self.name, &self.keywords, needle)
     }
+}
+
+/// 空格分割多关键字 AND 匹配：每个关键字可命中主名称（字面量/拼音/模糊）或
+/// 辅助字段（字面量/拼音，不做跨词模糊以免偶发子序列噪声）。
+fn matches_primary_and_aux(primary: &str, aux: &str, needle: &str) -> bool {
+    for token in needle.split_whitespace() {
+        if craftools_index::match_text(primary, token).is_some() {
+            continue;
+        }
+        if !aux.is_empty() && craftools_index::match_text_basic(aux, token).is_some() {
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 /// 扫描开始菜单快捷方式、Windows Store 执行别名与 AppsFolder 打包应用作为应用搜索源。
@@ -690,7 +704,6 @@ pub fn query_items(
         None
     };
     let needle = prefix_mode.map(|s| q[s.len()..].trim()).unwrap_or(q);
-    let needle_lower = needle.to_ascii_lowercase();
 
     // 快捷计算：表达式命中时在「全部 / 命令」中最先显示结果，Enter 复制。
     if prefix_mode.is_none()
@@ -723,9 +736,7 @@ pub fn query_items(
         || (prefix_mode.is_none() && matches!(category, Category::All | Category::Commands))
     {
         for spec in COMMANDS {
-            if needle.is_empty()
-                || contains_case_insensitive(spec.title, needle)
-                || contains_case_insensitive(spec.keywords, needle)
+            if needle.is_empty() || matches_primary_and_aux(spec.title, spec.keywords, needle)
             {
                 items.push(LauncherItem {
                     kind: ItemKind::Command,
@@ -788,10 +799,7 @@ pub fn query_items(
         || (prefix_mode.is_none() && matches!(category, Category::All | Category::Bookmarks))
     {
         for bm in bookmarks {
-            if needle.is_empty()
-                || contains_case_insensitive(&bm.name, needle)
-                || contains_case_insensitive(&bm.url, needle)
-            {
+            if needle.is_empty() || matches_primary_and_aux(&bm.name, &bm.url, needle) {
                 items.push(LauncherItem {
                     kind: ItemKind::Bookmark,
                     name: bm.name.clone(),
@@ -894,18 +902,9 @@ pub fn query_items(
         });
     }
 
-    // 先按动作类型分组（应用/命令优先），组内再按精确/前缀/包含匹配程度与具体类型排序。
+    // 先按动作类型分组（应用/命令优先），组内再按精确/前缀/子串/拼音/模糊匹配程度排序。
     items.sort_by_key(|it| {
-        let name = it.name.to_ascii_lowercase();
-        let rank = if name == needle_lower {
-            0
-        } else if name.starts_with(&needle_lower) {
-            1
-        } else if contains_case_insensitive(&name, &needle_lower) {
-            2
-        } else {
-            3
-        };
+        let rank = craftools_index::match_text_query(&[&it.name], needle).unwrap_or(7);
         let kind_order = match it.kind {
             ItemKind::Command => 0,
             ItemKind::App => 1,
@@ -1140,6 +1139,70 @@ mod tests {
         let items = query_items("app:", Category::All, None, &apps, &[], &notes, &p, 50);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, ItemKind::App);
+    }
+
+    #[test]
+    fn apps_commands_and_bookmarks_match_pinyin_and_space_separated_keywords() {
+        let p = Palette::dark();
+        let terminal_id = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+        let apps = vec![AppEntry {
+            name: "终端".into(),
+            path: PathBuf::from(format!("{AUMID_PREFIX}{terminal_id}")),
+            group: "Windows 应用".into(),
+            keywords: app_keywords_for_aumid(terminal_id),
+        }];
+        for query in ["zd", "zhongduan", "zhong duan", "terminal 终端"] {
+            let items = query_items(query, Category::Apps, None, &apps, &[], &[], &p, 50);
+            assert!(
+                items.iter().any(|i| i.name == "终端" && i.kind == ItemKind::App),
+                "query {query:?} should find 终端: {items:?}"
+            );
+        }
+        // 多关键字 AND：任一关键字不命中即不返回
+        assert!(query_items("zd pdf", Category::Apps, None, &apps, &[], &[], &p, 50).is_empty());
+
+        let cmd = query_items("sz", Category::Commands, None, &[], &[], &[], &p, 50);
+        assert!(
+            cmd.iter().any(|i| i.kind == ItemKind::Command && i.name == "打开设置"),
+            "pinyin initials should find command: {cmd:?}"
+        );
+        let cmd_typo = query_items("shezhi daka", Category::Commands, None, &[], &[], &[], &p, 50);
+        assert!(
+            cmd_typo.iter().any(|i| i.kind == ItemKind::Command && i.name == "打开设置"),
+            "multi-keyword pinyin should find command: {cmd_typo:?}"
+        );
+
+        let bookmarks = vec![Bookmark {
+            name: "哔哩哔哩".into(),
+            url: "https://www.bilibili.com".into(),
+        }];
+        let bm = query_items("bilibili 哔哩", Category::Bookmarks, None, &[], &bookmarks, &[], &p, 50);
+        assert_eq!(bm.len(), 1, "bookmark pinyin + keyword should match: {bm:?}");
+        assert_eq!(bm[0].name, "哔哩哔哩");
+    }
+
+    #[test]
+    fn fuzzy_matches_are_ranked_below_exact_and_literal_results() {
+        let p = Palette::dark();
+        let apps = vec![
+            AppEntry {
+                name: "report".into(),
+                path: PathBuf::from("C:/fake/report.exe"),
+                group: "测试".into(),
+                keywords: String::new(),
+            },
+            AppEntry {
+                name: "Windows PowerShell".into(),
+                path: PathBuf::from("C:/fake/pwsh.exe"),
+                group: "测试".into(),
+                keywords: String::new(),
+            },
+        ];
+        let exact = query_items("report", Category::Apps, None, &apps, &[], &[], &p, 50);
+        assert_eq!(exact[0].name, "report");
+        let fuzzy = query_items("pwsh", Category::Apps, None, &apps, &[], &[], &p, 50);
+        assert_eq!(fuzzy.len(), 1);
+        assert_eq!(fuzzy[0].name, "Windows PowerShell");
     }
 
     #[test]
