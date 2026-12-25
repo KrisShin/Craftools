@@ -202,10 +202,25 @@ impl CraftoolsApp {
             ime_commit_at: None,
         };
         app.sync_settings_buffers();
+        app.reconcile_autostart();
         if let Some(err) = app.engine_error.clone() {
             app.set_status(format!("索引引擎初始化失败: {err}"), false);
         }
         app
+    }
+
+    /// 启动时对账开机自启：MSIX 打包版每次把配置意图同步到系统启动任务（商店版只能由
+    /// StartupTask 托管）；非打包版只回读 Run 键的真实状态，改错了不擅自写回。
+    fn reconcile_autostart(&mut self) {
+        let actual = if craftools_core::autostart::packaged() {
+            craftools_core::autostart::sync(self.config.start_with_windows)
+        } else {
+            craftools_core::autostart::enabled()
+        };
+        if actual != self.config.start_with_windows {
+            self.config.start_with_windows = actual;
+            let _ = self.persist_config();
+        }
     }
 
     pub(crate) fn set_tray_control(&mut self, control: TrayControl) {
@@ -883,6 +898,12 @@ impl CraftoolsApp {
     }
 
     pub(crate) fn start_update_check(&mut self) {
+        // 商店版安装在 WindowsApps 下，替换 exe 的便携更新必然失败，更新统一交给商店。
+        if craftools_core::autostart::packaged() {
+            self.settings.update = UpdateUi::Idle;
+            self.set_status("Microsoft Store 版由商店自动更新", true);
+            return;
+        }
         self.settings.update = UpdateUi::Checking;
         let em = self.emitter.clone();
         std::thread::spawn(move || {

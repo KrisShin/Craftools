@@ -1,5 +1,6 @@
 //! craftools-core — 通用能力：路径、配置、日志、单实例、简单更新器、保持唤醒。
 
+pub mod autostart;
 pub mod awake;
 pub mod config;
 pub mod hotkeys;

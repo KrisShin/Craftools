@@ -16,4 +16,9 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_System_Power",
     "Win32_Storage_FileSystem",
+    # 开机自启：HKCU Run 键与 MSIX 包清单 StartupTask（autostart.rs）。
+    "Win32_System_Registry",
+    "Win32_System_Com",
+    "ApplicationModel",
+    "Foundation",
 ] }

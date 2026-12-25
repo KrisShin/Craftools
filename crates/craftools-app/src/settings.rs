@@ -564,6 +564,49 @@ fn ui_launcher_settings(
     save_bookmarks: &mut bool,
     explicit_save: &mut bool,
 ) {
+    let mut start_with_windows = app.config.start_with_windows;
+    settings_card(ui, p, |ui| {
+        ui.set_width(ui.available_width());
+        card_header(ui, &mut app.icons, Icon::Settings, "开机启动", p);
+        theme::centered_row(ui, 28.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            theme::glass_checkbox_with_icon(
+                ui,
+                &mut app.icons,
+                &mut start_with_windows,
+                "登录 Windows 时自动启动 Craftools（启动后静默驻留托盘）",
+                p,
+            );
+        });
+        ui.label(
+            egui::RichText::new(if craftools_core::autostart::packaged() {
+                "Microsoft Store 版使用系统启动任务，可在「设置 > 应用 > 启动」中查看。"
+            } else {
+                "写入当前用户的启动项（HKCU Run 键），无需管理员权限。"
+            })
+            .size(11.0)
+            .color(p.text_muted),
+        );
+    });
+    if start_with_windows != app.config.start_with_windows {
+        // 以系统实际状态回填开关：Windows 可能拒绝（任务管理器关闭、组策略）。
+        let desired = start_with_windows;
+        let actual = craftools_core::autostart::sync(desired);
+        app.config.start_with_windows = actual;
+        if app.persist_config() {
+            if actual {
+                app.set_status("已开启开机启动", true);
+            } else if desired {
+                app.set_status(
+                    "Windows 未能启用开机启动，请检查“设置 > 应用 > 启动”或组策略限制",
+                    false,
+                );
+            } else {
+                app.set_status("已关闭开机启动", true);
+            }
+        }
+    }
+    ui.add_space(12.0);
     let mut keep_last = app.config.keep_last_results;
     settings_card(ui, p, |ui| {
         ui.set_width(ui.available_width());
@@ -2012,6 +2055,14 @@ fn ui_about_settings(
             .color(p.text_muted),
         );
         ui.add_space(10.0);
+        if craftools_core::autostart::packaged() {
+            // 商店版 exe 在受保护的 WindowsApps 下，不能自我替换，更新由商店托管。
+            ui.label(
+                egui::RichText::new("Microsoft Store 版：更新由 Microsoft Store 自动提供")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+        } else {
         ui.horizontal_wrapped(|ui| match &app.settings.update {
             UpdateUi::Idle => {
                 if theme::accent_button(ui, &mut app.icons, Icon::Refresh, "检查更新", p, true)
@@ -2064,6 +2115,7 @@ fn ui_about_settings(
                 ui.colored_label(p.danger, format!("更新失败: {e}"));
             }
         });
+        }
         if let UpdateUi::Available(info) = &app.settings.update {
             if !info.notes.trim().is_empty() {
                 let notes: String = info.notes.chars().take(600).collect();

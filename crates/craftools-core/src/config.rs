@@ -91,6 +91,10 @@ pub struct AppConfig {
     /// 托盘右键菜单额外显示的可选功能 id（搜索/截图/保持唤醒/设置/退出始终固定显示；默认不添加）
     #[serde(default)]
     pub tray_menu_items: Vec<String>,
+    /// 登录 Windows 时自动启动 Craftools（默认关闭，由用户在设置页开启）。
+    /// 实际生效通道：MSIX 打包版用包清单 StartupTask，其余用 HKCU Run 键。
+    #[serde(default)]
+    pub start_with_windows: bool,
     /// 可自定义全局热键
     #[serde(default)]
     pub hotkeys: crate::hotkeys::HotkeyConfig,
@@ -187,6 +191,7 @@ impl Default for AppConfig {
             keep_last_results: default_keep_last_results(),
             tray_click_action: default_tray_click_action(),
             tray_menu_items: Vec::new(),
+            start_with_windows: false,
             hotkeys: crate::hotkeys::HotkeyConfig::default(),
         }
     }
@@ -303,6 +308,23 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(!back.keep_last_results);
+    }
+
+    #[test]
+    fn legacy_config_without_start_with_windows_defaults_to_off() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(!cfg.start_with_windows);
+    }
+
+    #[test]
+    fn start_with_windows_can_be_enabled_and_round_trips() {
+        let cfg = AppConfig {
+            start_with_windows: true,
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(back.start_with_windows);
     }
 
     #[test]
