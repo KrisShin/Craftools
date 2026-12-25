@@ -1,6 +1,6 @@
 # 文件互传（LocalSend / AirDrop）接入详细设计（定稿）
 
-> 状态：**设计定稿，尚未实现**（2026-12-26 定稿）。已确认的产品决策：**不接入原生 AirDrop，采用 LocalSend v2.2 兼容互传 + 内置网页互传（零安装）两条路径**。本文只描述目标方案与取舍，不代表当前版本能力；实现落地并验证后再并入 `ARCHITECTURE.md` / `PRD.md` / `README.md` 的「当前实现」口径。
+> 状态：**设计定稿；M1 能力层（`crates/craftools-drop`）已实现并通过离线测试，尚未接入界面/配置、尚未真机验证**（2026-12-26 定稿，2026-12-26 完成 M1）。已确认的产品决策：**不接入原生 AirDrop，采用 LocalSend v2.2 兼容互传 + 内置网页互传（零安装）两条路径**。M1 实际 API 与界面接入交接见 [`DROP_HANDOFF.md`](DROP_HANDOFF.md)；M2/M3 完成并验证后再并入 `ARCHITECTURE.md` / `PRD.md` / `README.md` 的「当前实现」口径。
 
 ## 1. 背景与目标
 
@@ -113,6 +113,8 @@ impl DropService {
 }
 pub fn probe_port_available(port: u16) -> bool;         // TCP/UDP 53317 占用探测，用于设置页提示
 ```
+
+> M1 实际实现与草案的差异（`DropOptions.bind_addr`、`TransferProgress.file_name`、`OutgoingFinished.skipped_files`、`DropService::register_peer`、整单接受限制等）以 [`DROP_HANDOFF.md`](DROP_HANDOFF.md) §3/§5 与 `crates/craftools-drop/src/lib.rs` 为准。
 
 - `craftools-app` 新增 `AppEvent::Drop(DropEvent)` 或定时轮询 `snapshot()` 并把结果映射到现有界面；具体承载页面（设置页内分组 / 独立窗口 / 托盘菜单）在 `feat/d2d-ui` 合并后统一确定。
 
