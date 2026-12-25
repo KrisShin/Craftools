@@ -1,14 +1,15 @@
-//! Craftools 原生前端基础层（阶段 1）：Direct2D / DirectComposition / DirectWrite 设备与窗口、
-//! Liquid Glass 主题材质、图标位图缓存与 WIC 离屏出图。
+//! Craftools 原生前端层：Direct2D / DirectComposition / DirectWrite 设备与窗口、
+//! Liquid Glass 主题材质、统一的图标登记表与位图缓存、即时模式控件与文本编辑器、
+//! 以及从 egui 迁移出来的识别结果（大爆炸分词）窗口。
 //!
 //! 设计取舍：
-//! - 只依赖 `windows` 0.58（启用 Direct2D/DirectWrite/D3D11/DXGI/DComp/WIC/HiDpi 特性）、
+//! - 只依赖 `windows` 0.58（启用 Direct2D/DirectWrite/D3D11/DXGI/DComp/WIC/HiDpi/Shell 特性）、
 //!   `craftools-icons` 与工作区已有的 `png`，不引入第三方 UI 框架或渲染库。
 //! - 颜色统一使用预乘字节 `Color`（与现有 egui 主题参数同口径），向 D2D 笔刷转换时才还原为
 //!   直通 alpha；这样 `glass.rs`/`theme.rs` 的材质数值可以逐值移植，便于与 egui 金样对比。
-//! - 设备在进程内共享，每个窗口独立持有交换链与 DComp visual；离屏出图走 WIC + D2D 软件目标，
-//!   不创建窗口、不依赖桌面会话，供快照测试与 `--render` 替代方案使用。
-//! - 窗口层只负责生命周期、DPI、DWM 亚克力与绘制调度，控件/文本编辑留在后续阶段实现。
+//! - 设备在每个 UI 线程共享（窗口线程与离屏测试各自创建），每个窗口独立持有交换链与 DComp visual；
+//!   离屏出图走 WIC + D2D 软件目标，不创建窗口、不依赖桌面会话，供快照测试与官网截图替代方案使用。
+//! - 窗口层负责生命周期、DPI、DWM 亚克力与输入事件队列；控件、文本编辑与具体页面按阶段迁移。
 //!
 //! 公共绘制函数直接封装 D2D/DirectWrite 的 `unsafe` 调用，安全性注释统一写在模块级：调用方
 //! 只需保证传入的 `ID2D1RenderTarget` 处于 `BeginDraw`/`EndDraw` 之间且与线程亲和（窗口与离屏
@@ -31,6 +32,7 @@ pub mod icon;
 pub mod input;
 pub mod material;
 pub mod palette;
+pub mod recognize;
 pub mod snapshot;
 pub mod tokens;
 pub mod ui;
@@ -44,6 +46,9 @@ pub use icon::IconCache;
 pub use input::{CursorKind, FrameInput, InputEvent, Modifiers, PointerButton};
 pub use material::{GlassSystem, Material, MaterialSpec, ShadowSpec};
 pub use palette::{Palette, ThemeMode};
+pub use recognize::{
+    draw_recognize_window, run_window, ExplodeToken, RecognizeConfig, RecognizeKind, RecognizeState,
+};
 pub use ui::{Rect, Response, TextAlign, Ui, UiState, WidgetId};
 pub use widgets::{flow_layout, BadgeTone, ButtonStyle};
 pub use window::{WindowHandler, WindowHost, WindowOptions};

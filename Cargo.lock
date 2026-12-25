@@ -398,6 +398,7 @@ dependencies = [
  "craftools-index",
  "craftools-packs",
  "craftools-record",
+ "craftools-ui",
  "eframe",
  "egui",
  "image",

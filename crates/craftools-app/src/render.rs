@@ -769,7 +769,7 @@ fn make_mock_app(
         preview_window: Arc::new(Mutex::new(crate::preview::PreviewWindowState::new())),
         preview_window_visible: false,
         preview_window_pos: None,
-        recognize_window: Arc::new(Mutex::new(None)),
+        recognize_window: None,
         status_msg: None,
         window_visible: true,
         window_focused: true,

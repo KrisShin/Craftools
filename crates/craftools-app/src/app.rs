@@ -17,7 +17,7 @@ use crate::hotkeys::{AppEvent, Emitter, TrayAwakeState, TrayControl};
 use crate::icons::IconCache;
 use crate::launcher::{self, AppEntry, Category, CommandId, LauncherItem, NoteAction};
 use crate::notes::{self, Note};
-use crate::ocr_result::{RecognizeKind, RecognizeWindowState};
+use crate::ocr_result::{RecognizeKind, RecognizeWindowHandle};
 use crate::preview::{PreviewState, PreviewWindowState};
 use crate::record_ui::{self, RecordingUi};
 use crate::settings::{SettingsState, SettingsTab, UpdateUi};
@@ -67,8 +67,8 @@ pub struct CraftoolsApp {
     pub(crate) preview_window_visible: bool,
     /// 用户拖拽后的预览窗口逻辑坐标；关闭后仍保留，下次打开沿用，窗口随用户独立摆放。
     pub(crate) preview_window_pos: Option<egui::Pos2>,
-    /// 截图 OCR / 二维码识别的独立结果窗口状态（None 时销毁子视口）。
-    pub(crate) recognize_window: Arc<Mutex<Option<RecognizeWindowState>>>,
+    /// 截图 OCR / 二维码识别的独立原生结果窗口句柄（None 表示当前未打开）。
+    pub(crate) recognize_window: Option<RecognizeWindowHandle>,
 
     pub(crate) status_msg: Option<StatusMsg>,
 
@@ -178,7 +178,7 @@ impl CraftoolsApp {
             preview_window: Arc::new(Mutex::new(PreviewWindowState::new())),
             preview_window_visible: false,
             preview_window_pos: None,
-            recognize_window: Arc::new(Mutex::new(None)),
+            recognize_window: None,
             status_msg: None,
             window_visible: start_in_settings,
             window_focused: false,
@@ -420,19 +420,29 @@ impl CraftoolsApp {
     }
 
     /// 打开识别结果窗口（文字识别的“大爆炸”文本域 / 二维码内容）。
+    ///
+    /// 原生窗口在独立线程运行；若已有旧窗口先关闭再打开新窗口，保证同一时间只有一个结果窗口。
     fn open_recognize_window(
         &mut self,
-        ctx: &egui::Context,
         kind: RecognizeKind,
         engine: Option<String>,
         text: String,
     ) {
-        let state =
-            RecognizeWindowState::new(kind, engine, text, self.palette.clone());
-        *self.recognize_window.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
-        // 主窗口通常隐藏在托盘：投递 WM_PAINT 唤醒 eframe，确保子视口本帧被创建。
-        winutil::wake_main_window();
-        ctx.request_repaint();
+        if let Some(mut old) = self.recognize_window.take() {
+            old.close();
+        }
+        let ui_theme = match self.theme {
+            ThemeMode::Dark => craftools_ui::ThemeMode::Dark,
+            ThemeMode::Light => craftools_ui::ThemeMode::Light,
+        };
+        let config = craftools_ui::recognize::RecognizeConfig {
+            kind,
+            engine,
+            text,
+            palette: craftools_ui::Palette::for_mode(ui_theme).with_liquid(self.glass_supported),
+            backdrop: self.glass_supported,
+        };
+        self.recognize_window = Some(RecognizeWindowHandle::spawn(config));
     }
     pub(crate) fn set_status(&mut self, text: impl Into<String>, ok: bool) {
         let text = text.into();
@@ -1063,14 +1073,13 @@ impl CraftoolsApp {
                 CaptureAction::Record(rect) => self.begin_recording_countdown(rect),
                 CaptureAction::TextRecognized { text, engine } => {
                     self.open_recognize_window(
-                        ctx,
                         RecognizeKind::Text,
                         Some(engine),
                         text,
                     );
                 }
                 CaptureAction::QrDecoded { text } => {
-                    self.open_recognize_window(ctx, RecognizeKind::Qr, None, text);
+                    self.open_recognize_window(RecognizeKind::Qr, None, text);
                 }
                 CaptureAction::Notice { ok, text, reveal } => {
                     if !self.window_visible {
@@ -1089,6 +1098,9 @@ impl CraftoolsApp {
             AppEvent::CheckUpdate => self.start_update_check(),
             AppEvent::Quit => {
                 self.closing = true;
+                if let Some(mut w) = self.recognize_window.take() {
+                    w.close();
+                }
                 self.awake.set(AwakeMode::Off, None);
                 self.recording_ui.take();
                 if let Some(rec) = self.recorder.take() {

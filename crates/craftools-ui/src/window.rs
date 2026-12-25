@@ -40,17 +40,18 @@ use windows::Win32::UI::Input::Ime::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetSystemMetrics, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW,
-    CS_VREDRAW, DLGC_WANTALLKEYS, DLGC_WANTARROWS, DLGC_WANTCHARS, GWLP_USERDATA, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETDLGCODE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    GetWindowRect, GetSystemMetrics, LoadCursorW, LoadIconW, PeekMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, DLGC_WANTALLKEYS, DLGC_WANTARROWS,
+    DLGC_WANTCHARS, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETDLGCODE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETFOCUS,
-    WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUIT,
+    WM_SETFOCUS,
+    WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
@@ -88,6 +89,11 @@ pub struct WindowOptions {
     pub resizable: bool,
     /// 顶部可拖拽标题带高度（DIP）；0 关闭。
     pub drag_band: f32,
+    /// 标题带右侧不参与拖动（留给关闭/操作按钮）的宽度（DIP）。
+    pub drag_exclude_right: f32,
+    /// 窗口最小逻辑宽度/高度（DIP）；0 表示不限制。
+    pub min_width: f32,
+    pub min_height: f32,
 }
 
 impl Default for WindowOptions {
@@ -106,6 +112,9 @@ impl Default for WindowOptions {
             tool_window: false,
             resizable: false,
             drag_band: 48.0,
+            drag_exclude_right: 0.0,
+            min_width: 0.0,
+            min_height: 0.0,
         }
     }
 }
@@ -127,6 +136,10 @@ pub trait WindowHandler {
     fn cursor(&self) -> CursorKind {
         CursorKind::Arrow
     }
+    /// 返回 true 时宿主消息循环结束并销毁窗口（用于界面内关闭按钮/Esc）。
+    fn should_close(&self) -> bool {
+        false
+    }
 }
 
 /// 通过裸指针访问窗口状态：窗口对象仅在 UI 线程创建与使用，`wnd_proc` 也经由
@@ -144,6 +157,9 @@ struct WindowInner {
     width_dip: f32,
     height_dip: f32,
     drag_band: f32,
+    drag_exclude_right: f32,
+    min_width: f32,
+    min_height: f32,
     resizable: bool,
     destroyed: bool,
     dwm: DwmState,
@@ -316,6 +332,16 @@ impl WindowHost {
             )
         }
         .context("CreateWindowExW 失败")?;
+        // 进程 exe 若内嵌应用图标（资源 ID 1），同步到标题栏与任务栏；测试/示例无资源时忽略。
+        if let Ok(icon) = unsafe {
+            let res_id = PCWSTR(std::ptr::without_provenance::<u16>(1));
+            LoadIconW(windows::Win32::Foundation::HINSTANCE(hinst.0), res_id)
+        } {
+            unsafe {
+                SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(icon.0 as isize));
+                SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(icon.0 as isize));
+            }
+        }
         let dpi = {
             let d = unsafe { GetDpiForWindow(hwnd) };
             if d == 0 { (sys_scale * 96.0).round() as u32 } else { d }
@@ -343,6 +369,9 @@ impl WindowHost {
             width_dip,
             height_dip,
             drag_band: options.drag_band,
+            drag_exclude_right: options.drag_exclude_right.max(0.0),
+            min_width: options.min_width.max(0.0),
+            min_height: options.min_height.max(0.0),
             resizable: options.resizable,
             destroyed: false,
             dwm,
@@ -464,6 +493,11 @@ impl WindowHost {
         }
     }
 
+    /// 界面是否已请求关闭（关闭按钮/Esc）；消息循环据此结束并销毁窗口。
+    pub fn should_close(&self) -> bool {
+        unsafe { inner_ref(self.inner) }.handler.should_close()
+    }
+
     /// 立即绘制并提交一帧。
     pub fn render_now(&self) -> Result<()> {
         unsafe { inner_ref(self.inner) }.render_frame()
@@ -566,6 +600,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 LRESULT(0)
             }
+            WM_NCCALCSIZE => {
+                // `WS_POPUP | WS_THICKFRAME` 默认仍会保留约 7px 系统边框，导致客户区比窗口小一圈：
+                // DComp 画面铺满整个窗口，而鼠标坐标以客户区原点为准会整体偏移、IME 光标也错位。
+                // 返回 0 且不改 rgrc[0] 即把整个窗口矩形作为客户区，同时保留 WS_THICKFRAME 的
+                // 缩放边框命中（WM_NCHITTEST 自行返回 HTLEFT/HTTOP 等）。
+                if wp.0 != 0 {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+            }
             WM_NCHITTEST => {
                 let mut pt = POINT {
                     x: (lp.0 & 0xFFFF) as i16 as i32,
@@ -596,10 +641,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         return LRESULT(hit as isize);
                     }
                 }
-                if inner.drag_band > 0.0 && y < inner.drag_band {
+                if inner.drag_band > 0.0
+                    && y < inner.drag_band
+                    && x < w_dip - inner.drag_exclude_right
+                {
                     return LRESULT(HTCAPTION as isize);
                 }
                 LRESULT(HTCLIENT as isize)
+            }
+            WM_GETMINMAXINFO => {
+                if lp.0 != 0 {
+                    // 先让系统补齐默认最大化尺寸/位置，再覆盖最小跟踪尺寸。
+                    DefWindowProcW(hwnd, msg, wp, lp);
+                    let mmi = &mut *(lp.0 as *mut MINMAXINFO);
+                    if inner.min_width > 0.0 {
+                        mmi.ptMinTrackSize.x = (inner.min_width * inner.scale).round().max(1.0) as i32;
+                    }
+                    if inner.min_height > 0.0 {
+                        mmi.ptMinTrackSize.y = (inner.min_height * inner.scale).round().max(1.0) as i32;
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_GETDLGCODE => LRESULT((DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_WANTARROWS) as isize),
             WM_SETFOCUS => {

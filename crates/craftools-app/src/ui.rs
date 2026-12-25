@@ -57,8 +57,6 @@ pub(crate) fn render_ui(app: &mut CraftoolsApp, ctx: &egui::Context) {
 
     // 预览使用独立原生窗口：放在主界面渲染之后声明子视口，避免与启动器面板争抢宽度。
     render_preview_window(app, ctx, &p);
-    // 截图 OCR / 二维码识别结果同样使用独立视口，主窗口隐藏时也能展示。
-    crate::ocr_result::render_window(app, ctx, &p);
 }
 
 /// 顶栏：独立悬浮的次级玻璃条，品牌标识使用强调色玻璃，右侧为统一玻璃图标按钮。

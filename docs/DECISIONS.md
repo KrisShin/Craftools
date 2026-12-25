@@ -363,7 +363,8 @@
 - **方案（OCR 文本清理）**：`ocr::recognize` 按 `OcrResult::Lines()` 逐行读取并保留换行（需 `Foundation_Collections` feature），`tidy_ocr_text` 去掉与中文/全角标点相邻的 OCR 分隔空格，保留英文单词间空格；超大选区按 `OcrEngine::MaxImageDimension` 动态降采样。
 - **方案（结果窗口）**：`CaptureAction::TextRecognized` / `QrDecoded` 把结果交给主程序新增的独立 egui 视口（`ocr_result.rs`）：上半部为可编辑多行文本域，下半部为“大爆炸”词块（中文常见词/双字切分、ASCII 单词与 URL 整体成块、标点单列），支持点击、Shift+点击连选、Ctrl+点击加选、按住拖动连选，复制全文/复制选中按原文间隙恢复英文空格与换行；二维码内容支持打开 http/https 链接。结果窗口使用标准可激活窗口以支持文本编辑与 IME。
 - **方案（二维码）**：`craftools-capture::qr` 使用纯 Rust `rqrr` 0.11（默认关闭 image feature，MIT/Apache-2.0/ISC，约 38 KB 源码；依赖 g2p、lru）解码选区 BGRA 灰度图，依次尝试正常、反色与 ≤480px 时 2× 最近邻放大；未找到时保持浮层并提示。替代方案 WinRT BarcodeScanner 依赖扫码硬件，不适用桌面截图。
-- **验证**：`cargo test -p craftools-capture`（92 通过，7 ignored；含 tidy_ocr_text 中文去空格/英文保留、二维码夹具正常/反色解码与无码返回 None）、`cargo test -p craftools-app ocr_result`（分词与选中文本拼接）、`cargo test --workspace`、`cargo clippy -p craftools-capture -p craftools-app --all-targets` 无新增告警；尚未人工验证真机截图 OCR 结果窗口的交互手感与二维码实拍识别。
+- **迁移（D2D 前端阶段 3）**：结果窗口已从 egui 子视口迁移为 `craftools-ui::recognize` 的原生 D2D/DComp 独立窗口（标题栏可拖动、最小 420×340、置顶、支持编辑/IME/大爆炸词块与滚动），分词与选中拼接算法迁至 `craftools-ui/src/recognize.rs`，应用侧 `ocr_result.rs` 只保留窗口线程生命周期管理；交互与行为与原 egui 版一致，主窗口隐藏在托盘时仍可独立显示。
+- **验证**：`cargo test -p craftools-capture`（92 通过，7 ignored；含 tidy_ocr_text 中文去空格/英文保留、二维码夹具正常/反色解码与无码返回 None）、`cargo test -p craftools-app ocr_result`（分词与选中文本拼接）、`cargo test --workspace`、`cargo clippy -p craftools-capture -p craftools-app --all-targets` 无新增告警；尚未人工验证真机截图 OCR 结果窗口的交互手感与二维码实拍识别。迁移后由 `craftools-ui` 的分词/选中/离屏交互测试覆盖，测试命令见阶段 3 验证记录。
 
 ## ADR-052 组件包 PP-OCRv6 ONNX 推理接入并替代系统 OCR 默认路径
 
