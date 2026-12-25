@@ -49,6 +49,9 @@ pub(crate) fn render(app: &mut CraftoolsApp, ctx: &egui::Context, _frame: &mut e
         });
 
     ui_toast(app, ctx, &p);
+
+    // 预览使用独立原生窗口：放在主界面渲染之后声明子视口，避免与启动器面板争抢宽度。
+    render_preview_window(app, ctx, &p);
 }
 
 /// 顶栏：独立悬浮的次级玻璃条，品牌标识使用强调色玻璃，右侧为统一玻璃图标按钮。
@@ -466,33 +469,7 @@ fn ui_launcher(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p
                 return;
             }
 
-            let selected_item = app.items.get(app.selected).cloned();
-            let show_preview = app.preview_open
-                && selected_item.as_ref().is_some_and(|i| i.previewable);
-            if show_preview {
-                if let Some(item) = &selected_item {
-                    app.preview
-                        .sync(ctx, &item.path, item.is_dir, item.size, item.modified);
-                }
-                let full = ui.available_size();
-                let preview_w = (full.x * 0.38).clamp(250.0, 420.0);
-                ui.horizontal(|ui| {
-                    let left_w = (ui.available_width() - preview_w - 10.0).max(220.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(left_w, full.y),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| ui_results(app, ui, ctx, p),
-                    );
-                    ui.add_space(2.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), full.y),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| ui_preview_card(app, ui, selected_item.as_ref(), p),
-                    );
-                });
-            } else {
-                ui_results(app, ui, ctx, p);
-            }
+            ui_results(app, ui, ctx, p);
         },
     );
 }
@@ -878,6 +855,24 @@ fn ui_empty_state(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context
     });
 }
 
+/// 计算键盘选中行在滚动内容坐标系中的矩形。
+/// `ScrollArea::show_rows` 只渲染可见范围内的行，选中项滚出视口后不能在行循环里找到它，
+/// 因此必须按行号与渲染起始行独立推算目标位置，才能让列表跟随键盘选择滚动。
+fn result_scroll_target_rect(
+    selected: usize,
+    range_start: usize,
+    content: egui::Rect,
+    row_h: f32,
+    spacing_y: f32,
+) -> egui::Rect {
+    let row_stride = row_h + spacing_y;
+    let y = content.min.y + (selected as f32 - range_start as f32) * row_stride;
+    egui::Rect::from_min_size(
+        egui::pos2(content.min.x, y),
+        egui::vec2(content.width(), row_h),
+    )
+}
+
 fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
     if app.items.is_empty() {
         ui.vertical_centered(|ui| {
@@ -959,9 +954,8 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
     let total = app.items.len();
     let mut clicked: Option<usize> = None;
     let mut double_clicked: Option<usize> = None;
-    let mut scroll_to: Option<egui::Rect> = None;
     let mut action: Option<(usize, &'static str)> = None;
-    let selected_idx = app.selected;
+    let selected_idx = app.selected.min(total.saturating_sub(1));
     let scroll_flag = app.scroll_to_selected;
     // ScrollArea 会消费并清零 smooth_scroll_delta，进入前先记录本帧是否存在滚动输入，
     // 结束后据此请求下一帧继续消费 egui 的指数平滑余量，滚动才连贯跟手。
@@ -971,6 +965,18 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
         .id_salt("craftools_results_scroll")
         .auto_shrink([false, false])
         .show_rows(ui, row_h, total, |ui, range| {
+            if scroll_flag {
+                // 在 ScrollArea 内部设置滚动目标才会被本帧的 ScrollArea::end 消费；
+                // 此前放在 show_rows 之后设置时目标无人接收，选中项滚出可见范围后列表不会跟随。
+                let target = result_scroll_target_rect(
+                    selected_idx,
+                    range.start,
+                    ui.max_rect(),
+                    row_h,
+                    ui.spacing().item_spacing.y,
+                );
+                ui.scroll_to_rect(target, None);
+            }
             for i in range {
                 let Some(item) = app.items.get(i).cloned() else {
                     continue;
@@ -978,9 +984,6 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                 let w = ui.available_width();
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::click());
-                if i == selected_idx && scroll_flag {
-                    scroll_to = Some(rect);
-                }
                 let selected = i == selected_idx;
                 // 悬停即时命中（不再防抖延迟）：行尾按钮始终参与布局且整行矩形包含判断，
                 // 不存在子控件抢 hover 导致的闪烁；颜色用 80ms 平滑过渡，跟手且丝滑。
@@ -1157,8 +1160,7 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
         ctx.request_repaint();
     }
 
-    if let Some(rect) = scroll_to {
-        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+    if scroll_flag {
         app.scroll_to_selected = false;
     }
     if let Some((i, act)) = action {
@@ -1207,66 +1209,360 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
     }
 }
 
-fn ui_preview_card(
-    app: &mut CraftoolsApp,
-    ui: &mut egui::Ui,
-    item: Option<&crate::launcher::LauncherItem>,
-    p: &Palette,
-) {
-    theme::glass_card(
-        ui,
-        p,
-        Material::Floating,
-        tokens::RADIUS_PANEL as f32,
-        Margin::symmetric(12, 10),
-        |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(ui.available_height());
-            theme::centered_row(ui, 28.0, |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if let Some(it) = item {
-                    let ictx = ui.ctx().clone();
-                    let (chip, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::empty());
-                    let tile_spec = p.glass.control_active.clone();
-                    glass::paint_glass(ui.painter(), chip, 7.0, &tile_spec);
-                    let icon_rect =
-                        egui::Rect::from_center_size(chip.center(), egui::vec2(14.0, 14.0));
-                    app.icons
-                        .image_tinted(&ictx, it.icon, 14.0, it.tint)
-                        .paint_at(ui, icon_rect);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&it.name).strong().color(p.text))
-                            .truncate(),
-                    );
-                } else {
-                    ui.label(egui::RichText::new("预览").strong().color(p.text));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::icon_button(ui, &mut app.icons, Icon::Close, 12.0, p, "关闭预览（Tab）")
-                        .clicked()
-                    {
-                        app.preview_open = false;
-                    }
+fn preview_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("craftools_preview_window")
+}
+
+/// 独立预览窗口的初始尺寸与位置（全部为 egui 逻辑点）：
+/// 优先摆在启动器右侧/左侧的显示器剩余空间里，并随剩余宽度放大；两侧都放不下时
+/// 取较宽的 460 点窗口贴工作区右缘，仍明显大于原先内嵌的约 326 点面板。
+pub(crate) fn preview_window_layout(
+    main: egui::Rect,
+    work: egui::Rect,
+) -> (egui::Pos2, egui::Vec2) {
+    let gap = 12.0;
+    let margin = 14.0;
+    let target_w = (work.width() * 0.42).clamp(520.0, 820.0);
+    let target_h = (work.height() - 120.0).clamp(420.0, 760.0);
+    let min_side = 400.0;
+    let right_space = work.max.x - (main.max.x + gap + margin);
+    let left_space = main.min.x - (work.min.x + gap + margin);
+    let (width, x) = if right_space >= min_side {
+        (target_w.min(right_space), main.max.x + gap)
+    } else if left_space >= min_side {
+        let w = target_w.min(left_space);
+        (w, main.min.x - gap - w)
+    } else {
+        let w = target_w.min(460.0).min(work.width() - margin * 2.0);
+        (w, (work.max.x - margin - w).max(work.min.x + margin))
+    };
+    let height = target_h.min(work.height() - margin * 2.0).max(280.0);
+    let min_y = work.min.y + margin;
+    let max_y = (work.max.y - height - margin).max(min_y);
+    let y = main.min.y.clamp(min_y, max_y);
+    (egui::pos2(x, y), egui::vec2(width, height))
+}
+
+fn preview_window_rects(ctx: &egui::Context, ppp: f32) -> (egui::Rect, egui::Rect) {
+    let fallback_monitor = egui::vec2(1920.0, 1080.0);
+    match winutil::main_and_work_area_rects() {
+        Some(((ml, mt, mr, mb), (wl, wt, wr, wb))) => (
+            egui::Rect::from_min_max(
+                egui::pos2(ml as f32 / ppp, mt as f32 / ppp),
+                egui::pos2(mr as f32 / ppp, mb as f32 / ppp),
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(wl as f32 / ppp, wt as f32 / ppp),
+                egui::pos2(wr as f32 / ppp, wb as f32 / ppp),
+            ),
+        ),
+        None => {
+            let outer = ctx
+                .input(|i| i.viewport().outer_rect)
+                .unwrap_or_else(|| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(860.0, 580.0),
+                    )
                 });
-            });
-            ui.add_space(6.0);
-            hairline(ui, p);
-            ui.add_space(4.0);
-            let open_req = crate::preview::show(
-                ui,
-                &app.preview,
-                item.map(|i| i.path.as_path()),
-                &mut app.icons,
-                p,
-            );
-            if let Some(path) = open_req {
-                match winutil::shell_open(&path) {
-                    Ok(()) => app.set_status(format!("已打开: {}", path.display()), true),
-                    Err(e) => app.set_status(format!("打开失败: {e:#}"), false),
-                }
+            (
+                outer,
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), fallback_monitor),
+            )
+        }
+    }
+}
+
+fn preview_window_builder(
+    size: egui::Vec2,
+    position: Option<egui::Pos2>,
+) -> egui::ViewportBuilder {
+    let mut builder = egui::ViewportBuilder::default()
+        .with_title(crate::winutil::PREVIEW_WINDOW_TITLE)
+        .with_inner_size(size)
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_active(false)
+        .with_visible(true);
+    // 位置只在首次创建时下发：用户拖动后不再每帧重置，窗口可独立摆放。
+    if let Some(pos) = position {
+        builder = builder.with_position(pos);
+    }
+    builder
+}
+
+/// 把保存的手工拖放位置限制在工作区内，避免显示器变化后窗口落在屏幕外。
+fn clamp_preview_window_pos(
+    pos: egui::Pos2,
+    size: egui::Vec2,
+    work: egui::Rect,
+) -> egui::Pos2 {
+    let margin = 8.0;
+    let min_x = work.min.x + margin;
+    let max_x = (work.max.x - size.x - margin).max(min_x);
+    let min_y = work.min.y + margin;
+    let max_y = (work.max.y - size.y - margin).max(min_y);
+    egui::pos2(pos.x.clamp(min_x, max_x), pos.y.clamp(min_y, max_y))
+}
+
+/// 主窗口每帧同步预览快照并声明独立预览视口；不需要预览时不声明，eframe 会自动销毁子窗口。
+fn render_preview_window(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
+    let shared = app.preview_window.clone();
+    let (close_req, open_req) = {
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut sh.action_close), sh.action_open.take())
+    };
+    if close_req {
+        app.preview_open = false;
+    }
+    if let Some(action) = open_req {
+        let res = match &action {
+            crate::preview::PreviewOpenAction::Path(path) => winutil::shell_open(path),
+            crate::preview::PreviewOpenAction::Url(url) => winutil::open_url(url),
+        };
+        match res {
+            Ok(()) => app.set_status(format!("已打开: {}", action.describe()), true),
+            Err(e) => app.set_status(format!("打开失败: {e:#}"), false),
+        }
+    }
+
+    let ppp = ctx.pixels_per_point().max(0.1);
+    let selected = app.items.get(app.selected).filter(|i| i.previewable).cloned();
+    let show = app.view == View::Launcher
+        && app.window_visible
+        && app.preview_open
+        && app.note_inline_editor.is_none()
+        && selected.is_some();
+    let Some(item) = selected.filter(|_| show) else {
+        if app.preview_window_visible {
+            app.preview_window_visible = false;
+            if let Some((left, top, _, _)) = winutil::preview_window_rect_physical() {
+                app.preview_window_pos =
+                    Some(egui::pos2(left as f32 / ppp, top as f32 / ppp));
             }
-        },
+        }
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.path = None;
+        return;
+    };
+
+    let first_show = !app.preview_window_visible;
+    app.preview_window_visible = true;
+    app.preview
+        .sync(ctx, &item.path, item.is_dir, item.size, item.modified);
+    {
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.kind = app.preview.kind.clone();
+        sh.item_name = item.name.clone();
+        sh.item_icon = item.icon;
+        sh.item_tint = item.tint;
+        sh.path = Some(item.path.clone());
+        sh.palette = Some(p.clone());
+        sh.alpha = app.window_alpha.clamp(0.0, 1.0);
+    }
+
+    let id = preview_viewport_id();
+    let (main_rect, work_rect) = preview_window_rects(ctx, ppp);
+    let (default_pos, size) = preview_window_layout(main_rect, work_rect);
+    let position = if first_show {
+        Some(match app.preview_window_pos {
+            Some(saved) => clamp_preview_window_pos(saved, size, work_rect),
+            None => default_pos,
+        })
+    } else {
+        None
+    };
+    let builder = preview_window_builder(size, position);
+    let dark = app.theme == crate::theme::ThemeMode::Dark;
+    // 子窗口由 eframe 在父帧结束后创建；首次找到 HWND 后立即加上不抢焦点样式与圆角区域。
+    if !winutil::configure_preview_window(dark) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    ctx.show_viewport_deferred(id, builder, move |pctx, class| {
+        preview_window_ui(pctx, class, &shared);
+    });
+    // 选中项或主题变化后驱动子视口重绘（共享 GL 上下文，预览纹理可直接复用）。
+    ctx.request_repaint_of(id);
+}
+
+fn preview_window_contents(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    p: &Palette,
+    sh: &mut crate::preview::PreviewWindowState,
+) {
+    ui.set_min_width(ui.available_width());
+    ui.set_min_height(ui.available_height());
+
+    // 整块预览内容区域都可按住拖动窗口（空白/图片区）；文字滚动区关闭 drag_to_scroll，
+    // 避免抢走拖动。标题栏稍后再叠一层置顶拖动区，按下即开始移动，不受标题文字命中影响。
+    let full_rect = ui.available_rect_before_wrap();
+    let drag = ui
+        .interact(
+            full_rect,
+            ui.id().with("preview_window_drag"),
+            egui::Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Move);
+    if drag.is_pointer_button_down_on() || drag.drag_started() {
+        winutil::begin_preview_window_drag();
+    }
+    let header_top = ui.cursor().min.y;
+
+    theme::centered_row(ui, 36.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 9.0;
+        let ictx = ui.ctx().clone();
+        let (grip, _) = ui.allocate_exact_size(egui::vec2(6.0, 18.0), egui::Sense::hover());
+        for col in 0..2 {
+            for row in 0..3 {
+                ui.painter().circle_filled(
+                    egui::pos2(
+                        grip.min.x + 1.2 + col as f32 * 3.4,
+                        grip.center().y - 4.2 + row as f32 * 4.2,
+                    ),
+                    1.05,
+                    glass::scale_alpha(p.text_muted, 0.75),
+                );
+            }
+        }
+        let (chip, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::empty());
+        glass::paint_glass(ui.painter(), chip, 8.0, &p.glass.control_active);
+        let icon_rect = egui::Rect::from_center_size(chip.center(), egui::vec2(16.0, 16.0));
+        sh.icons
+            .image_tinted(&ictx, sh.item_icon, 16.0, sh.item_tint)
+            .paint_at(ui, icon_rect);
+        // 先为关闭按钮预留固定宽度，长路径/文件名只在剩余宽度内截断，不会把按钮挤出标题栏。
+        let text_w = (ui.available_width() - 34.0 - 12.0).max(60.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(text_w, 36.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&sh.item_name)
+                            .strong()
+                            .size(13.5)
+                            .color(p.text),
+                    )
+                    .truncate(),
+                );
+                if let Some(path) = sh.path.as_ref() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(path.display().to_string())
+                                .size(10.0)
+                                .color(p.text_muted),
+                        )
+                        .truncate(),
+                    );
+                }
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::icon_button(ui, &mut sh.icons, Icon::Close, 12.0, p, "关闭预览（Tab）")
+                .clicked()
+            {
+                sh.action_close = true;
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        });
+    });
+    // 标题栏置顶拖动区：覆盖标题图标/文字/空白区域，但排除右侧关闭按钮（44px），
+    // 按下左键即触发窗口移动，无需先超过拖拽阈值，也不会挡住关闭按钮点击。
+    let header_bottom = ui.cursor().min.y;
+    let header_rect = egui::Rect::from_min_max(
+        egui::pos2(full_rect.min.x, header_top),
+        egui::pos2((full_rect.max.x - 44.0).max(full_rect.min.x), header_bottom),
     );
+    let header_drag = ui
+        .interact(
+            header_rect,
+            ui.id().with("preview_window_header_drag"),
+            egui::Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Move);
+    if header_drag.is_pointer_button_down_on() || header_drag.drag_started() {
+        winutil::begin_preview_window_drag();
+    }
+    ui.add_space(6.0);
+    hairline(ui, p);
+    ui.add_space(4.0);
+    let open_req = crate::preview::show(
+        ui,
+        &sh.kind,
+        sh.path.as_deref(),
+        &mut sh.icons,
+        p,
+    );
+    if let Some(action) = open_req {
+        sh.action_open = Some(action);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+fn preview_window_ui(
+    ctx: &egui::Context,
+    class: egui::ViewportClass,
+    shared: &std::sync::Arc<std::sync::Mutex<crate::preview::PreviewWindowState>>,
+) {
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = sh.palette.clone() else {
+        return;
+    };
+
+    // 正常桌面后端不会走到 Embedded；若后端不支持多视口，退化为启动器内的浮动窗口，
+    // 保证预览仍可用而不是直接消失。
+    if matches!(class, egui::ViewportClass::Embedded) {
+        egui::Window::new("预览")
+            .id(egui::Id::new("craftools_preview_window_embedded"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([520.0, 560.0])
+            .show(ctx, |ui| {
+                preview_window_contents(ui, ctx, &p, &mut sh);
+            });
+        return;
+    }
+
+    // 子视口通常不抢焦点；若因平台行为收到键盘事件，Tab / Space / Esc 都关闭预览。
+    let close_by_key = ctx.input_mut(|i| {
+        let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        let tab = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+        let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+        esc || tab || space
+    });
+    let close_requested = ctx.input(|i| i.viewport().close_requested());
+    if close_by_key || close_requested {
+        sh.action_close = true;
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    let alpha = sh.alpha.clamp(0.0, 1.0);
+    theme::paint_window_glass(ctx, &p, alpha);
+    // 窗口本身已是整窗玻璃底板，内容直接排在同一层表面上，不再额外套 Panel 卡片。
+    let frame = egui::Frame::NONE.inner_margin(Margin {
+        left: 16,
+        right: 16,
+        top: 10,
+        bottom: 12,
+    });
+    egui::CentralPanel::default()
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_opacity(alpha);
+            preview_window_contents(ui, ctx, &p, &mut sh);
+        });
+    // 无边框窗口的拖动由鼠标位移驱动：拖动期间在子视口中推进并持续重绘，
+    // 同时唤醒主视口以便下一帧重新声明子视口（避免子视口停帧导致窗口卡住）。
+    if winutil::tick_preview_window_drag() {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        ctx.request_repaint();
+    }
 }
 
 fn ui_status_bar(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
@@ -1519,6 +1815,68 @@ mod tests {
         assert_eq!(b.actions.min.y - a.actions.min.y, RESULT_ROW_H);
         assert_eq!(a.text_x, b.text_x);
         assert_eq!(a.name_max_w, b.name_max_w);
+    }
+
+    #[test]
+    fn preview_window_uses_full_side_space_next_to_centered_launcher() {
+        let work = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1040.0));
+        let main = Rect::from_center_size(work.center(), vec2(860.0, 580.0));
+        let (pos, size) = preview_window_layout(main, work);
+        let right_space = work.max.x - main.max.x - 12.0 - 14.0;
+        assert!(pos.x >= main.max.x + 12.0, "preview should sit right of the launcher");
+        assert!((size.x - right_space).abs() < 0.01, "preview should use the available side width");
+        assert!(size.x > 420.0, "preview should be wider than the old 326-point side panel");
+        assert!(size.y > 580.0, "preview should be taller than the launcher");
+        assert!(pos.y >= 14.0 && pos.y + size.y <= work.max.y - 14.0 + 0.01);
+    }
+
+    #[test]
+    fn preview_window_moves_to_left_when_right_side_is_crowded() {
+        let work = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1040.0));
+        let main = Rect::from_min_size(pos2(900.0, 200.0), vec2(860.0, 580.0));
+        let (pos, size) = preview_window_layout(main, work);
+        assert!(pos.x + size.x <= main.min.x - 12.0, "preview should sit left of the launcher");
+        assert!(size.x >= 400.0);
+    }
+
+    #[test]
+    fn preview_window_stays_readable_and_on_screen_when_no_side_room_exists() {
+        let work = Rect::from_min_size(pos2(0.0, 0.0), vec2(1366.0, 728.0));
+        let main = Rect::from_center_size(work.center(), vec2(860.0, 580.0));
+        let (pos, size) = preview_window_layout(main, work);
+        assert!(size.x >= 420.0, "fallback window must stay readable");
+        assert!(size.y >= 420.0);
+        assert!(pos.x >= 14.0 && pos.x + size.x <= work.max.x - 14.0 + 0.01);
+        assert!(pos.y >= 14.0 && pos.y + size.y <= work.max.y - 14.0 + 0.01);
+    }
+
+    #[test]
+    fn saved_preview_position_is_clamped_inside_work_area() {
+        let work = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1040.0));
+        let size = vec2(504.0, 760.0);
+        let off_right = clamp_preview_window_pos(pos2(1800.0, -120.0), size, work);
+        assert_eq!(off_right, pos2(1920.0 - 504.0 - 8.0, 8.0));
+        let inside = clamp_preview_window_pos(pos2(600.0, 180.0), size, work);
+        assert_eq!(inside, pos2(600.0, 180.0));
+    }
+
+    #[test]
+    fn keyboard_selection_scroll_target_tracks_rows_outside_rendered_range() {
+        let content = Rect::from_min_size(pos2(20.0, 100.0), vec2(500.0, 200.0));
+        let row_h = RESULT_ROW_H;
+        let spacing_y = 6.0;
+        // 可见范围从第 20 行开始渲染，但选中第 25 行（范围外）时目标仍在正确的内容坐标。
+        let below = result_scroll_target_rect(25, 20, content, row_h, spacing_y);
+        assert_eq!(below.min.y, 100.0 + 5.0 * (row_h + spacing_y));
+        assert_eq!(below.height(), row_h);
+        assert_eq!(below.width(), 500.0);
+        // 选中项位于可见范围上方时得到负向偏移，向上滚动同样有正确目标。
+        let above = result_scroll_target_rect(3, 20, content, row_h, spacing_y);
+        assert_eq!(above.min.y, 100.0 - 17.0 * (row_h + spacing_y));
+        // 相邻行的目标间隔必须等于“行高 + 行间距”，与 show_rows 的布局一致。
+        let a = result_scroll_target_rect(20, 20, content, row_h, spacing_y);
+        let b = result_scroll_target_rect(21, 20, content, row_h, spacing_y);
+        assert_eq!(b.min.y - a.min.y, row_h + spacing_y);
     }
 }
 

@@ -17,7 +17,7 @@ use crate::hotkeys::{AppEvent, Emitter, TrayAwakeState, TrayControl};
 use crate::icons::IconCache;
 use crate::launcher::{self, AppEntry, Category, CommandId, LauncherItem, NoteAction};
 use crate::notes::{self, Note};
-use crate::preview::PreviewState;
+use crate::preview::{PreviewState, PreviewWindowState};
 use crate::record_ui::{self, RecordingUi};
 use crate::settings::{SettingsState, SettingsTab, UpdateUi};
 use crate::theme::{Palette, ThemeMode};
@@ -60,6 +60,12 @@ pub struct CraftoolsApp {
 
     pub(crate) preview_open: bool,
     pub(crate) preview: PreviewState,
+    /// 独立预览窗口的共享快照：主窗口写入当前内容的克隆，子视口读取并回传关闭/打开请求。
+    pub(crate) preview_window: Arc<Mutex<PreviewWindowState>>,
+    /// 预览窗口本帧是否要求显示（用于识别首次打开与关闭时保存手工拖放位置）。
+    pub(crate) preview_window_visible: bool,
+    /// 用户拖拽后的预览窗口逻辑坐标；关闭后仍保留，下次打开沿用，窗口随用户独立摆放。
+    pub(crate) preview_window_pos: Option<egui::Pos2>,
 
     pub(crate) status_msg: Option<StatusMsg>,
 
@@ -166,6 +172,9 @@ impl CraftoolsApp {
             list_mode: false,
             preview_open: false,
             preview: PreviewState::new(),
+            preview_window: Arc::new(Mutex::new(PreviewWindowState::new())),
+            preview_window_visible: false,
+            preview_window_pos: None,
             status_msg: None,
             window_visible: start_in_settings,
             window_focused: false,
@@ -465,6 +474,9 @@ impl CraftoolsApp {
 
     pub(crate) fn open_settings(&mut self) {
         self.note_inline_editor = None;
+        // 预览是启动器的独立窗口，进入设置页时收起，避免切回时意外重新弹出。
+        self.preview_open = false;
+        self.preview.clear();
         self.view = View::Settings;
         self.sync_settings_buffers();
     }
@@ -496,6 +508,9 @@ impl CraftoolsApp {
         self.window_visible = false;
         self.window_focused = false;
         self.note_inline_editor = None;
+        // 独立预览窗口随启动器一起隐藏；即使保留上次搜索结果也不应留下孤立预览窗。
+        self.preview_open = false;
+        self.preview.clear();
         if !self.config.keep_last_results {
             self.clear_last_search();
         }
@@ -1525,7 +1540,8 @@ impl eframe::App for CraftoolsApp {
 
         // 自定义拖动：每帧按鼠标位移移动窗口，避免系统模态移动循环阻塞重绘导致卡顿。
         let dragging = winutil::tick_window_drag();
-        if dragging {
+        let preview_dragging = winutil::tick_preview_window_drag();
+        if dragging || preview_dragging {
             ctx.request_repaint();
         }
 
@@ -1599,6 +1615,11 @@ impl eframe::App for CraftoolsApp {
 
         // 失焦自动隐藏：直接查询 Win32 前台窗口，避免 winit 激活状态在外部
         // ShowWindow/SetForegroundWindow 唤起后不同步导致永远判定为“未失焦”。
+        // 预览窗口在部分系统环境下仍可能被点击激活，这里立即把键盘焦点交还启动器，
+        // 保证点击/拖拽预览不会中断上下键选择与搜索输入。
+        if self.window_visible && !self.closing && winutil::preview_window_is_foreground() {
+            winutil::focus_main_window();
+        }
         let focused = winutil::main_window_is_foreground();
         if self.window_visible
             && self.window_focused

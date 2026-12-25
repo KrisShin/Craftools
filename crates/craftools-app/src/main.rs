@@ -7,6 +7,7 @@ mod glass;
 mod hotkeys;
 mod icons;
 mod launcher;
+mod markdown;
 mod notes;
 mod preview;
 mod preview_heavy;

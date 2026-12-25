@@ -7,7 +7,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn, HGDIOBJ};
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromWindow, SetWindowRgn,
+    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -27,12 +30,13 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, DefWindowProcW, FindWindowW, GetCursorPos,
-    GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, PostMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, GWLP_WNDPROC,
-    GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_PAINT, WM_STYLECHANGING,
-    WM_WINDOWPOSCHANGING, WNDPROC, WINDOWPOS, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
+    GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    WM_MOUSEACTIVATE, WM_PAINT, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WNDPROC, WINDOWPOS,
+    WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -326,6 +330,137 @@ pub fn hide_main_window() {
     }
 }
 
+/// 独立搜索预览窗口的标题（与 `ui::preview_window_builder` 设置的标题一致）。
+pub const PREVIEW_WINDOW_TITLE: &str = "Craftools · 预览";
+
+/// 物理像素矩形（left, top, right, bottom）。
+pub type PxRect = (i32, i32, i32, i32);
+
+/// 预览窗口所属显示器的工作区与主窗口矩形（物理像素）。
+/// 供 `ui` 计算预览窗口的初始尺寸与摆放位置，避免在无 Win32 依赖的纯几何函数里读系统状态。
+pub fn main_and_work_area_rects() -> Option<(PxRect, PxRect)> {
+    unsafe {
+        let hwnd = FindWindowW(PCWSTR::null(), w!("Craftools · TopUtils")).unwrap_or_default();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut main_rect = RECT::default();
+        GetWindowRect(hwnd, &mut main_rect).ok()?;
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.0.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        Some((
+            (main_rect.left, main_rect.top, main_rect.right, main_rect.bottom),
+            (info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom),
+        ))
+    }
+}
+
+/// 预览窗口当前物理像素矩形（left, top, right, bottom）；窗口不存在时返回 None。
+pub fn preview_window_rect_physical() -> Option<PxRect> {
+    unsafe {
+        let hwnd = FindWindowW(PCWSTR::null(), w!("Craftools · 预览")).unwrap_or_default();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc).ok()?;
+        Some((rc.left, rc.top, rc.right, rc.bottom))
+    }
+}
+
+static PREV_PREVIEW_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+/// 拦截预览窗口的鼠标激活：即使系统或 winit 忽略 `WS_EX_NOACTIVATE`，点击标题区拖动
+/// 也不会抢走启动器的键盘焦点（返回 `MA_NOACTIVATE` 时 Windows 仍继续派发鼠标消息）。
+unsafe extern "system" fn preview_no_activate_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    let prev = PREV_PREVIEW_WNDPROC.load(Ordering::SeqCst);
+    if prev != 0 {
+        let proc: WNDPROC = std::mem::transmute(prev);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 修饰独立预览窗口：去掉可能被 winit 恢复的边框、设为工具窗口且不抢焦点，
+/// 并同步图标、圆角区域与深色模式属性。返回窗口是否已创建（尚未创建时调用方下一帧重试）。
+pub fn configure_preview_window(dark: bool) -> bool {
+    unsafe {
+        let hwnd = FindWindowW(PCWSTR::null(), w!("Craftools · 预览")).unwrap_or_default();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let ours = preview_no_activate_wndproc as *const () as usize as isize;
+        let mut need_chrome = false;
+        if GetWindowLongPtrW(hwnd, GWLP_WNDPROC) != ours {
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ours);
+            if prev != 0 {
+                PREV_PREVIEW_WNDPROC.store(prev, Ordering::SeqCst);
+                need_chrome = true;
+            }
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let drop = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0 | WS_DLGFRAME.0 | WS_SYSMENU.0;
+        let new_style = (style & !drop) | WS_POPUP.0;
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let new_ex =
+            (ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+        if new_style != style || new_ex != ex {
+            SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex as i32);
+            need_chrome = true;
+        }
+        if !need_chrome {
+            return true;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        apply_window_icon(hwnd);
+        disable_dwm_transitions(hwnd);
+        let _ = set_backdrop(hwnd, true, dark);
+        let dark_val = if dark { 1i32 } else { 0i32 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        apply_round_region(hwnd);
+        true
+    }
+}
+
 /// 去掉可能被系统或 winit 恢复的标题栏/边框/任务栏样式：无边框工具窗口，
 /// 避免隐藏或恢复时闪现系统默认窗口框架。
 fn apply_borderless_style(hwnd: HWND) {
@@ -427,6 +562,65 @@ pub fn tick_window_drag() -> bool {
     true
 }
 
+static PREVIEW_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PREVIEW_DRAG_LAST_X: AtomicI32 = AtomicI32::new(0);
+static PREVIEW_DRAG_LAST_Y: AtomicI32 = AtomicI32::new(0);
+
+/// 开始拖动独立预览窗口（标题区按下时调用，与主窗口自定义拖动同思路）。
+pub fn begin_preview_window_drag() {
+    // 幂等：拖动期间调用方每帧都可能重复调用，不能反复重设基准点，否则窗口位移恒为 0。
+    if PREVIEW_DRAG_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            PREVIEW_DRAG_LAST_X.store(pt.x, Ordering::SeqCst);
+            PREVIEW_DRAG_LAST_Y.store(pt.y, Ordering::SeqCst);
+        }
+    }
+    PREVIEW_DRAG_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+/// 推进预览窗口自定义拖动；返回当前是否仍在拖动（调用方据此保持即时重绘）。
+pub fn tick_preview_window_drag() -> bool {
+    if !PREVIEW_DRAG_ACTIVE.load(Ordering::SeqCst) {
+        return false;
+    }
+    unsafe {
+        let down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        if !down {
+            PREVIEW_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+            return false;
+        }
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return true;
+        }
+        let lx = PREVIEW_DRAG_LAST_X.swap(pt.x, Ordering::SeqCst);
+        let ly = PREVIEW_DRAG_LAST_Y.swap(pt.y, Ordering::SeqCst);
+        let (dx, dy) = (pt.x - lx, pt.y - ly);
+        if dx != 0 || dy != 0 {
+            let hwnd = FindWindowW(PCWSTR::null(), w!("Craftools · 预览")).unwrap_or_default();
+            if !hwnd.0.is_null() {
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND(std::ptr::null_mut()),
+                        rc.left + dx,
+                        rc.top + dy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+    true
+}
+
 /// 唤醒隐藏中的 eframe 主窗口处理事件队列。
 ///
 /// 窗口被 `ShowWindow(SW_HIDE)` 隐藏后不再收到系统 WM_PAINT，eframe 的
@@ -444,14 +638,42 @@ pub fn wake_main_window() {
     }
 }
 
-/// 主窗口当前是否为系统前台窗口（用于失焦自动隐藏，避免依赖 winit 的激活状态）。
+/// 启动器或独立预览窗口当前是否为系统前台窗口（用于失焦自动隐藏，避免依赖 winit 的激活状态）。
+/// 点击预览窗口时不应连带隐藏启动器，因此预览窗口也视为前台。
 pub fn main_window_is_foreground() -> bool {
     unsafe {
-        let hwnd = FindWindowW(PCWSTR::null(), w!("Craftools · TopUtils")).unwrap_or_default();
-        if hwnd.0.is_null() {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
             return false;
         }
-        GetForegroundWindow() == hwnd
+        let main = FindWindowW(PCWSTR::null(), w!("Craftools · TopUtils")).unwrap_or_default();
+        if !main.0.is_null() && fg == main {
+            return true;
+        }
+        let preview = FindWindowW(PCWSTR::null(), w!("Craftools · 预览")).unwrap_or_default();
+        !preview.0.is_null() && fg == preview
+    }
+}
+
+/// 当前前台窗口是否为独立预览窗口（用于兜底恢复启动器的键盘焦点）。
+pub fn preview_window_is_foreground() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let preview = FindWindowW(PCWSTR::null(), w!("Craftools · 预览")).unwrap_or_default();
+        !preview.0.is_null() && fg == preview
+    }
+}
+
+/// 把键盘焦点交还启动器主窗口（不改变窗口位置与可见性）。
+pub fn focus_main_window() {
+    unsafe {
+        let main = FindWindowW(PCWSTR::null(), w!("Craftools · TopUtils")).unwrap_or_default();
+        if !main.0.is_null() {
+            let _ = SetForegroundWindow(main);
+        }
     }
 }
 
