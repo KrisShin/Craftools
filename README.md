@@ -57,6 +57,9 @@ Craftools 是 **TopUtils · 顶尖工具**（[https://toputils.top](https://topu
 - 本轮细节与唤醒配置：内嵌笔记编辑界面改为紧凑布局（去掉内层卡片与整高留白）；搜索结果悬停彻底改为固定行矩形内的纯静态高亮（移除动画与外投影）；托盘右键选择保持唤醒时长时若配置为关闭状态会回退到当前/默认模式并立即开启；保持唤醒托盘二级菜单选项可在设置中逐项启停/删除，并按「天/小时/分」新增自定义时长选项；截图批注十字光标中心新增画笔预览圆（整个圆面填充当前画笔颜色、圆环直径对应线宽，滚轮/滑条改粗细或颜色即时刷新）。
 - 本轮托盘菜单与预览圆细化：截图画笔预览圆整圆面填满当前画笔颜色并按底色明暗作对比描边，粗细/颜色变化无需移动鼠标即可实时重绘；托盘右键菜单去掉快捷键宽列，固定只显示搜索、截图、保持唤醒、设置、退出，默认更紧凑；设置页「快捷键」新增「托盘右键菜单」选项，可手动勾选把剪贴板贴图、录屏、切换主题、重建索引、检查更新加入右键菜单（立即生效并持久化，旧配置兼容）。
 - 本轮录屏面板与长截图：录屏悬浮控制条与倒计时卡片改为与截图工具条一致的深色圆角玻璃风格，使用图标按钮（停止/暂停继续/麦克风/系统声音/点击标记）、分组分隔线、悬停高亮与玻璃文字提示，无可用的麦克风/系统声音设备时隐藏对应按钮；截图工具条新增「长截图」，框选后隐藏冻结画面，仅在选区外保留可穿透边框与玻璃控制条，用户直接滚动页面即可按稳定帧自动匹配重叠并拼接，完成后保存 PNG 并复制到剪贴板，未找到重叠或达到高度上限时给出提示。
+- 本轮开机启动与商店版：设置页「启动器与书签」新增「开机启动」开关（默认关闭；普通版写 HKCU Run 键，Microsoft Store 版走包清单 StartupTask，被系统或任务管理器禁用时回显真实状态）；新增 `scripts\build-msix.ps1` 生成 `Output\Craftools-v<version>-win-x64.msix` 与 `scripts\install-msix-local.ps1` 本地侧载脚本，商店版隐藏手动检查更新（由 Microsoft Store 自动更新）。
+- 本轮保持唤醒持久化：开启的模式与时长（含未开启时在设置页改选的模式/时长）写入 `config.json`，升级/重装/重启后自动恢复；定时模式空闲到期自动关闭时清除开启标记，不在下次启动误恢复。
+- 本轮结果列表紧凑化与悬停/滚动跟手：结果行高 44→38px、图标 26px、表头 24px，高亮铺满整行高度不预留扩张空间；悬停/选中只改配色与行尾操作区透明度，图标、文字、各列坐标由固定布局函数给出，零位移；高亮叠加强调色填充与描边更醒目，悬停即时生效并做 80ms 颜色过渡，滚轮滚动期间不再被空闲限流拖慢并持续请求平滑帧。
 
 ### v0.1.0 (2026-12-21)
 
@@ -66,7 +69,7 @@ Craftools 是 **TopUtils · 顶尖工具**（[https://toputils.top](https://topu
 
 ```
 crates/
-  craftools-core      配置、路径、日志、单实例、简单更新器、保持唤醒（SetThreadExecutionState）
+  craftools-core      配置、路径、日志、单实例、简单更新器、保持唤醒（SetThreadExecutionState）、开机自启
   craftools-icons     内置单色 SVG 图标集与 resvg 光栅化（egui / GDI 共用）
   craftools-index     无提权目录索引、分块快照 mmap、查询解析与 SIMD 扫描、RDCW 增量
   craftools-capture   区域截图/标注/复制保存/贴图窗口
@@ -120,6 +123,28 @@ pwsh -NoProfile -File .\scripts\build-installer.ps1 -SkipBuild
 ```
 
 生成 `Output\Craftools-v0.1.0-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
+
+### MSIX 安装包（Microsoft Store）
+
+前置：Windows SDK（`MakeAppx.exe`），以及合作伙伴中心预占的包标识（`Identity Name` 与 `Publisher`，默认值为占位，提交商店前用参数覆盖；商店上架由商店重新签名）。
+
+```powershell
+pwsh -NoProfile -File .\scripts\build-msix.ps1
+# 指定预占的包标识：
+pwsh -NoProfile -File .\scripts\build-msix.ps1 -IdentityName "<Name>" -Publisher "<CN=...>"
+# 已有最新 target\release\Craftools.exe，跳过 cargo 构建：
+pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild
+```
+
+生成 `Output\Craftools-v0.1.0-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`）。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。
+
+本地侧载测试（自签名证书需管理员写入本机信任存储，或开启开发者模式）：
+
+```powershell
+pwsh -NoProfile -File .\scripts\install-msix-local.ps1
+pwsh -NoProfile -File .\scripts\install-msix-local.ps1 -DeveloperMode
+pwsh -NoProfile -File .\scripts\install-msix-local.ps1 -Uninstall
+```
 
 ### 一键打包（项目根目录）
 

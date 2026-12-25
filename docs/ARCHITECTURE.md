@@ -60,15 +60,17 @@
   - `record_fps: u32`（默认 30）
   - `pack_manifest_url: Option<String>`（预留，当前版本尚未读取，使用内置清单）
   - `theme: String`（`dark` / `light`，默认 `dark`）、`liquid_glass: bool`（默认 `true`）
-  - `awake_mode: String`（`off` / `system` / `system_and_display`）、`awake_minutes: Option<u32>`（`None` = 无限期）
+  - `awake_mode: String`（`off` / `system` / `system_and_display`）、`awake_minutes: Option<u32>`（`None` = 无限期）、`awake_enabled: bool`（默认 `false`，保持唤醒当前开启意图；启动时按前两者自动恢复，定时到期或关闭时写回 `false`）
   - `bookmarks: Vec<Bookmark { name, url }>`（`bm:` 前缀搜索）
   - `keep_last_results: bool`（默认 `true`；关闭后隐藏启动器时清空上一次查询与结果）
   - `hotkeys: HotkeyConfig`（`search` / `screenshot` / `pin` / `record` 默认绑定，`awake` / `settings` / `theme` / `rebuild` / `update` / `quit` 可选且默认空串=未绑定；全部字段 `#[serde(default)]` 兼容旧配置，见 `hotkeys.rs` 的 `HOTKEY_ACTIONS`）
   - `tray_click_action: String`（托盘左键动作，默认 `launcher`，可选 `settings`/`screenshot`/`pin`/`record`/`awake`/`theme`/`rebuild`/`update`；未知值回退 `launcher`），在设置页「快捷键」选择并即时保存。
+  - `start_with_windows: bool`（默认 `false` = 不开机自启；设置页切换时经 `autostart::sync` 写回系统真实状态）。
   - `load()` / `save()`（原子写 `config.json.tmp` 后 rename；同目录保留 `config.backup.json`：保存时同步写备份，主文件缺失时从备份恢复并记 WARN，主文件解析失败仍回退默认且不覆盖原文件）。
 - `logging`：初始化文件日志 `craftools.log`，宏 `log_info!/log_warn!/log_error!`。
 - `single_instance`：命名互斥量 `Local\Craftools_SingleInstance`。
 - `updater`：`check_latest(current_version) -> Result<UpdateInfo>`（可从环境变量 `CRAFTOOLS_REPO` 覆盖仓库地址以便测试）、`compare_versions`、`verify_sha256_file`（流式 SHA-256）、`download_and_stage`（强制按 zip 资产名从 `SHA256SUMS.txt` 校验，缺失或校验失败即拒绝更新）、`apply_update_and_restart`（替换或启动失败时回滚）。
+- `autostart`：`packaged() -> bool`（当前 exe 位于 `...\WindowsApps\...` 即视为商店打包副本）、`enabled() -> bool`（读取真实生效状态）、`sync(enable) -> bool`（执行后返回系统真实状态，请求可能被任务管理器或组策略拒绝）。非打包版写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 `Craftools`、值为带引号的当前 exe 路径，读取时忽略引号与大小写比对；打包版走 WinRT `StartupTask`（`TaskId = CraftoolsStartup`，须与 `AppxManifest.xml` 的 `uap5:StartupTask` 一致）。应用启动时非打包版只回读真实状态，打包版每次把配置意图同步到启动任务；打包版「关于与更新」不展示手动更新（由 Microsoft Store 自动更新）。
 
 ### 3.2 craftools-index
 
@@ -226,7 +228,7 @@ pub fn rasterize(icon: Icon, size: u32) -> Option<Bitmap>; // resvg，无文本/
 1. `Alt+Space` → 热键线程 → 事件通道 → 主线程显示窗口并聚焦输入框。
 2. 每次文本变化调用 `engine.search(query, limit)`（已建索引部分即时返回）。
 3. 引擎内部：解析查询为词项/过滤条件 → 多线程扫描各 chunk 的热区（`name_meta`/`name_off` + 名字池）→ 命中后用冷区字段排序/过滤 → 重建完整路径 → 返回前 limit 条。
-4. 应用层合成结果：快捷算术表达式（`calc::evaluate`）置顶为首条计算结果；`note:` 前缀查询/保存快捷笔记（`%LOCALAPPDATA%\Craftools\notes.json` 原子持久化），普通查询与「笔记」分类匹配笔记正文与详细描述，新建笔记默认置顶；置顶笔记（`Note.pinned`）固定为搜索框下方的可点击复制胶囊，普通搜索仅在关键词匹配时进入候选（匹配时优先于普通笔记），不再无条件占用结果首项；`app:`/`cmd:`/`bm:`/`note:` 前缀互斥过滤；结果图标经 `shell_icons`（`SHGetFileInfoW` + `GetIconInfo/GetDIBits`，文件优先真实路径再回退扩展名，Store 应用经 Appx 清单读取徽标资产）缓存为纹理，失败回退内置 SVG。结果行悬停经 `step_result_hover` 防抖（停留 45ms 生效、离开 90ms 清除）后在固定行高矩形内以静态底色高亮（`rect_filled`，无动画、无外投影、不改变行矩形高度/位置）；笔记结果行「编辑」在搜索面板内展开正文+详细内容内嵌编辑器（`NoteInlineEditor`，紧凑布局，Ctrl+Enter 保存、Esc 取消，不跳转设置页）。
+4. 应用层合成结果：结果列表行高固定 38px、图标底板 26px，所有状态共用 `result_row_layout(rect, kind)` 给出的固定几何（高亮铺满整行高度，仅横向内缩 1px；图标、两行文字起点、大小/修改时间列与行尾操作区坐标均与悬停/选中状态无关）；悬停即时命中（`row_hover_active`，不再有防抖延迟）并用 `animate_bool_with_time`（80ms）平滑过渡底色/描边/文字配色与行尾操作按钮透明度；`result_row_highlight` 在玻璃悬停/选中材质上叠加强调色（深浅主题均清晰），列表行高、图标、文字与各列坐标在所有状态下完全一致。`ScrollArea` 消费滚轮后若本帧存在 `smooth_scroll_delta` 则主动 `request_repaint()` 连续出帧，且应用空闲限流（`should_idle_throttle`）在有输入事件、拖动、在途立即重绘请求（动画）或滚动时不生效。快捷算术表达式（`calc::evaluate`）置顶为首条计算结果；`note:` 前缀查询/保存快捷笔记（`%LOCALAPPDATA%\Craftools\notes.json` 原子持久化），普通查询与「笔记」分类匹配笔记正文与详细描述，新建笔记默认置顶；置顶笔记（`Note.pinned`）固定为搜索框下方的可点击复制胶囊，普通搜索仅在关键词匹配时进入候选（匹配时优先于普通笔记），不再无条件占用结果首项；`app:`/`cmd:`/`bm:`/`note:` 前缀互斥过滤；结果图标经 `shell_icons`（`SHGetFileInfoW` + `GetIconInfo/GetDIBits`，文件优先真实路径再回退扩展名，Store 应用经 Appx 清单读取徽标资产）缓存为纹理，失败回退内置 SVG。结果行悬停经 `step_result_hover` 防抖（停留 45ms 生效、离开 90ms 清除）后在固定行高矩形内以静态底色高亮（`rect_filled`，无动画、无外投影、不改变行矩形高度/位置）；笔记结果行「编辑」在搜索面板内展开正文+详细内容内嵌编辑器（`NoteInlineEditor`，紧凑布局，Ctrl+Enter 保存、Esc 取消，不跳转设置页）。
 5. 状态栏显示 `stats()`：已索引条目数、是否正在扫描、缓存大小。
 6. `Enter` 的打开/定位动作由 app 通过 `ShellExecuteW` / `explorer /select,` 完成；计算结果复制数值到剪贴板，笔记项复制正文或写入新笔记；隐藏窗口时按 `keep_last_results` 决定是否清空上一次查询与结果。
 
@@ -246,7 +248,7 @@ pub fn rasterize(icon: Icon, size: u32) -> Option<Bitmap>; // resvg，无文本/
 ### 4.4 组件包与更新
 
 - 设置页“组件包”调用 `PackManager`：状态来自 `%LOCALAPPDATA%\Craftools\packs\<id>\<version>\`。
-- “检查更新”调用 `craftools-core::updater`。
+- “检查更新”调用 `craftools-core::updater`；MSIX 打包副本不提供手动更新（exe 位于受保护的 WindowsApps 下无法自我替换），由 Microsoft Store 自动更新。
 
 ### 4.5 窗口玻璃、拖动与设置页
 
@@ -260,7 +262,7 @@ pub fn rasterize(icon: Icon, size: u32) -> Option<Bitmap>; // resvg，无文本/
 - 内存显示口径：页脚与状态栏通过 `winutil::process_private_working_set_bytes`（`PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize`）读取活动专用工作集并缓存 1 秒，与任务管理器「内存」列一致；共享 DLL/驱动代码页与索引文件映射页不计入该数值。GPU 专用显存独立统计。
 - 低风险内存优化：预览纹理最大边长 `preview::MAX_TEX_DIM = 1024`（图片/视频帧/PDF/BGRA 帧统一经 `fit_dimensions` 限制，ColorImage 峰值约 4 MB）；截图浮层只保留原图 `screen` 与后台 DIB 两份全屏缓冲，`compose_back` 每帧用 `dim_screen_into` 压暗写入；`IconCache` Shell 图标缓存上限 256 项、`RecordManagerState.filmstrips` 源视频缓存上限 32 项均按 LRU 淘汰；`cleanup_chunks_dir` 同时清理未引用的遗留 `.t10c` 文件。
 - 字体内存：`setup_fonts` 经 `map_font_static` 只读映射 `C:\Windows\Fonts` 字体为 `'static` 切片并故意保留视图（文件后备页不计入专用工作集），用 `FontData::from_static` 让 epaint 走 `FontRef` 借用，避免 `from_owned` 的 `FontVec` 二次克隆；映射失败回退读取后 `Box::leak`。`demo/glow_probe` 探针数据见 ADR-041。
-- 保持唤醒：`AwakeController::set_for` 先同步共享状态再异步发送工作线程命令（工作线程失败会纠正为 Off/supported=false）；所有唤醒变更入口（设置页、托盘菜单、启动器/热键）调用 `CraftoolsApp::sync_awake_tray_state` 立即刷新托盘共享快照（含按配置启用的定时项 `options`）。配置 `awake_options`（`AwakeOption { minutes, enabled }`，旧配置缺省默认 30/60/120/240/300/480 全部启用）决定托盘二级菜单动态条目（固定保留「关闭」「永久」），设置页可启停、删除并按天/小时/分新增选项；`tray_awake_item_checked` 将 `None`/`Some(0)` 统一视为永久；`resolve_awake_start_mode` 确保托盘选择时长时始终以非 Off 模式开启，`awake_minutes_label` 支持天/小时/分钟组合标签。
+- 保持唤醒：`AwakeController::set_for` 先同步共享状态再异步发送工作线程命令（工作线程失败会纠正为 Off/supported=false）；所有唤醒变更入口（设置页、托盘菜单、启动器/热键）调用 `CraftoolsApp::sync_awake_tray_state` 立即刷新托盘共享快照（含按配置启用的定时项 `options`）。配置 `awake_options`（`AwakeOption { minutes, enabled }`，旧配置缺省默认 30/60/120/240/300/480 全部启用）决定托盘二级菜单动态条目（固定保留「关闭」「永久」），设置页可启停、删除并按天/小时/分新增选项；`tray_awake_item_checked` 将 `None`/`Some(0)` 统一视为永久；`resolve_awake_start_mode` 确保托盘选择时长时始终以非 Off 模式开启，`awake_minutes_label` 支持天/小时/分钟组合标签。持久化：所有开关入口同步写 `config.awake_enabled` 与 `awake_mode`/`awake_minutes`，设置页未开启时改选模式或时长也立即写入配置；启动时 `restore_awake_plan` 在 `awake_enabled` 为真且模式有效时调用 `awake.set` 恢复（定时仍按系统空闲重新计时），主循环检测到从开启变为关闭（空闲到期或系统拒绝）时写回 `awake_enabled=false` 并提示，避免下次启动误恢复。
 - 托盘右键菜单：固定显示精简名称的 搜索 / 截图 / 保持唤醒 / 设置 / 退出（不再拼接 `名称\t快捷键` 宽列）；`AppConfig.tray_menu_items: Vec<String>`（`#[serde(default)]`，默认空）由 `TrayAwakeState.menu_items` 快照同步，经 `TRAY_MENU_OPTIONAL_ACTIONS`（`pin`/`record`/`theme`/`rebuild`/`update`，菜单紧凑名 贴图/录屏/切换主题/重建索引/检查更新）按固定顺序过滤插入到截图与保持唤醒之间；设置页「快捷键」的「托盘右键菜单」分组勾选增删，立即持久化并刷新托盘快照。
 
 ## 5. 错误处理与降级
@@ -275,3 +277,4 @@ pub fn rasterize(icon: Icon, size: u32) -> Option<Bitmap>; // resvg，无文本/
 - 应用图标与版本资源：`crates/craftools-app/build.rs` 在构建期调用 Windows SDK `rc.exe` 编译 `assets/icons/craftools.ico`（资源 ID 1）及版本信息为 `.res`，通过 `cargo:rustc-link-arg-bins` 链接进 exe；运行时 `winutil::app_icon()` 用 `LoadIconW` 加载并设置到托盘（`NICON`）与主窗口（`WM_SETICON`）。界面内嵌 `assets/icons/craftools-64.png`（`IconCache::brand_logo`）用于顶栏与关于页；窗口标题/托盘提示为 `Craftools · TopUtils`。
 - 发布资产命名约定：`Craftools-v<version>-win-x64.zip`（内含 `Craftools.exe`、`LICENSE`、`README.md`）与 `SHA256SUMS.txt`（`"hash  zipName"` ASCII 行，供更新器按 zip 资产名强制校验，缺失即拒绝更新）。
 - 单用户 NSIS 安装包：`Craftools-v<version>-win-x64-setup.exe`（`scripts/build-installer.ps1` + `scripts/installer.nsi`，默认 `%LOCALAPPDATA%\Programs\Craftools`，HKCU 卸载项，卸载确认只清理索引/组件包/日志/更新缓存，始终保留 `config` 与 `notes.json`；覆盖安装不删除用户配置）。
+- Microsoft Store（MSIX）安装包：`Craftools-v<version>-win-x64.msix`（`scripts/build-msix.ps1` 用 Windows SDK `MakeAppx.exe` 打包 `target\release\Craftools.exe` + `LICENSE` + 由 `assets/icons/craftools-1024.png` 生成的 `Assets\` 徽标；清单声明 `rescap:runFullTrust`、`Windows.Desktop` MinVersion 10.0.17763.0 与 `uap5:Extension Category="windows.startupTask"`（`TaskId=CraftoolsStartup`、`Enabled="false"`）；`Identity Name`/`Publisher` 通过参数传入，须与微软合作伙伴中心预占一致，商店上架由商店签名）。本地侧载用 `scripts/install-msix-local.ps1`（自签名证书或 `-DeveloperMode`，`-Uninstall` 卸载）。打包副本文档里的数据路径仍显示 `%LOCALAPPDATA%\Craftools`，实际写入由系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。
