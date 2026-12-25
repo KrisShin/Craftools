@@ -686,6 +686,16 @@ fn run_tray_thread(
     }
 }
 
+/// 托盘菜单固定项文案：有绑定时用制表符接快捷键，由 Win32 菜单右对齐显示为快捷键列。
+fn tray_menu_label_with_hotkey(label: &str, binding: &str) -> String {
+    let binding = binding.trim();
+    if binding.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}\t{binding}")
+    }
+}
+
 fn show_tray_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -697,13 +707,22 @@ fn show_tray_menu(hwnd: HWND) {
                 .map(|a| a.lock().unwrap_or_else(|p| p.into_inner()).clone())
                 .unwrap_or_default()
         });
-        // 固定项只显示精简名称，不带快捷键列，避免右键菜单被拉得过宽。
+        let hotkeys = HOTKEY_CFG.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|h| h.lock().unwrap_or_else(|p| p.into_inner()).clone())
+                .unwrap_or_default()
+        });
+        // 固定项只显示精简名称；搜索与截图附带当前绑定的快捷键列，便于直接查看。
         let add = |id: usize, label: &str| {
             let t = wide(label);
             let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(t.as_ptr()));
         };
-        add(MENU_SEARCH, "搜索");
-        add(MENU_SCREENSHOT, "截图");
+        add(MENU_SEARCH, &tray_menu_label_with_hotkey("搜索", &hotkeys.search));
+        add(
+            MENU_SCREENSHOT,
+            &tray_menu_label_with_hotkey("截图", &hotkeys.screenshot),
+        );
         for (action, label) in tray_menu_optional_items(&state.menu_items) {
             if let Some(id) = tray_menu_action_id(action) {
                 add(id, label);
@@ -940,5 +959,12 @@ mod tests {
             vec![("pin", "贴图"), ("update", "检查更新")]
         );
         assert!(tray_menu_optional_items(&[]).is_empty());
+    }
+
+    #[test]
+    fn tray_menu_labels_show_search_and_screenshot_hotkeys() {
+        assert_eq!(tray_menu_label_with_hotkey("搜索", "Alt+Space"), "搜索\tAlt+Space");
+        assert_eq!(tray_menu_label_with_hotkey("截图", "F1"), "截图\tF1");
+        assert_eq!(tray_menu_label_with_hotkey("搜索", "   "), "搜索");
     }
 }
