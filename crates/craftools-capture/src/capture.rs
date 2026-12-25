@@ -3932,8 +3932,8 @@ impl Overlay {
             self.notify_action(false, "无法生成选区图像");
             return;
         };
-        match ocr::recognize(&img) {
-            Ok(text) => {
+        match ocr::recognize_with_engine(&img) {
+            Ok((text, engine)) => {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     self.notify_action(false, "未识别到文字");
@@ -3942,7 +3942,10 @@ impl Overlay {
                     // 不再直接复制到剪贴板：把清理过分隔空格的文本交给前台识别结果窗口，
                     // 用户可在可编辑文本域中修改、按大爆炸分词点选后再选择复制。
                     if let Some(cb) = &self.opts.on_action {
-                        cb(CaptureAction::TextRecognized { text: trimmed.to_string() });
+                        cb(CaptureAction::TextRecognized {
+                            text: trimmed.to_string(),
+                            engine: engine.to_string(),
+                        });
                     }
                     self.close();
                 }

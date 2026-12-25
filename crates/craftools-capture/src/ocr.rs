@@ -1,12 +1,15 @@
-//! 区域 OCR：调用 Windows 内置 `Windows.Media.Ocr`（WinRT）识别选中区域文字。
+//! 区域 OCR：优先使用组件包内的 PP-OCRv6（ONNX Runtime）识别选中区域文字，
+//! 组件包未安装或加载/推理失败时回退 Windows 内置 `Windows.Media.Ocr`（WinRT）。
 //!
-//! 选择系统 OCR 而不是内置模型推理：无需新增第三方依赖与运行时包，离线可用，
-//! 中英文识别质量取决于系统已安装的 OCR 语言包。能力可用性通过
-//! [`is_available`] 上报，界面仅在系统 OCR 引擎真实可用时展示 OCR 入口。
-//! 小于 OCR 引擎最小尺寸（约 40px）的选区会先做最近邻放大再识别。
-//! 系统 OCR 对中文会按“词”在每个字之间插入空格；这里按 `OcrLine` 逐行取出文本并调用
-//! [`tidy_ocr_text`] 去掉中文之间的分隔空格（保留英文单词间空格与原有换行），
-//! 避免直接使用 `OcrResult.Text()` 得到“全带空格”且丢失分行的一段文本。
+//! 为什么优先组件包：系统 OCR 质量取决于用户安装的 OCR 语言包，中文容易按字插空格、
+//! 小字号与低对比度下漏字明显；PP-OCRv6 模型与 ONNX Runtime 由用户在设置页按需下载，
+//! 组件包缺失时自动回退系统引擎，保证零安装环境仍可用。能力可用性通过
+//! [`is_available`] 上报（组件包完整或系统 OCR 可用即视为可用）。
+//! 系统 OCR 路径会把小于引擎最小尺寸（约 40px）的选区先做最近邻放大再识别，
+//! 并按 `OcrLine` 逐行取出文本调用 [`tidy_ocr_text`] 去掉中文之间的分隔空格
+//! （保留英文单词间空格与原有换行）；PP-OCRv6 结果同样经过 [`tidy_ocr_text`] 清理。
+
+use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
@@ -15,6 +18,7 @@ use windows::Storage::Streams::DataWriter;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
 use crate::bgra::ImageBuf;
+use crate::ppocr;
 
 /// 调用线程初始化 MTA WinRT 公寓；已初始化（S_FALSE / RPC_E_CHANGED_MODE）时忽略错误。
 fn ensure_winrt() {
@@ -23,8 +27,13 @@ fn ensure_winrt() {
     }
 }
 
-/// 系统 OCR 引擎是否可用（存在至少一种用户配置语言对应的 OCR 语言包）。
+/// OCR 能力是否可用：组件包 PP-OCRv6 完整安装，或系统 OCR 存在可用语言包。
 pub fn is_available() -> bool {
+    ppocr::packs_installed() || system_is_available()
+}
+
+/// 系统 OCR 引擎是否可用（存在至少一种用户配置语言对应的 OCR 语言包）。
+pub(crate) fn system_is_available() -> bool {
     ensure_winrt();
     OcrEngine::TryCreateFromUserProfileLanguages().is_ok()
 }
@@ -126,8 +135,41 @@ pub fn tidy_ocr_text(raw: &str) -> String {
     out_lines.join("\n")
 }
 
-/// 识别 BGRA 图像中的文字，返回按行拼接并清理分隔空格的文本（可能为空字符串）。
-pub fn recognize(img: &ImageBuf) -> Result<String> {
+/// 识别 BGRA 图像中的文字，同时返回本次实际使用的引擎名称（供结果窗口展示与验证）。
+/// 优先走组件包 PP-OCRv6；不可用或失败时自动回退系统 OCR。
+pub fn recognize_with_engine(img: &ImageBuf) -> Result<(String, &'static str)> {
+    if img.width == 0
+        || img.height == 0
+        || img.data.len() != (img.width as usize) * (img.height as usize) * 4
+    {
+        return Err(anyhow!("待识别图像尺寸无效"));
+    }
+    let started = Instant::now();
+    if let Some(engine) = ppocr::engine() {
+        match engine.recognize(img) {
+            Ok(text) => {
+                craftools_core::log_info!(
+                    "OCR 使用 {} 识别完成：{} 字符，耗时 {} ms",
+                    ppocr::ENGINE_NAME,
+                    text.chars().count(),
+                    started.elapsed().as_millis()
+                );
+                return Ok((text, ppocr::ENGINE_NAME));
+            }
+            Err(e) => {
+                craftools_core::log_warn!(
+                    "{} 识别失败，回退系统 OCR: {e:#}",
+                    ppocr::ENGINE_NAME
+                );
+            }
+        }
+    }
+    let text = system_recognize(img)?;
+    Ok((text, "系统 OCR"))
+}
+
+/// 使用 Windows 内置 `Windows.Media.Ocr` 识别 BGRA 图像中的文字。
+pub(crate) fn system_recognize(img: &ImageBuf) -> Result<String> {
     if img.width == 0 || img.height == 0 || img.data.len() != (img.width as usize) * (img.height as usize) * 4 {
         return Err(anyhow!("待识别图像尺寸无效"));
     }
@@ -206,6 +248,47 @@ mod tests {
     #[test]
     fn recognizing_an_empty_image_is_rejected_without_calling_winrt() {
         let bad = ImageBuf { width: 0, height: 0, data: Vec::new() };
-        assert!(recognize(&bad).is_err());
+        assert!(recognize_with_engine(&bad).is_err());
+    }
+
+    #[test]
+    fn empty_image_is_rejected_before_selecting_any_engine() {
+        let bad = ImageBuf { width: 2, height: 2, data: vec![0; 3] };
+        assert!(recognize_with_engine(&bad).is_err());
+    }
+
+    #[test]
+    #[ignore = "需要本机已安装组件包 onnxruntime-cpu 与 ppocr-mobile，验证 OCR 优先选择 PP-OCRv6"]
+    fn installed_packs_take_priority_over_system_ocr_for_screenshots() {
+        let bytes = include_bytes!("../tests/data/ocr_sample.png");
+        let rgba = image::load_from_memory(bytes).expect("读取样张").to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for p in rgba.pixels() {
+            bgra.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+        }
+        let img = ImageBuf { width: w, height: h, data: bgra };
+        let (text, engine) = recognize_with_engine(&img).expect("OCR 识别失败");
+        assert_eq!(engine, ppocr::ENGINE_NAME);
+        assert!(text.contains("文字识别测试"), "识别结果: {text}");
+        assert!(text.contains("Hello World 2026"), "识别结果: {text}");
+    }
+
+    #[test]
+    #[ignore = "需要 Windows OCR 语言包，验证 PP-OCRv6 不可用时系统 OCR 回退路径仍可用"]
+    fn system_ocr_fallback_still_recognizes_screenshot_text() {
+        let bytes = include_bytes!("../tests/data/ocr_sample.png");
+        let rgba = image::load_from_memory(bytes).expect("读取样张").to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for p in rgba.pixels() {
+            bgra.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+        }
+        let img = ImageBuf { width: w, height: h, data: bgra };
+        let text = system_recognize(&img).expect("系统 OCR 回退失败");
+        assert!(
+            text.contains("Hello") || text.contains("2026"),
+            "系统 OCR 未识别到样张英文: {text}"
+        );
     }
 }

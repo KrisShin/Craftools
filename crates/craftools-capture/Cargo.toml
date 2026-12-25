@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+craftools-core = { path = "../craftools-core" }
 craftools-icons = { path = "../craftools-icons" }
 image = { workspace = true }
 png = { workspace = true }

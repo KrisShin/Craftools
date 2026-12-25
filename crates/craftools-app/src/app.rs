@@ -420,8 +420,15 @@ impl CraftoolsApp {
     }
 
     /// 打开识别结果窗口（文字识别的“大爆炸”文本域 / 二维码内容）。
-    fn open_recognize_window(&mut self, ctx: &egui::Context, kind: RecognizeKind, text: String) {
-        let state = RecognizeWindowState::new(kind, text, self.palette.clone());
+    fn open_recognize_window(
+        &mut self,
+        ctx: &egui::Context,
+        kind: RecognizeKind,
+        engine: Option<String>,
+        text: String,
+    ) {
+        let state =
+            RecognizeWindowState::new(kind, engine, text, self.palette.clone());
         *self.recognize_window.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
         // 主窗口通常隐藏在托盘：投递 WM_PAINT 唤醒 eframe，确保子视口本帧被创建。
         winutil::wake_main_window();
@@ -1054,11 +1061,16 @@ impl CraftoolsApp {
             AppEvent::ToggleRecord => self.toggle_record(),
             AppEvent::CaptureAction(action) => match action {
                 CaptureAction::Record(rect) => self.begin_recording_countdown(rect),
-                CaptureAction::TextRecognized { text } => {
-                    self.open_recognize_window(ctx, RecognizeKind::Text, text);
+                CaptureAction::TextRecognized { text, engine } => {
+                    self.open_recognize_window(
+                        ctx,
+                        RecognizeKind::Text,
+                        Some(engine),
+                        text,
+                    );
                 }
                 CaptureAction::QrDecoded { text } => {
-                    self.open_recognize_window(ctx, RecognizeKind::Qr, text);
+                    self.open_recognize_window(ctx, RecognizeKind::Qr, None, text);
                 }
                 CaptureAction::Notice { ok, text, reveal } => {
                     if !self.window_visible {

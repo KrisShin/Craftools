@@ -41,7 +41,7 @@
 
 ## ADR-007 OCR 等增强能力做成可选组件包
 
-- **决定**：主程序不链接 ONNX Runtime、不包含 OCR 模型。`craftools-packs` 提供 manifest、下载（多镜像/本地导入）、SHA-256 校验、原子安装/卸载、依赖关系与进度。MVP 只交付包管理器本体与 UI 入口，OCR 推理引擎（PP-OCR ONNX + worker 进程）放到后续里程碑。截图 OCR 不属于该组件包链路，而是直接使用 Windows 内置 `Windows.Media.Ocr`（见 ADR-016）。组件包资产（ONNX Runtime 1.20.1 CPU、PP-OCRv6 Mobile、MI-GAN）打包为 zip 后托管在魔搭社区仓库 `KrisShin/Craftools-Packs`，内置清单记录真实 URL 与 SHA-256；与 Bead 的 `Bead-OCR` 方案一致，国内可直连下载，不依赖 GitHub Releases。
+- **决定**：主程序不链接 ONNX Runtime、不包含 OCR 模型。`craftools-packs` 提供 manifest、下载（多镜像/本地导入）、SHA-256 校验、原子安装/卸载、依赖关系与进度。MVP 只交付包管理器本体与 UI 入口，OCR 推理引擎放到后续里程碑。截图 OCR 最初直接使用 Windows 内置 `Windows.Media.Ocr`（见 ADR-016），现已由 ADR-052 接入组件包 PP-OCRv6 作为默认引擎，系统 OCR 保留为未安装/加载失败时的回退。组件包资产（ONNX Runtime 1.20.1 CPU、PP-OCRv6 Mobile、MI-GAN）打包为 zip 后托管在魔搭社区仓库 `KrisShin/Craftools-Packs`，内置清单记录真实 URL 与 SHA-256；与 Bead 的 `Bead-OCR` 方案一致，国内可直连下载，不依赖 GitHub Releases。
 - **原因**：主程序保持 10 MB 级体积；引擎/运行时/模型解耦，按需下载到 `%LOCALAPPDATA%\Craftools\packs\`。
 
 ## ADR-008 预览使用系统能力
@@ -88,7 +88,7 @@
 
 ## ADR-016 截图 OCR 使用系统 Windows.Media.Ocr
 
-- **决定**：`craftools-capture::ocr` 通过 WinRT `Windows.Media.Ocr`（`OcrEngine::TryCreateFromUserProfileLanguages` + 预乘 BGRA `SoftwareBitmap` + `RecognizeAsync()`）识别选区原图，小图最近邻放大、超大图降采样；`ocr_available()` 为 false 时工具条不显示 OCR 按钮（能力不可用不展示）；结果经 `copy_text_to_clipboard` 写入剪贴板，异常时提示并保持浮层；该复制交互已由 ADR-051 改为独立结果窗口（可编辑文本域 + 大爆炸分词点选），只给既有 `windows` 0.58 增加 WinRT features，不新增 crate。
+- **决定**：`craftools-capture::ocr` 通过 WinRT `Windows.Media.Ocr`（`OcrEngine::TryCreateFromUserProfileLanguages` + 预乘 BGRA `SoftwareBitmap` + `RecognizeAsync()`）识别选区原图，小图最近邻放大、超大图降采样；`ocr_available()` 为 false 时工具条不显示 OCR 按钮（能力不可用不展示）；结果经 `copy_text_to_clipboard` 写入剪贴板，异常时提示并保持浮层；该复制交互已由 ADR-051 改为独立结果窗口（可编辑文本域 + 大爆炸分词点选），只给既有 `windows` 0.58 增加 WinRT features，不新增 crate。该引擎现由 ADR-052 降为组件包不可用时的回退路径。
 - **原因**：用户需要截图选区后直接 OCR；系统内置 OCR 无需下载组件包、离线可用且不增加进程体积。该能力依赖系统语言包，因此必须按实际可用性隐藏入口，而不是始终展示一个可能失败的按钮。
 
 ## ADR-017 截图标注编辑模型与区域录屏
@@ -364,3 +364,11 @@
 - **方案（结果窗口）**：`CaptureAction::TextRecognized` / `QrDecoded` 把结果交给主程序新增的独立 egui 视口（`ocr_result.rs`）：上半部为可编辑多行文本域，下半部为“大爆炸”词块（中文常见词/双字切分、ASCII 单词与 URL 整体成块、标点单列），支持点击、Shift+点击连选、Ctrl+点击加选、按住拖动连选，复制全文/复制选中按原文间隙恢复英文空格与换行；二维码内容支持打开 http/https 链接。结果窗口使用标准可激活窗口以支持文本编辑与 IME。
 - **方案（二维码）**：`craftools-capture::qr` 使用纯 Rust `rqrr` 0.11（默认关闭 image feature，MIT/Apache-2.0/ISC，约 38 KB 源码；依赖 g2p、lru）解码选区 BGRA 灰度图，依次尝试正常、反色与 ≤480px 时 2× 最近邻放大；未找到时保持浮层并提示。替代方案 WinRT BarcodeScanner 依赖扫码硬件，不适用桌面截图。
 - **验证**：`cargo test -p craftools-capture`（92 通过，7 ignored；含 tidy_ocr_text 中文去空格/英文保留、二维码夹具正常/反色解码与无码返回 None）、`cargo test -p craftools-app ocr_result`（分词与选中文本拼接）、`cargo test --workspace`、`cargo clippy -p craftools-capture -p craftools-app --all-targets` 无新增告警；尚未人工验证真机截图 OCR 结果窗口的交互手感与二维码实拍识别。
+
+## ADR-052 组件包 PP-OCRv6 ONNX 推理接入并替代系统 OCR 默认路径
+
+- **问题**：组件包下载到 `%LOCALAPPDATA%\Craftools\packs` 后此前只有解压与安装状态，没有运行时代码加载 `onnxruntime.dll` 与 PP-OCRv6 模型，因此下载前后截图 OCR 结果完全相同；系统 OCR 依赖语言包，小字/低对比度/中文分词效果不稳定。
+- **方案（动态加载 ORT）**：不新增第三方 crate。`craftools-capture::ort` 通过 `LoadLibraryExW(LOAD_WITH_ALTERED_SEARCH_PATH)` + `GetProcAddress("OrtGetApiBase")` 按 ONNX Runtime 1.20.1 C API 固定槽位调用创建环境/会话、`Run`、读取输出形状与数据；同目录 `onnxruntime_providers_shared.dll` 随 altered search path 解析；所有 ORT 句柄用 RAII 守卫释放，失败时连同已创建对象与 DLL 句柄一起清理。相比引入 `ort` crate，避免新增依赖与编译期版本锁定，组件包升级 DLL 即可生效。
+- **方案（PP-OCRv6 链路）**：`ppocr.rs` 从 packs 目录发现 `onnxruntime-cpu/*/onnxruntime.dll` 与同版本 `ppocr-mobile/*/{det,rec}_small.onnx`（三者齐全才启用，首次 OCR 懒加载并缓存，用户安装后下次截图即生效）。检测前处理按最长边 960 缩放并向上对齐 32、BGR/ImageNet 归一化；后处理为概率阈值 0.3、8 连通域、均值阈值 0.5 与 DB 外扩公式。识别前处理高度 48、等比宽度、右侧补 0 到至少 320 宽、BGR 归一化到 [-1,1]；字典从识别 ONNX 内嵌 metadata `character` 解析（最小 protobuf 读取器），类别排列 blank(0)+字典+空格，贪心 CTC 解码；按视觉行排序合并并统一 `tidy_ocr_text`。取舍：屏幕文字以水平排版为主，检测框先用轴对齐外接框，未实现旋转最小外接矩形与方向分类器，倾斜/竖排文字可能漏检。
+- **方案（回退与可观测）**：`ocr::is_available()` = 组件包完整安装或系统 OCR 可用；`recognize_with_engine()` 优先 PP-OCRv6，未安装/加载失败/推理失败写 WARN 回退 `Windows.Media.Ocr`。`CaptureAction::TextRecognized { text, engine }` 把实际引擎名带到独立结果窗口提示行（“识别引擎：PP-OCRv6 / 系统 OCR”）；日志记录引擎加载（含 ORT 版本）与每次识别的字符数/耗时，便于确认实际运行。
+- **验证**：单测覆盖 packs 路径发现、ONNX metadata 字典解析、字符表/CTC、检测缩放与连通域后处理、行合并、ORT 缺失 DLL 错误；`#[ignore]` 真实模型测试覆盖白底中文/英文样张、深色主题彩色/小字/低对比度样张与长行（本机安装组件包，忽略测试手动运行，结果与样张完全匹配）；`cargo test --workspace`、`cargo check --workspace --all-targets`、`cargo clippy -p craftools-capture -p craftools-app --all-targets` 通过且本次修改文件无新增告警。尚未人工验证真机截图浮层触发 OCR 的完整交互（未运行 GUI 自动化）。

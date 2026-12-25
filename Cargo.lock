@@ -413,6 +413,7 @@ name = "craftools-capture"
 version = "0.8.1"
 dependencies = [
  "anyhow",
+ "craftools-core",
  "craftools-icons",
  "image",
  "png 0.17.16",

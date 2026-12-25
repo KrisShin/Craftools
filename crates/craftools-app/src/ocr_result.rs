@@ -60,6 +60,7 @@ pub(crate) struct ExplodeToken {
 
 pub(crate) struct RecognizeWindowState {
     pub kind: RecognizeKind,
+    pub engine: Option<String>,
     pub text: String,
     pub tokens: Vec<ExplodeToken>,
     pub selected: Vec<bool>,
@@ -77,9 +78,15 @@ pub(crate) struct RecognizeWindowState {
 }
 
 impl RecognizeWindowState {
-    pub(crate) fn new(kind: RecognizeKind, text: String, palette: Palette) -> Self {
+    pub(crate) fn new(
+        kind: RecognizeKind,
+        engine: Option<String>,
+        text: String,
+        palette: Palette,
+    ) -> Self {
         let mut state = Self {
             kind,
+            engine,
             text,
             tokens: Vec::new(),
             selected: Vec::new(),
@@ -485,8 +492,14 @@ fn recognize_window_ui(
                 }
             });
         });
+        let hint = match &state.engine {
+            Some(engine) if state.kind == RecognizeKind::Text => {
+                format!("识别引擎：{engine} · {}", state.kind.hint())
+            }
+            _ => state.kind.hint().to_string(),
+        };
         ui.label(
-            egui::RichText::new(state.kind.hint())
+            egui::RichText::new(hint)
                 .size(11.5)
                 .color(p.text_muted),
         );
@@ -770,6 +783,7 @@ mod tests {
     fn recognize_window_renders_text_area_and_tokens_without_panicking() {
         let state = RecognizeWindowState::new(
             RecognizeKind::Text,
+            Some("系统 OCR".to_string()),
             "你好 世界\nHello World".to_string(),
             Palette::dark(),
         );

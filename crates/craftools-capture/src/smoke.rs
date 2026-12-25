@@ -279,8 +279,8 @@ fn smoke_ocr_recognizes_rendered_text() {
         SelectObject(dc.0, old);
     }
     let img = ImageBuf::from_bgra(unsafe { dib.as_slice().to_vec() }, w as u32, h as u32).expect("img");
-    let text = crate::ocr::recognize(&img).expect("ocr");
-    println!("ocr result: {text:?}");
+    let (text, engine) = crate::ocr::recognize_with_engine(&img).expect("ocr");
+    println!("ocr engine: {engine}, result: {text:?}");
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(compact.contains("Hello") || compact.contains("123"), "unexpected OCR result: {text:?}");
 }

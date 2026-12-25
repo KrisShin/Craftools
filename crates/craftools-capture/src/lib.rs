@@ -6,7 +6,7 @@
 //! - [`start_region_select_for_record`]：录屏选区浮层，拖拽选区完成后经 `on_action(Record(rect))` 回传；
 //! - [`pin_image_from_clipboard`]：读取剪贴板图片并在独立线程创建置顶贴图窗口；
 //! - [`pin_image_bytes`]：直接用 BGRA 像素创建贴图窗口（供合成结果/外部调用）；
-//! - [`ocr_available`]：系统 OCR 引擎是否可用（用于界面按能力可用性展示 OCR 入口）。
+//! - [`ocr_available`]：OCR 能力是否可用（已安装 PP-OCRv6 组件包或系统 OCR 语言包）。
 
 mod annot;
 mod bgra;
@@ -15,8 +15,10 @@ mod clipboard;
 mod draw;
 mod gdi;
 mod ocr;
+mod ort;
 mod paint;
 mod pin;
+mod ppocr;
 mod qr;
 mod save;
 mod scrollshot;
@@ -33,7 +35,8 @@ use anyhow::{bail, Context, Result};
 pub use bgra::ImageBuf;
 pub use pin::{pin_image_bytes, pin_image_from_clipboard};
 
-/// 系统 OCR 引擎是否可用；不可用时界面不展示 OCR 能力入口。
+/// OCR 能力是否可用（已安装 PP-OCRv6 组件包，或系统 Windows OCR 语言包可用）；
+/// 不可用时界面不展示 OCR 能力入口。
 pub fn ocr_available() -> bool {
     ocr::is_available()
 }
@@ -52,9 +55,9 @@ pub struct Rect {
 pub enum CaptureAction {
     /// 使用截图选区直接开始区域录屏（虚拟屏幕物理像素坐标）。
     Record(Rect),
-    /// 文字识别完成：返回已清理中文分隔空格的文本，由调用方展示可编辑结果窗口
-    /// （不再直接覆盖剪贴板并关闭）。
-    TextRecognized { text: String },
+    /// 文字识别完成：返回已清理中文分隔空格的文本与实际使用的识别引擎名称，
+    /// 由调用方展示可编辑结果窗口（不再直接覆盖剪贴板并关闭）。
+    TextRecognized { text: String, engine: String },
     /// 二维码解码完成：返回二维码内容，由调用方展示可编辑结果窗口。
     QrDecoded { text: String },
     /// 操作结果提示（例如 OCR 识别完成/失败、保存完成），用于驱动状态栏 Toast 或系统通知；
