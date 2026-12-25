@@ -30,7 +30,9 @@
 
 | 线程/执行体 | 归属 | 职责 |
 | :--- | :--- | :--- |
-| 主线程 | `craftools-app` (eframe/egui) | 窗口渲染、启动器搜索框/结果列表、设置页、独立预览窗口 |
+| 主线程 | `craftools-app` (eframe/egui) | 设置页渲染、独立预览窗口、应用事件/索引/托盘接线；启动器查询与文件动作（启动器视图由原生启动器线程承载） |
+| 原生启动器线程 | `craftools-ui::launcher` | 启动器 D2D/DComp 独立窗口（860×580，最小 640×420）；经 `LauncherBridge` 接收应用快照并回传查询/选择/动作命令，隐藏时停泊等待唤醒 |
+| 系统主题监听线程 | `craftools-app` | 每 700ms 只读查询 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`，仅在变化时通过 `Emitter` 唤醒主循环；不写注册表 |
 | 热键/托盘线程 | `craftools-app` | 创建 message-only 窗口，按 `HOTKEY_ACTIONS` 顺序 `RegisterHotKey` 注册非空绑定（ID 1..=10），`Shell_NotifyIconW` 托盘图标/菜单与隐藏态气泡提示（`NIM_MODIFY` + `NIF_INFO`，保存类通知记录待定位文件路径，点击气泡 `NIN_BALLOONUSERCLICK` 时在后台线程用 `explorer /select,` 定位文件）；收到事件通过 `std::sync::mpsc` 发给 UI、调用 `egui::Context::request_repaint()` 并向隐藏主窗口投递 `WM_PAINT` |
 | 索引构建线程池 | `craftools-index` | 多线程目录枚举、写分块快照（rayon 线程池） |
 | 变更监听线程 | `craftools-index` | 每根目录一个 `ReadDirectoryChangesW` 监听，脏目录防抖后重枚举更新内存 delta |
@@ -59,7 +61,7 @@
   - `screenshot_dir: Option<String>`、`recording_dir: Option<String>`
   - `record_fps: u32`（默认 30）
   - `pack_manifest_url: Option<String>`（预留，当前版本尚未读取，使用内置清单）
-  - `theme: String`（`dark` / `light`，默认 `dark`）、`liquid_glass: bool`（默认 `true`）
+  - `theme: String`（主题偏好：`system` 跟随 Windows 应用主题 / `dark` / `light`，默认 `dark`；`auto`/`follow` 作为手写别名按 `system` 解析）、`liquid_glass: bool`（默认 `true`）
   - `awake_mode: String`（`off` / `system` / `system_and_display`）、`awake_minutes: Option<u32>`（`None` = 无限期）、`awake_enabled: bool`（默认 `false`，保持唤醒当前开启意图；启动时按前两者自动恢复，定时到期或关闭时写回 `false`）
   - `bookmarks: Vec<Bookmark { name, url }>`（`bm:` 前缀搜索）
   - `keep_last_results: bool`（默认 `true`；关闭后隐藏启动器时清空上一次查询与结果）
@@ -234,6 +236,7 @@ pub fn rasterize_with_stroke_width(icon: Icon, size: u32, stroke_width: f32) -> 
 4. 应用层合成结果：结果列表行高固定 38px、图标底板 26px，所有状态共用 `result_row_layout(rect, kind)` 给出的固定几何（高亮铺满整行高度，仅横向内缩 1px；图标、两行文字起点、大小/修改时间列与行尾操作区坐标均与悬停/选中状态无关）；悬停即时命中（`row_hover_active`，不再有防抖延迟）并用 `animate_bool_with_time`（80ms）平滑过渡底色/描边/文字配色与行尾操作按钮透明度；`result_row_highlight` 在玻璃悬停/选中材质上叠加强调色（深浅主题均清晰），列表行高、图标、文字与各列坐标在所有状态下完全一致。`ScrollArea` 消费滚轮后若本帧存在 `smooth_scroll_delta` 则主动 `request_repaint()` 连续出帧，且应用空闲限流（`should_idle_throttle`）在有输入事件、拖动、在途立即重绘请求（动画）或滚动时不生效。快捷算术表达式（`calc::evaluate`）置顶为首条计算结果；`note:` 前缀查询/保存快捷笔记（`%LOCALAPPDATA%\Craftools\notes.json` 原子持久化），普通查询与「笔记」分类匹配笔记正文与详细描述，新建笔记默认置顶；置顶笔记（`Note.pinned`）固定为搜索框下方的可点击复制胶囊，普通搜索仅在关键词匹配时进入候选（匹配时优先于普通笔记），不再无条件占用结果首项；`app:`/`cmd:`/`bm:`/`note:` 前缀互斥过滤；结果图标经 `shell_icons`（`SHGetFileInfoW` + `GetIconInfo/GetDIBits`，文件优先真实路径再回退扩展名，Store 应用经 Appx 清单读取徽标资产）缓存为纹理，失败回退内置 SVG。结果行悬停经 `step_result_hover` 防抖（停留 45ms 生效、离开 90ms 清除）后在固定行高矩形内以静态底色高亮（`rect_filled`，无动画、无外投影、不改变行矩形高度/位置）；笔记结果行「编辑」在搜索面板内展开正文+详细内容内嵌编辑器（`NoteInlineEditor`，紧凑布局，Ctrl+Enter 保存、Esc 取消，不跳转设置页）。
 5. 状态栏显示 `stats()`：已索引条目数、是否正在扫描、缓存大小。
 6. `Enter` 的打开/定位动作由 app 通过 `ShellExecuteW` / `explorer /select,` 完成；计算结果复制数值到剪贴板，笔记项复制正文或写入新笔记；隐藏窗口时按 `keep_last_results` 决定是否清空上一次查询与结果。
+7. D2D 前端阶段 4 起，启动器视图由 `craftools-ui::launcher` 原生窗口承载：应用线程通过 `LauncherBridge` 下发 `LauncherModel` 快照并消费 `LauncherCommand` 命令，搜索、索引与文件动作仍在应用线程执行；设置页与独立预览窗口在后续阶段迁移前继续由 eframe 承载。原生启动器结果行暂用统一 `IconSlot` 文件类型图标（系统 Shell 图标尚未接入）。主题偏好为 `system` 时，系统主题监听线程触发解析后的主题实时同步到 egui、DWM 背景与原生窗口 `ThemeSync`。
 
 ### 4.2 截图 / 贴图
 
