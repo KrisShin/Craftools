@@ -1573,7 +1573,7 @@ fn ui_pack_settings(
         card_header(ui, &mut app.icons, Icon::Package, "可选组件包", p);
         ui.label(
             egui::RichText::new(
-                "OCR 等增强运行时按需安装到 %LOCALAPPDATA%\\Craftools\\packs；内置清单 URL 为占位示例，可用本地 zip 导入。",
+                "OCR 等增强运行时按需安装到 %LOCALAPPDATA%\\Craftools\\packs；组件包主源为魔搭社区仓库 KrisShin/Craftools-Packs，也可用本地 zip 导入。",
             )
             .size(11.5)
             .color(p.text_muted),

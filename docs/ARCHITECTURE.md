@@ -202,7 +202,7 @@ impl PackManager {
     pub fn install_blocking(&self, id: &str, progress: Option<Box<dyn Fn(f32) + Send>>) -> anyhow::Result<PathBuf>;
     pub fn install_from_file(&self, id: &str, archive: &Path) -> anyhow::Result<PathBuf>; // 离线导入 zip
     pub fn uninstall(&self, id: &str) -> anyhow::Result<()>;
-    pub fn builtin_manifest() -> PackManifest; // 内置示例 manifest（OCR 运行时/模型）
+    pub fn builtin_manifest() -> PackManifest; // 内置 manifest（OCR 运行时/模型，资产托管于魔搭社区仓库 KrisShin/Craftools-Packs）
 }
 // <root_dir>/state.json 原子写入：InstalledRecord / StateFile / STATE_FILE_NAME / STATE_SCHEMA
 ```
@@ -249,7 +249,7 @@ pub fn rasterize_with_stroke_width(icon: Icon, size: u32, stroke_width: f32) -> 
 
 ### 4.4 组件包与更新
 
-- 设置页“组件包”调用 `PackManager`：状态来自 `%LOCALAPPDATA%\Craftools\packs\<id>\<version>\`。
+- 设置页“组件包”调用 `PackManager`：状态来自 `%LOCALAPPDATA%\Craftools\packs\<id>\<version>\`；内置清单的下载地址指向魔搭社区仓库 `KrisShin/Craftools-Packs`（`resolve/master/<id>-<version>.zip`），清单副本与 SHA-256 见仓库内 `manifest.json`。
 - “检查更新”调用 `craftools-core::updater`；MSIX 打包副本不提供手动更新（exe 位于受保护的 WindowsApps 下无法自我替换），由 Microsoft Store 自动更新。
 
 ### 4.5 窗口玻璃、拖动与设置页

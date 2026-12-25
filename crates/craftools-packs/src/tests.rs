@@ -828,7 +828,7 @@ fn builtin_manifest_has_expected_entries() {
     let rt = m.find("onnxruntime-cpu").unwrap();
     assert_eq!(rt.kind, "runtime");
     assert_eq!(rt.name, "ONNX Runtime (CPU)");
-    assert!((15 * 1024 * 1024..=25 * 1024 * 1024).contains(&rt.size_bytes));
+    assert_eq!(rt.size_bytes, 4_573_700);
     assert!(rt.depends_on.is_empty());
     assert!(!rt.requires_elevation);
 
@@ -836,13 +836,13 @@ fn builtin_manifest_has_expected_entries() {
     assert_eq!(ocr.kind, "ocr-model");
     assert_eq!(ocr.name, "PP-OCRv6 Mobile 模型");
     assert_eq!(ocr.depends_on, vec!["onnxruntime-cpu".to_owned()]);
-    assert!((28 * 1024 * 1024..=32 * 1024 * 1024).contains(&ocr.size_bytes));
+    assert_eq!(ocr.size_bytes, 26_566_965);
     assert!(!ocr.requires_elevation);
 
     let gan = m.find("mi-gan-inpaint").unwrap();
     assert_eq!(gan.kind, "model");
     assert_eq!(gan.name, "MI-GAN 图像修补模型");
-    assert_eq!(gan.size_bytes, 27 * 1024 * 1024);
+    assert_eq!(gan.size_bytes, 24_523_466);
     assert!(gan.depends_on.is_empty());
     assert!(!gan.requires_elevation);
 
@@ -851,8 +851,20 @@ fn builtin_manifest_has_expected_entries() {
         assert!(is_safe_segment(&p.version), "version 必须可作目录名: {}", p.version);
         assert_eq!(p.sha256.len(), 64, "sha256 应为 64 位十六进制");
         assert!(p.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "sha256 格式非法");
+        assert!(p.sha256.bytes().any(|b| b != b'0'), "sha256 不应是占位值");
         assert!(!p.urls.is_empty());
-        assert!(p.urls.iter().all(|u| u.starts_with("https://")));
+        assert!(
+            p.urls.iter().all(|u| u.starts_with(
+                "https://modelscope.cn/models/KrisShin/Craftools-Packs/resolve/master/"
+            )),
+            "组件包应托管在魔搭社区仓库: {:?}",
+            p.urls
+        );
+        assert!(
+            p.urls.iter().any(|u| u.ends_with(&format!("{}-{}.zip", p.id, p.version))),
+            "下载地址应以组件包 id 与版本号命名: {:?}",
+            p.urls
+        );
     }
 
     // 序列化往返（manifest JSON 兼容）

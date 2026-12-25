@@ -41,7 +41,7 @@
 
 ## ADR-007 OCR 等增强能力做成可选组件包
 
-- **决定**：主程序不链接 ONNX Runtime、不包含 OCR 模型。`craftools-packs` 提供 manifest、下载（多镜像/本地导入）、SHA-256 校验、原子安装/卸载、依赖关系与进度。MVP 只交付包管理器本体与 UI 入口，OCR 推理引擎（PP-OCR ONNX + worker 进程）放到后续里程碑。截图 OCR 不属于该组件包链路，而是直接使用 Windows 内置 `Windows.Media.Ocr`（见 ADR-016）。
+- **决定**：主程序不链接 ONNX Runtime、不包含 OCR 模型。`craftools-packs` 提供 manifest、下载（多镜像/本地导入）、SHA-256 校验、原子安装/卸载、依赖关系与进度。MVP 只交付包管理器本体与 UI 入口，OCR 推理引擎（PP-OCR ONNX + worker 进程）放到后续里程碑。截图 OCR 不属于该组件包链路，而是直接使用 Windows 内置 `Windows.Media.Ocr`（见 ADR-016）。组件包资产（ONNX Runtime 1.20.1 CPU、PP-OCRv6 Mobile、MI-GAN）打包为 zip 后托管在魔搭社区仓库 `KrisShin/Craftools-Packs`，内置清单记录真实 URL 与 SHA-256；与 Bead 的 `Bead-OCR` 方案一致，国内可直连下载，不依赖 GitHub Releases。
 - **原因**：主程序保持 10 MB 级体积；引擎/运行时/模型解耦，按需下载到 `%LOCALAPPDATA%\Craftools\packs\`。
 
 ## ADR-008 预览使用系统能力

@@ -310,14 +310,12 @@ impl PackManager {
         Ok(())
     }
 
-    /// 内置示例清单（占位条目）：OCR 运行时、OCR 模型与可选的图像修补模型。
+    /// 内置组件包清单：OCR 运行时、OCR 模型与可选的图像修补模型。
     ///
-    /// 所有条目都标注为占位：`urls` 指向 `KrisShin/Craftools` Releases 的占位资源名，
-    /// `sha256` 为 64 个 `0` 的占位值，发布前需替换为真实地址与哈希。
+    /// 资产托管在魔搭社区仓库 `KrisShin/Craftools-Packs`（与 Bead 的 OCR 资产方案一致，
+    /// 国内可直连下载，不依赖 GitHub Releases）；`sha256` 与 `size_bytes` 对应仓库内实际 zip。
     pub fn builtin_manifest() -> PackManifest {
-        const RELEASE_BASE: &str = "https://github.com/KrisShin/Craftools/releases/latest/download";
-        const MB: u64 = 1024 * 1024;
-        let placeholder_sha = || "0".repeat(64);
+        const MODELSCOPE_BASE: &str = "https://modelscope.cn/models/KrisShin/Craftools-Packs/resolve/master";
 
         PackManifest {
             schema: 1,
@@ -325,47 +323,42 @@ impl PackManager {
                 PackManifestEntry {
                     id: "onnxruntime-cpu".to_owned(),
                     name: "ONNX Runtime (CPU)".to_owned(),
-                    description: "ONNX Runtime CPU 推理运行时（约 15–25 MB），OCR 引擎的底层运行时依赖。\
-                        占位条目：下载地址与 SHA-256 均为占位值，正式发布前需替换为真实资源。"
+                    description: "ONNX Runtime 1.20.1 CPU 推理运行时（Windows x64，含 onnxruntime.dll 与许可证），\
+                        OCR 引擎的底层运行时依赖。"
                         .to_owned(),
                     kind: "runtime".to_owned(),
                     version: "1.20.1".to_owned(),
-                    size_bytes: 20 * MB,
-                    sha256: placeholder_sha(),
-                    urls: vec![format!(
-                        "{RELEASE_BASE}/onnxruntime-cpu-{}.zip",
-                        "1.20.1"
-                    )],
+                    size_bytes: 4_573_700,
+                    sha256: "8e99cc8d1f4be7e8ae9492df370c85cf22688cc872df73edc77ef52ff57342b0".to_owned(),
+                    urls: vec![format!("{MODELSCOPE_BASE}/onnxruntime-cpu-1.20.1.zip")],
                     depends_on: Vec::new(),
                     requires_elevation: false,
                 },
                 PackManifestEntry {
                     id: "ppocr-mobile".to_owned(),
                     name: "PP-OCRv6 Mobile 模型".to_owned(),
-                    description: "PP-OCRv6 Mobile 离线文字识别模型（约 30 MB），支持中英/多语种识别，\
-                        用于截图取字等 OCR 功能；安装时自动安装 onnxruntime-cpu。\
-                        占位条目：下载地址与 SHA-256 均为占位值，正式发布前需替换为真实资源。"
+                    description: "PP-OCRv6 Mobile 离线文字识别模型（small 检测 + 识别，字符字典内嵌），\
+                        支持中英/多语种识别，用于截图取字等 OCR 功能；安装时自动安装 onnxruntime-cpu。"
                         .to_owned(),
                     kind: "ocr-model".to_owned(),
                     version: "6.0.0".to_owned(),
-                    size_bytes: 30 * MB,
-                    sha256: placeholder_sha(),
-                    urls: vec![format!("{RELEASE_BASE}/ppocr-mobile-{}.zip", "6.0.0")],
+                    size_bytes: 26_566_965,
+                    sha256: "03f2b2ad1dff36eaa8656967d60ce11421d31e42cfc0f90f07bedae01051b356".to_owned(),
+                    urls: vec![format!("{MODELSCOPE_BASE}/ppocr-mobile-6.0.0.zip")],
                     depends_on: vec!["onnxruntime-cpu".to_owned()],
                     requires_elevation: false,
                 },
                 PackManifestEntry {
                     id: "mi-gan-inpaint".to_owned(),
                     name: "MI-GAN 图像修补模型".to_owned(),
-                    description: "MI-GAN 图像修补（inpainting）模型（约 27 MB），可选组件，\
-                        用于擦除截图/贴图中的多余内容。\
-                        占位条目：下载地址与 SHA-256 均为占位值，正式发布前需替换为真实资源。"
+                    description: "MI-GAN 图像修补（inpainting）ONNX 模型（流水线 v2），可选组件，\
+                        用于擦除截图/贴图中的多余内容。"
                         .to_owned(),
                     kind: "model".to_owned(),
                     version: "1.0.0".to_owned(),
-                    size_bytes: 27 * MB,
-                    sha256: placeholder_sha(),
-                    urls: vec![format!("{RELEASE_BASE}/mi-gan-inpaint-{}.zip", "1.0.0")],
+                    size_bytes: 24_523_466,
+                    sha256: "f87e4934248e057277a4a548586de6808eaa0101e7b7e3032565b3272879dc86".to_owned(),
+                    urls: vec![format!("{MODELSCOPE_BASE}/mi-gan-inpaint-1.0.0.zip")],
                     depends_on: Vec::new(),
                     requires_elevation: false,
                 },
