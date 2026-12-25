@@ -1203,8 +1203,10 @@ struct Overlay {
     pointer_released_at: Option<Instant>,
     /// 截图选区完成时鼠标释放点（浮层客户区坐标），工具条据此贴近释放位置出现。
     sel_release: Option<(i32, i32)>,
-    /// 当前光标在浮层客户区的位置（用于绘制批注画笔粗细/颜色预览圆）。
+    /// 当前光标在浮层客户区的位置（用于线宽/颜色变化时即时刷新自定义画笔光标）。
     cursor: Option<(i32, i32)>,
+    /// 缓存的自定义画笔光标（十字 + 中心笔画预览圆），键变化时重建并销毁旧光标。
+    brush_cursor: Option<(BrushCursorKey, HCURSOR)>,
     /// 长截图模式使用的独立小型玻璃控制条窗口（独立窗口类，不进入冻结浮层绘制）。
     long_hud: HWND,
     /// 长截图模式显示在选区外侧的可穿透边框（4 条独立分层窗口，不拦截目标窗口鼠标）。
@@ -1275,6 +1277,11 @@ impl Drop for Overlay {
                     let _ = DestroyWindow(h);
                 }
             }
+            if let Some((_, c)) = self.brush_cursor.take() {
+                if !c.0.is_null() {
+                    let _ = DestroyCursor(c);
+                }
+            }
             LONG_HUD_PTR.with(|c| c.set(ptr::null_mut()));
             gdi::restore_object(self.back_dc.0, self.old_back_obj);
             for f in [self.font, self.ui_font, self.ui_font_bold] {
@@ -1286,27 +1293,186 @@ impl Drop for Overlay {
     }
 }
 
-/// 绘制批注十字光标中心的画笔预览圆：圆半径对应当前线宽（直径即笔画粗细），
-/// 整个圆面填充当前画笔颜色，边缘按底色明暗选择深/浅对比描边以便在任意截图上可见。
-fn paint_brush_cursor(
-    c: &mut Canvas,
+/// 自定义画笔光标缓存键：线宽、DPI 与当前颜色任一变化都需重建光标位图。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BrushCursorKey {
+    stroke_px: i32,
+    scale_milli: i32,
+    color: AnnotRgb,
+}
+
+/// 在预乘 BGRA 缓冲上叠加一个抗锯齿像素。
+fn brush_cursor_blend(data: &mut [u8], size: i32, x: i32, y: i32, color: Rgba, cov: f32) {
+    if x < 0 || y < 0 || x >= size || y >= size {
+        return;
+    }
+    let a = (cov.clamp(0.0, 1.0) * (color.a as f32 / 255.0)).clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let idx = ((y * size + x) * 4) as usize;
+    let inv = 1.0 - a;
+    data[idx] = (color.b as f32 * a + data[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    data[idx + 1] = (color.g as f32 * a + data[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    data[idx + 2] = (color.r as f32 * a + data[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    data[idx + 3] = (a * 255.0 + data[idx + 3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+}
+
+fn brush_cursor_fill_rect(data: &mut [u8], size: i32, x0: f32, y0: f32, x1: f32, y1: f32, color: Rgba) {
+    let px0 = (x0.floor() as i32 - 1).max(0);
+    let py0 = (y0.floor() as i32 - 1).max(0);
+    let px1 = (x1.ceil() as i32 + 1).min(size);
+    let py1 = (y1.ceil() as i32 + 1).min(size);
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = (x1 - x0).abs() * 0.5;
+    let hy = (y1 - y0).abs() * 0.5;
+    for y in py0..py1 {
+        let py = y as f32 + 0.5 - cy;
+        for x in px0..px1 {
+            let px = x as f32 + 0.5 - cx;
+            let qx = px.abs() - hx;
+            let qy = py.abs() - hy;
+            let sd = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0);
+            let cov = (0.5 - sd).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                brush_cursor_blend(data, size, x, y, color, cov);
+            }
+        }
+    }
+}
+
+fn brush_cursor_fill_circle(data: &mut [u8], size: i32, cx: f32, cy: f32, radius: f32, color: Rgba) {
+    if radius <= 0.0 {
+        return;
+    }
+    let x0 = ((cx - radius).floor() as i32 - 1).max(0);
+    let y0 = ((cy - radius).floor() as i32 - 1).max(0);
+    let x1 = ((cx + radius).ceil() as i32 + 1).min(size);
+    let y1 = ((cy + radius).ceil() as i32 + 1).min(size);
+    for y in y0..y1 {
+        let py = y as f32 + 0.5 - cy;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5 - cx;
+            let sd = (px * px + py * py).sqrt() - radius;
+            let cov = (0.5 - sd).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                brush_cursor_blend(data, size, x, y, color, cov);
+            }
+        }
+    }
+}
+
+fn brush_cursor_stroke_circle(
+    data: &mut [u8],
+    size: i32,
     cx: f32,
     cy: f32,
-    stroke_px: f32,
-    scale: f32,
-    color: AnnotRgb,
+    radius: f32,
+    width: f32,
+    color: Rgba,
 ) {
+    if radius <= 0.0 || width <= 0.0 {
+        return;
+    }
+    let half = width * 0.5;
+    let x0 = ((cx - radius - half).floor() as i32 - 1).max(0);
+    let y0 = ((cy - radius - half).floor() as i32 - 1).max(0);
+    let x1 = ((cx + radius + half).ceil() as i32 + 1).min(size);
+    let y1 = ((cy + radius + half).ceil() as i32 + 1).min(size);
+    for y in y0..y1 {
+        let py = y as f32 + 0.5 - cy;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5 - cx;
+            let sd = (px * px + py * py).sqrt() - radius;
+            let cov = (0.5 - (sd.abs() - half)).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                brush_cursor_blend(data, size, x, y, color, cov);
+            }
+        }
+    }
+}
+
+/// 生成画笔预览光标位图（预乘 BGRA）与热点坐标。
+///
+/// 之前把预览圆画在浮层缓冲上由系统 IDC_CROSS 叠在最上层：系统十字对底图做反相，
+/// 红圆与十字重合处会变成绿色，且圆只能跟随 WM_MOUSEMOVE 重绘而滞后于硬件光标。
+/// 现在把白色十字（带深色描边）与当前粗细/颜色的圆合成到同一个光标位图：
+/// 圆后绘制、覆盖在十字之上，由系统光标通道绘制，位置与十字严格同步且不反色。
+fn render_brush_cursor_image(stroke_px: f32, scale: f32, color: AnnotRgb) -> (i32, i32, Vec<u8>) {
     let s = scale.max(0.5);
     let r = (stroke_px * 0.5).max(1.0);
+    let ring_pad = (1.25 * s).max(1.0);
+    let arm = (16.0 * s).max(r + ring_pad + 8.0 * s);
+    let half = ((arm + 2.0 * s + 2.0).ceil() as i32).clamp(16, 126);
+    let size = half * 2 + 1;
+    let mut data = vec![0u8; (size as usize) * (size as usize) * 4];
+    let cx = half as f32 + 0.5;
+    let cy = half as f32 + 0.5;
+    let core_w = (1.0 * s).max(1.0);
+    let outline_w = (1.0 * s).max(1.0);
+    let outline = Rgba::new(12, 14, 20, 235);
+    let white = Rgba::opaque(255, 255, 255);
+    let cross_w = core_w + 2.0 * outline_w;
+    // 十字先画（深色描边垫底，白色十字芯叠上）。
+    brush_cursor_fill_rect(
+        &mut data,
+        size,
+        cx - arm - outline_w,
+        cy - cross_w * 0.5,
+        cx + arm + outline_w,
+        cy + cross_w * 0.5,
+        outline,
+    );
+    brush_cursor_fill_rect(
+        &mut data,
+        size,
+        cx - cross_w * 0.5,
+        cy - arm - outline_w,
+        cx + cross_w * 0.5,
+        cy + arm + outline_w,
+        outline,
+    );
+    brush_cursor_fill_rect(&mut data, size, cx - arm, cy - core_w * 0.5, cx + arm, cy + core_w * 0.5, white);
+    brush_cursor_fill_rect(&mut data, size, cx - core_w * 0.5, cy - arm, cx + core_w * 0.5, cy + arm, white);
+    // 圆最后绘制，整圆填充当前画笔颜色，覆盖十字中心；边缘按底色明暗作对比描边。
     let lum = 299 * color.r as u32 + 587 * color.g as u32 + 114 * color.b as u32;
     let ring = if lum > 150_000 {
         Rgba::new(20, 24, 32, 235)
     } else {
         Rgba::new(255, 255, 255, 240)
     };
-    c.fill_circle(cx, cy, r + 1.25 * s, Rgba::new(0, 0, 0, 96));
-    c.fill_circle(cx, cy, r, Rgba::opaque(color.r, color.g, color.b));
-    c.stroke_circle(cx, cy, r, (1.25 * s).max(1.0), ring);
+    brush_cursor_fill_circle(&mut data, size, cx, cy, r + ring_pad, Rgba::new(0, 0, 0, 165));
+    brush_cursor_fill_circle(&mut data, size, cx, cy, r, Rgba::opaque(color.r, color.g, color.b));
+    brush_cursor_stroke_circle(&mut data, size, cx, cy, r, ring_pad, ring);
+    (size, half, data)
+}
+
+/// 由像素缓冲创建透明度光标；热点位于位图中心（半宽/半高取整像素）。
+unsafe fn create_brush_cursor(stroke_px: f32, scale: f32, color: AnnotRgb) -> Option<HCURSOR> {
+    let (size, hotspot, pixels) = render_brush_cursor_image(stroke_px, scale, color);
+    let mut dib = Dib::new(size, size)?;
+    dib.as_mut_slice().copy_from_slice(&pixels);
+    // 1bpp 掩码全 0：现代 Windows 以 32bpp 颜色位图的 alpha 通道做透明混合，掩码只需合法存在。
+    let mask_stride = (size as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0u8; mask_stride * size as usize];
+    let mask = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr().cast()));
+    if mask.0.is_null() {
+        return None;
+    }
+    let info = ICONINFO {
+        fIcon: false.into(),
+        xHotspot: hotspot as u32,
+        yHotspot: hotspot as u32,
+        hbmMask: mask,
+        hbmColor: dib.bmp,
+    };
+    let icon = CreateIconIndirect(&info);
+    let _ = DeleteObject(HGDIOBJ(mask.0));
+    match icon {
+        Ok(h) if !h.0.is_null() => Some(HCURSOR(h.0)),
+        _ => None,
+    }
 }
 
 unsafe fn make_font(px: i32, weight: i32) -> HFONT {
@@ -1453,47 +1619,11 @@ impl Overlay {
         })
     }
 
-    fn update_cursor_preview(&mut self, cx: i32, cy: i32) {
-        let old = self
-            .cursor
-            .and_then(|(x, y)| self.brush_preview_rect_at(x, y));
-        self.cursor = Some((cx, cy));
-        let new = self.brush_preview_rect_at(cx, cy);
-        let dirty = match (old, new) {
-            (Some(a), Some(b)) => Some(union_rect(a, b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        if let Some(d) = dirty {
-            self.invalidate_clamped(d);
-        }
-    }
-
-    /// 线宽/颜色/工具变化后立即重绘当前光标位置的预览圆，无需移动鼠标。
-    fn invalidate_brush_preview(&self) {
+    /// 线宽/颜色/工具变化后立即用新参数重建并应用当前光标位置的自定义画笔光标，无需移动鼠标。
+    fn invalidate_brush_preview(&mut self) {
         if let Some((cx, cy)) = self.cursor {
-            if let Some(r) = self.brush_preview_rect_at(cx, cy) {
-                self.invalidate_clamped(r);
-            }
+            let _ = self.apply_cursor(cx, cy);
         }
-    }
-
-    fn paint_brush_preview(&self, c: &mut Canvas) {
-        let Some((cx, cy)) = self.cursor else {
-            return;
-        };
-        if self.brush_preview_rect_at(cx, cy).is_none() {
-            return;
-        }
-        let color = self.current_color;
-        paint_brush_cursor(
-            c,
-            cx as f32 + 0.5,
-            cy as f32 + 0.5,
-            self.stroke() as f32,
-            self.scale,
-            color,
-        );
     }
 
     fn new(hwnd: HWND, screen: CapturedScreen, opts: CaptureOptions, select_for_record: bool) -> Option<Overlay> {
@@ -1564,6 +1694,7 @@ impl Overlay {
             pointer_released_at: None,
             sel_release: None,
             cursor: None,
+            brush_cursor: None,
             long_hud: HWND::default(),
             long_borders: Vec::new(),
             long_corners: Vec::new(),
@@ -1907,7 +2038,6 @@ impl Overlay {
                 Rgba::new(255, 255, 255, 34),
             );
         }
-        self.paint_brush_preview(c);
         if self.selecting || self.toolbar.is_empty() {
             return;
         }
@@ -2560,12 +2690,46 @@ impl Overlay {
         }
     }
 
-    fn apply_cursor(&self, x: i32, y: i32) {
-        unsafe {
-            if let Ok(c) = LoadCursorW(HINSTANCE(ptr::null_mut()), self.cursor_at(x, y)) {
-                SetCursor(c);
+    /// 返回当前坐标可用的自定义画笔光标；键（线宽/颜色/DPI）变化时重建并释放旧光标。
+    fn brush_cursor_handle(&mut self, x: i32, y: i32) -> Option<HCURSOR> {
+        self.brush_preview_rect_at(x, y)?;
+        let key = BrushCursorKey {
+            stroke_px: self.stroke(),
+            scale_milli: (self.scale * 1000.0).round() as i32,
+            color: self.current_color,
+        };
+        if let Some((cached_key, handle)) = self.brush_cursor {
+            if cached_key == key && !handle.0.is_null() {
+                return Some(handle);
             }
         }
+        let created = unsafe { create_brush_cursor(key.stroke_px as f32, self.scale, key.color) }?;
+        if let Some((_, old)) = self.brush_cursor.replace((key, created)) {
+            unsafe {
+                // 先把新光标设为当前光标再销毁旧句柄，避免销毁正在使用的光标。
+                let _ = SetCursor(created);
+                if !old.0.is_null() {
+                    let _ = DestroyCursor(old);
+                }
+            }
+        }
+        Some(created)
+    }
+
+    fn apply_cursor(&mut self, x: i32, y: i32) -> bool {
+        if let Some(c) = self.brush_cursor_handle(x, y) {
+            unsafe {
+                let _ = SetCursor(c);
+            }
+            return true;
+        }
+        unsafe {
+            if let Ok(c) = LoadCursorW(HINSTANCE(ptr::null_mut()), self.cursor_at(x, y)) {
+                let _ = SetCursor(c);
+                return true;
+            }
+        }
+        false
     }
 
     fn hit_annotation(&self, x: i32, y: i32) -> Option<usize> {
@@ -3139,7 +3303,7 @@ impl Overlay {
     }
 
     fn on_mouse_move(&mut self, cx: i32, cy: i32) {
-        self.update_cursor_preview(cx, cy);
+        self.cursor = Some((cx, cy));
         if self.slider_dragging {
             self.update_stroke_from_x(cx);
             return;
@@ -3148,7 +3312,7 @@ impl Overlay {
             self.update_color_from_x(cx);
             return;
         }
-        self.apply_cursor(cx, cy);
+        let _ = self.apply_cursor(cx, cy);
         if let Some(drag) = self.sel_resize_drag {
             let new_sel = resize_selection_rect(
                 drag.orig,
@@ -5217,12 +5381,8 @@ impl Overlay {
                 if hit == HTCLIENT {
                     let (sx, sy) = wutil::cursor_pos();
                     let (cx, cy) = (sx - self.ox, sy - self.oy);
-                    let id = self.cursor_at(cx, cy);
-                    unsafe {
-                        if let Ok(c) = LoadCursorW(HINSTANCE(ptr::null_mut()), id) {
-                            SetCursor(c);
-                            return Some(LRESULT(1));
-                        }
+                    if self.apply_cursor(cx, cy) {
+                        return Some(LRESULT(1));
                     }
                 }
                 None
@@ -5533,44 +5693,44 @@ mod tests {
         assert!(on_line[0] > 150 && on_line[2] < 120, "freehand pixel={on_line:?}");
     }
     #[test]
-    fn brush_cursor_preview_ring_matches_stroke_width_and_center_uses_current_color() {
-        let (w, h) = (120i32, 120i32);
-        let mut data = vec![0u8; (w * h * 4) as usize];
-        for i in (0..data.len()).step_by(4) {
-            data[i] = 30;
-            data[i + 1] = 30;
-            data[i + 2] = 30;
-            data[i + 3] = 255;
-        }
-        {
-            let mut c = Canvas::new(&mut data, w, h);
-            paint_brush_cursor(&mut c, 60.5, 60.5, 20.0, 1.0, RED);
-        }
+    fn brush_cursor_ring_covers_crosshair_and_matches_stroke_width() {
+        let (size, hotspot, data) = render_brush_cursor_image(20.0, 1.0, RED);
+        assert_eq!(size, hotspot * 2 + 1);
         let pixel = |x: i32, y: i32| -> [u8; 4] {
-            let i = ((y * w + x) * 4) as usize;
+            let i = ((y * size + x) * 4) as usize;
             [data[i], data[i + 1], data[i + 2], data[i + 3]]
         };
-        let center = pixel(60, 60);
+        // 圆心与十字重合处必须是当前画笔红色（不透明覆盖十字，而不是白色或反相的绿色）。
+        let center = pixel(hotspot, hotspot);
+        assert_eq!(center[3], 255);
         assert!(
-            center[2] > 150 && center[0] < 120,
-            "center must show current brush color: {center:?}"
+            center[2] > 180 && center[0] < 120,
+            "center must be covered by current brush color: {center:?}"
         );
-        // 线宽 20px → 半径 10px；距圆心 7px 处也应被当前画笔颜色填满，而不是只有中心小点。
-        let inner = pixel(67, 60);
+        let inner = pixel(hotspot + 7, hotspot);
+        assert_eq!(inner[3], 255);
         assert!(
-            inner[2] > 150 && inner[0] < 120,
+            inner[2] > 180 && inner[0] < 120,
             "whole preview circle should be filled with brush color: {inner:?}"
         );
-        let ring = pixel(70, 60);
-        assert!(
-            ring[0] > 150 && ring[1] > 150 && ring[2] > 150,
-            "ring should sit at radius = stroke/2: {ring:?}"
-        );
-        let outside = pixel(80, 60);
-        assert!(
-            outside[0] < 80 && outside[1] < 80 && outside[2] < 80,
-            "outside preview must stay background: {outside:?}"
-        );
+        // 圆外的十字横臂仍为白色（不透明白色，带描边）。
+        let arm = pixel(hotspot + 12, hotspot);
+        assert_eq!(arm, [255, 255, 255, 255]);
+        // 圆边界外侧透明，不遮挡底图。
+        let outside = pixel(0, 0);
+        assert_eq!(outside[3], 0);
+    }
+
+    #[test]
+    fn brush_cursor_creation_returns_valid_handle_for_thin_and_thick_strokes() {
+        for stroke in [1.0f32, 4.0, 24.0] {
+            let cursor = unsafe { create_brush_cursor(stroke, 1.0, RED) }
+                .unwrap_or_else(|| panic!("create cursor for stroke {stroke}"));
+            assert!(!cursor.0.is_null());
+            unsafe {
+                let _ = DestroyCursor(cursor);
+            }
+        }
     }
 
     #[test]
