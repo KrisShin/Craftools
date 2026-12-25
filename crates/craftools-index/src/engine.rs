@@ -747,28 +747,56 @@ impl EngineInner {
                 s = e;
             }
         }
-        let per_piece: Vec<Vec<Cand>> = if pieces.is_empty() {
-            Vec::new()
-        } else {
-            pieces
+        let scan_chunks = |allow_fuzzy: bool, min_quality: u8, global: &mut TopK| {
+            if pieces.is_empty() {
+                return;
+            }
+            let per_piece: Vec<Vec<Cand>> = pieces
                 .par_iter()
                 .map(|&(ci, s, e)| {
                     let chunk = &chunks[ci as usize];
                     let mut topk = TopK::new(&chunks, limit);
-                    query::scan_range(ci, chunk, s, e, &q, &delta, limit, &mut topk);
+                    query::scan_range(
+                        ci,
+                        chunk,
+                        s,
+                        e,
+                        &q,
+                        &delta,
+                        limit,
+                        allow_fuzzy,
+                        min_quality,
+                        &mut topk,
+                    );
                     topk.into_vec()
                 })
-                .collect()
+                .collect();
+            for v in per_piece {
+                for c in v {
+                    global.offer(c);
+                }
+            }
         };
+        // 第一阶段：字面量 + 拼音。只有第一阶段零命中且存在可模糊词项时，
+        // 第二阶段才扫描仅由模糊匹配命中的候选；有字面量/拼音结果时不追加模糊噪声，
+        // 同时让常见查询完全跳过模糊扫描成本。
         let mut global = TopK::new(&chunks, limit);
-        for v in per_piece {
-            for c in v {
-                global.offer(c);
+        scan_chunks(false, 0, &mut global);
+        let mut delta_hits = if delta.entries.is_empty() {
+            Vec::new()
+        } else {
+            query::scan_delta(&delta, &q, limit, false, 0)
+        };
+        if global.len() + delta_hits.len() == 0 && q.may_fuzzy() {
+            let fuzzy_min = crate::smart::Q_FUZZY_SUBSEQ;
+            scan_chunks(true, fuzzy_min, &mut global);
+            if !delta.entries.is_empty() {
+                delta_hits.extend(query::scan_delta(&delta, &q, limit, true, fuzzy_min));
             }
         }
         let cands = global.into_vec();
 
-        let mut items: Vec<FinalItem> = Vec::with_capacity(cands.len() + 8);
+        let mut items: Vec<FinalItem> = Vec::with_capacity(cands.len() + delta_hits.len() + 8);
         let mut chunk_caches: HashMap<u32, HashMap<u32, String>> = HashMap::new();
         for c in cands {
             let ch = &chunks[c.chunk as usize];
@@ -798,23 +826,21 @@ impl EngineInner {
                 },
             });
         }
-        if !delta.entries.is_empty() {
-            for h in query::scan_delta(&delta, &q, limit) {
-                let e = h.entry;
-                let name_lower = e.name.bytes().map(|b| b.to_ascii_lowercase()).collect();
-                items.push(FinalItem {
-                    quality: h.quality,
-                    name_lower,
-                    path_lower: e.path_key.into_bytes(),
-                    result: SearchResult {
-                        path: PathBuf::from(&e.path),
-                        name: e.name,
-                        is_dir: e.is_dir,
-                        size: if e.is_dir { 0 } else { e.size },
-                        modified: e.modified,
-                    },
-                });
-            }
+        for h in delta_hits {
+            let e = h.entry;
+            let name_lower = e.name.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            items.push(FinalItem {
+                quality: h.quality,
+                name_lower,
+                path_lower: e.path_key.clone().into_bytes(),
+                result: SearchResult {
+                    path: PathBuf::from(&e.path),
+                    name: e.name,
+                    is_dir: e.is_dir,
+                    size: if e.is_dir { 0 } else { e.size },
+                    modified: e.modified,
+                },
+            });
         }
         items.sort_by(|a, b| {
             a.quality

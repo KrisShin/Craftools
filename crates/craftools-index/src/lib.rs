@@ -14,6 +14,7 @@ mod format;
 mod query;
 mod reconcile;
 mod rules;
+mod smart;
 mod util;
 mod watcher;
 
@@ -24,6 +25,10 @@ use std::time::{Duration, Instant};
 
 pub use format::{Manifest, FORMAT_VERSION};
 pub use rules::default_rules as default_exclusion_rules;
+// 启动器中的应用/命令/书签/笔记等非索引结果复用同一套字面量 + 拼音 + 模糊匹配，
+// 避免两处实现语义漂移。返回值越低匹配越好（0 完全相等 … 6 单字符容错）；
+// `match_text_basic` 只做字面量与拼音，供长辅助字段（关键字/URL）避免模糊噪声。
+pub use smart::{match_text, match_text_basic, match_text_query};
 
 #[derive(Clone, Debug)]
 pub struct IndexOptions {

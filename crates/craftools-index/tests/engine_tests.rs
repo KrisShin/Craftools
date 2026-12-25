@@ -786,7 +786,8 @@ fn startup_reconcile_catches_offline_changes() {
         engine.error_count()
     );
     assert!(
-        wait_search(&engine, "file1", |r| r.is_empty()),
+        // 模糊匹配开启后缺失的 file1 可能以单字符容错命中 file2，只断言被删条目已消失。
+        wait_search(&engine, "file1", |r| r.iter().all(|x| x.name != "file1.txt")),
         "reconcile missed deleted file"
     );
     assert!(
@@ -1084,4 +1085,58 @@ fn index_data_dir_inside_root_is_auto_excluded() {
     assert_eq!(engine2.stats().entries, entries);
     assert!(engine2.search("planted_inside_data", 10).is_empty());
     engine2.shutdown();
+}
+
+#[test]
+fn pinyin_multi_keyword_and_fuzzy_queries_match_built_snapshot_entries() {
+    let tmp = TempDir::new("smart");
+    let root = tmp.path().join("root");
+    let data = tmp.path().join("data");
+    write_file(&root.join("年度报告.docx"), b"a");
+    write_file(&root.join("深度报告.md"), b"b");
+    write_file(&root.join("重庆火锅.txt"), b"c");
+    write_file(&root.join("我的文档.txt"), b"d");
+    write_file(&root.join("Windows PowerShell.lnk"), b"e");
+    write_file(&root.join("report.pdf"), b"f");
+
+    let engine = SearchEngine::open(opts_for(&root, &data, vec![])).unwrap();
+    engine.start();
+    assert!(
+        engine.wait_until_ready(Duration::from_secs(30)),
+        "build did not finish: {:?}",
+        engine.stats()
+    );
+
+    // 拼音首字母、全拼与中间起始都命中中文名
+    assert_eq!(names(&engine.search("ndbg", 10)), vec!["年度报告.docx"]);
+    assert_eq!(names(&engine.search("niandubaogao", 10)), vec!["年度报告.docx"]);
+    assert_eq!(names(&engine.search("wd", 10)), vec!["我的文档.txt"]);
+    let both_reports = names(&engine.search("bg", 10));
+    assert!(both_reports.contains(&"年度报告.docx".to_string()), "{both_reports:?}");
+    assert!(both_reports.contains(&"深度报告.md".to_string()), "{both_reports:?}");
+    // 多音字任意常见读音可命中
+    assert_eq!(names(&engine.search("cqhg", 10)), vec!["重庆火锅.txt"]);
+
+    // 空格分割多关键字 AND，顺序无关；任一关键字缺失即不命中
+    assert_eq!(names(&engine.search("报告 docx", 10)), vec!["年度报告.docx"]);
+    assert_eq!(names(&engine.search("docx 报告", 10)), vec!["年度报告.docx"]);
+    assert!(engine.search("报告 pdf", 10).is_empty());
+    assert_eq!(names(&engine.search("ndbg docx", 10)), vec!["年度报告.docx"]);
+
+    // 模糊子序列与单字符容错补位
+    assert_eq!(names(&engine.search("pwsh", 10)), vec!["Windows PowerShell.lnk"]);
+    assert_eq!(names(&engine.search("reprot", 10)), vec!["report.pdf"]);
+    assert_eq!(names(&engine.search("repot", 10)), vec!["report.pdf"]);
+
+    // 引号短语保持字面量，不启用拼音/模糊
+    assert!(engine.search("\"ndbg\"", 10).is_empty());
+    assert!(engine.search("\"reprot\"", 10).is_empty());
+
+    engine.shutdown();
+
+    // mmap 重载后结果一致
+    let reopened = SearchEngine::open_existing(&data).unwrap();
+    assert_eq!(names(&reopened.search("ndbg docx", 10)), vec!["年度报告.docx"]);
+    assert_eq!(names(&reopened.search("pwsh", 10)), vec!["Windows PowerShell.lnk"]);
+    reopened.shutdown();
 }

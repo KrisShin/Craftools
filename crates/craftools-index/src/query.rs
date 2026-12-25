@@ -2,6 +2,7 @@
 
 use crate::delta::DeltaEntry;
 use crate::format::{Chunk, META_IS_DIR};
+use crate::smart::{self, Scratch};
 use memchr::{memchr, memchr2};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -30,8 +31,10 @@ pub struct DateCond {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Clause {
-    /// 文件名子串（needle 为 ASCII 小写字节）
+    /// 文件名字面量子串（needle 为 ASCII 小写字节；引号短语保持字面量）
     NameSubstr(Vec<u8>),
+    /// 文件名智能词项（字面量 → 拼音 → 模糊，needle 为 ASCII 小写字节）
+    NameSmart(Vec<u8>),
     /// 文件名通配符（`*`/`?`，ASCII 折叠）
     NameWildcard(Vec<u8>),
     /// 完整路径子串（needle 为小写、`/` 已归一为 `\`）
@@ -55,8 +58,6 @@ pub struct Term {
 #[derive(Clone, Debug)]
 pub struct Group {
     pub terms: Vec<Term>,
-    /// 用于计算匹配质量的名称子句（组内第一个正向名称词项）
-    pub primary: Option<Clause>,
 }
 
 /// 顶层为 OR，组内为 AND。
@@ -74,12 +75,20 @@ impl Query {
             .iter()
             .any(|g| g.terms.iter().any(|t| matches!(t.clause, Clause::Size(_) | Clause::Date(_))))
     }
+    /// 是否存在可能触发模糊匹配的智能词项（用于跳过第二阶段扫描）。
+    pub fn may_fuzzy(&self) -> bool {
+        self.groups.iter().any(|g| {
+            g.terms
+                .iter()
+                .any(|t| matches!(&t.clause, Clause::NameSmart(n) if smart::may_fuzzy(n)))
+        })
+    }
 }
 
 fn clause_cost(c: &Clause) -> u8 {
     match c {
         Clause::DirOnly | Clause::FileOnly => 0,
-        Clause::NameSubstr(_) | Clause::NameWildcard(_) => 1,
+        Clause::NameSubstr(_) | Clause::NameSmart(_) | Clause::NameWildcard(_) => 1,
         Clause::Ext(_) => 2,
         Clause::PathSubstr(_) | Clause::PathWildcard(_) => 3,
         Clause::Size(_) | Clause::Date(_) => 4,
@@ -178,6 +187,8 @@ fn term_clause(s: &str, allow_wildcard: bool) -> Clause {
         }
     } else if wild {
         Clause::NameWildcard(name_needle(s))
+    } else if allow_wildcard {
+        Clause::NameSmart(name_needle(s))
     } else {
         Clause::NameSubstr(name_needle(s))
     }
@@ -263,18 +274,8 @@ pub fn parse_query(input: &str) -> Query {
         if terms.is_empty() {
             continue;
         }
-        let primary = terms
-            .iter()
-            .find(|t| {
-                !t.negated
-                    && matches!(
-                        t.clause,
-                        Clause::NameSubstr(_) | Clause::NameWildcard(_)
-                    )
-            })
-            .map(|t| t.clause.clone());
         terms.sort_by_key(|t| clause_cost(&t.clause));
-        groups.push(Group { terms, primary });
+        groups.push(Group { terms });
     }
     Query { groups }
 }
@@ -638,60 +639,72 @@ impl<'a, 'b> EvalState<'a, 'b> {
         self.path_buf.as_ref().expect("path built").1.as_str()
     }
 
-    fn eval(&mut self, c: &Clause) -> bool {
+    fn eval_quality(
+        &mut self,
+        c: &Clause,
+        allow_fuzzy: bool,
+        scratch: &mut Scratch,
+    ) -> Option<u8> {
         match c {
-            Clause::NameSubstr(n) => contains_ignore_ascii_case(self.e.name, n),
-            Clause::NameWildcard(p) => glob_match(p, self.e.name),
-            Clause::Ext(list) => ext_matches(self.e.name, list),
-            Clause::DirOnly => self.e.is_dir,
-            Clause::FileOnly => !self.e.is_dir,
-            Clause::Size(cond) => size_matches(cond, self.e.size),
-            Clause::Date(cond) => date_matches(cond, self.e.mtime),
+            Clause::NameSubstr(n) => smart::literal_quality(self.e.name, n),
+            Clause::NameSmart(n) => smart::match_name_buf(self.e.name, n, allow_fuzzy, scratch),
+            Clause::NameWildcard(p) => {
+                if !glob_match(p, self.e.name) {
+                    return None;
+                }
+                if !p.iter().any(|&b| b == b'*' || b == b'?')
+                    && self.e.name.eq_ignore_ascii_case(p)
+                {
+                    Some(smart::Q_EXACT)
+                } else {
+                    Some(smart::Q_SUBSTR)
+                }
+            }
+            Clause::Ext(list) => ext_matches(self.e.name, list).then_some(0),
+            Clause::DirOnly => self.e.is_dir.then_some(0),
+            Clause::FileOnly => (!self.e.is_dir).then_some(0),
+            Clause::Size(cond) => size_matches(cond, self.e.size).then_some(0),
+            Clause::Date(cond) => date_matches(cond, self.e.mtime).then_some(0),
             Clause::PathSubstr(n) => {
                 let p = self.path_lower();
-                contains_ignore_ascii_case(p.as_bytes(), n)
+                contains_ignore_ascii_case(p.as_bytes(), n).then_some(0)
             }
             Clause::PathWildcard(p) => {
                 let path = self.path_lower();
-                glob_match(p, path.as_bytes())
+                glob_match(p, path.as_bytes()).then_some(0)
             }
         }
     }
 
-    fn quality(&self, g: &Group) -> u8 {
-        let name = self.e.name;
-        match &g.primary {
-            Some(Clause::NameSubstr(n)) => {
-                if name.eq_ignore_ascii_case(n) {
-                    0
-                } else if name.len() >= n.len() && name[..n.len()].eq_ignore_ascii_case(n) {
-                    1
-                } else {
-                    2
-                }
-            }
-            Some(Clause::NameWildcard(p))
-                if !p.iter().any(|&b| b == b'*' || b == b'?') && name.eq_ignore_ascii_case(p) => {
-                    0
-                }
-            _ => 2,
-        }
-    }
-
-    /// 命中返回匹配质量（0 完全相等 / 1 前缀 / 2 子串或其他），否则返回 None。
-    pub fn matches(&mut self, q: &Query) -> Option<u8> {
+    /// 命中返回匹配质量（越低越好：0 完全相等 / 1 前缀 / 2 子串 / 3 拼音前缀 /
+    /// 4 拼音子串 / 5 模糊子序列 / 6 单字符容错），未命中返回 None。
+    /// 多关键字组取各正向词项中最差质量，保证所有关键词都参与排序。
+    pub fn matches(
+        &mut self,
+        q: &Query,
+        allow_fuzzy: bool,
+        scratch: &mut Scratch,
+    ) -> Option<u8> {
         let mut best: Option<u8> = None;
         for g in &q.groups {
             let mut ok = true;
+            let mut qual = 0u8;
             for t in &g.terms {
-                let m = self.eval(&t.clause);
-                if m == t.negated {
-                    ok = false;
-                    break;
+                let m = self.eval_quality(&t.clause, allow_fuzzy, scratch);
+                if t.negated {
+                    if m.is_some() {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    let Some(qv) = m else {
+                        ok = false;
+                        break;
+                    };
+                    qual = qual.max(qv);
                 }
             }
             if ok {
-                let qual = self.quality(g);
                 best = Some(match best {
                     Some(b) => b.min(qual),
                     None => qual,
@@ -736,6 +749,10 @@ impl<'a> TopK<'a> {
 
     pub fn into_vec(self) -> Vec<Cand> {
         self.heap
+    }
+
+    pub fn len(&self) -> usize {
+        self.heap.len()
     }
 
     fn ensure_cache(&mut self, ci: usize) {
@@ -832,6 +849,8 @@ impl<'a> TopK<'a> {
 }
 
 /// 扫描 chunk 的 [start, end) 区间，返回至多 `limit` 个最佳候选（未排序）。
+/// `allow_fuzzy` 为 false 时只做字面量与拼音匹配；为 true 时启用模糊匹配，
+/// 并只接受质量值 ≥ `min_quality` 的候选（第二阶段用于跳过已经命中的非模糊条目）。
 #[allow(clippy::too_many_arguments)]
 pub fn scan_range(
     chunk_idx: u32,
@@ -841,9 +860,12 @@ pub fn scan_range(
     q: &Query,
     delta: &crate::delta::Delta,
     _limit: usize,
+    allow_fuzzy: bool,
+    min_quality: u8,
     out: &mut TopK,
 ) {
     let mut cache: HashMap<u32, String> = HashMap::new();
+    let mut scratch = Scratch::new();
     let need_cold = q.need_cold();
     let check_delta = delta.has_filter();
     let check_prefix = !delta.deleted_prefixes.is_empty();
@@ -867,7 +889,10 @@ pub fn scan_range(
             pre_path_key: None,
         };
         let mut st = EvalState::new(e, &mut cache);
-        if let Some(quality) = st.matches(q) {
+        if let Some(quality) = st.matches(q, allow_fuzzy, &mut scratch) {
+            if quality < min_quality {
+                continue;
+            }
             if check_delta {
                 if delta.is_ref_hidden(uid, i as u32) {
                     continue;
@@ -896,8 +921,15 @@ pub struct DeltaHit {
 }
 
 /// 匹配 delta 层的新增/更新条目（删除集不参与）。
-pub fn scan_delta(delta: &crate::delta::Delta, q: &Query, limit: usize) -> Vec<DeltaHit> {
+pub fn scan_delta(
+    delta: &crate::delta::Delta,
+    q: &Query,
+    limit: usize,
+    allow_fuzzy: bool,
+    min_quality: u8,
+) -> Vec<DeltaHit> {
     let mut cache: HashMap<u32, String> = HashMap::new();
+    let mut scratch = Scratch::new();
     let need_cold = q.need_cold();
     let mut hits: Vec<DeltaHit> = Vec::new();
     for e in delta.entries.values() {
@@ -914,7 +946,10 @@ pub fn scan_delta(delta: &crate::delta::Delta, q: &Query, limit: usize) -> Vec<D
             continue;
         }
         let mut st = EvalState::new(er, &mut cache);
-        if let Some(quality) = st.matches(q) {
+        if let Some(quality) = st.matches(q, allow_fuzzy, &mut scratch) {
+            if quality < min_quality {
+                continue;
+            }
             hits.push(DeltaHit {
                 quality,
                 entry: e.clone(),
@@ -950,7 +985,7 @@ mod tests {
         let q = parse_query("alpha beta");
         assert_eq!(q.groups.len(), 1);
         assert_eq!(q.groups[0].terms.len(), 2);
-        assert_eq!(q.groups[0].terms[0].clause, Clause::NameSubstr(b"alpha".to_vec()));
+        assert_eq!(q.groups[0].terms[0].clause, Clause::NameSmart(b"alpha".to_vec()));
         assert!(!q.groups[0].terms[0].negated);
 
         let q = parse_query("a|b");
@@ -963,7 +998,7 @@ mod tests {
         let q = parse_query("foo !bar");
         assert!(!q.groups[0].terms[0].negated);
         assert!(q.groups[0].terms[1].negated);
-        assert_eq!(q.groups[0].terms[1].clause, Clause::NameSubstr(b"bar".to_vec()));
+        assert_eq!(q.groups[0].terms[1].clause, Clause::NameSmart(b"bar".to_vec()));
 
         let q = parse_query("!\"two words\"");
         assert_eq!(q.groups[0].terms[0].clause, Clause::NameSubstr(b"two words".to_vec()));
@@ -987,7 +1022,7 @@ mod tests {
         // 过滤项与普通词项按代价排序（名称词项先求值）
         let q = parse_query("ext:pdf report");
         assert_eq!(q.groups[0].terms.len(), 2);
-        assert_eq!(q.groups[0].terms[0].clause, Clause::NameSubstr(b"report".to_vec()));
+        assert_eq!(q.groups[0].terms[0].clause, Clause::NameSmart(b"report".to_vec()));
         assert_eq!(
             q.groups[0].terms[1].clause,
             Clause::Ext(vec![b"pdf".to_vec()])
@@ -1021,7 +1056,10 @@ mod tests {
         assert_eq!(q.groups[0].terms[0].clause, Clause::NameSubstr(b"ext:pdf".to_vec()));
         // 无法解析的过滤器退化为普通词
         let q = parse_query("size:abc");
-        assert_eq!(q.groups[0].terms[0].clause, Clause::NameSubstr(b"size:abc".to_vec()));
+        assert_eq!(q.groups[0].terms[0].clause, Clause::NameSmart(b"size:abc".to_vec()));
+        // 未加引号的普通词项启用智能匹配（拼音/模糊），引号短语保持字面量
+        assert_eq!(parse_query("wx").groups[0].terms[0].clause, Clause::NameSmart(b"wx".to_vec()));
+        assert_eq!(parse_query("\"wx\"").groups[0].terms[0].clause, Clause::NameSubstr(b"wx".to_vec()));
     }
 
     #[test]
