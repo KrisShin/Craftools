@@ -271,11 +271,14 @@ fn cached_icon(icon: craftools_icons::Icon, px: i32) -> craftools_icons::Bitmap 
         return b.clone();
     }
     let size = px.max(1) as u32;
-    let bmp = craftools_icons::rasterize(icon, size).unwrap_or(craftools_icons::Bitmap {
-        width: size,
-        height: size,
-        rgba: vec![0; (size * size * 4) as usize],
-    });
+    // 小尺寸工具条图标用更粗描边（2.8 / 24 viewBox），避免细线抗锯齿后发虚。
+    let bmp = craftools_icons::rasterize_with_stroke_width(icon, size, 2.8).unwrap_or(
+        craftools_icons::Bitmap {
+            width: size,
+            height: size,
+            rgba: vec![0; (size * size * 4) as usize],
+        },
+    );
     guard.insert((icon, px), bmp.clone());
     bmp
 }

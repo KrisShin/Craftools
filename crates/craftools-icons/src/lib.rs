@@ -251,10 +251,26 @@ impl Icon {
 
 /// 把指定图标光栅化为 `size × size` 像素（预乘 RGBA，白色字形）。
 pub fn rasterize(icon: Icon, size: u32) -> Option<Bitmap> {
+    rasterize_svg(icon.svg(), size)
+}
+
+/// 按指定描边宽度（24×24 viewBox 单位，原始为 2）光栅化图标。
+/// 小尺寸 GDI 工具条上细线抗锯齿后显得发虚，截图工具条用它加粗描边提高辨识度。
+pub fn rasterize_with_stroke_width(icon: Icon, size: u32, stroke_width: f32) -> Option<Bitmap> {
+    if !(0.1..=8.0).contains(&stroke_width) || !stroke_width.is_finite() {
+        return None;
+    }
+    let svg = icon
+        .svg()
+        .replace("stroke-width=\"2\"", &format!("stroke-width=\"{stroke_width:.2}\""));
+    rasterize_svg(&svg, size)
+}
+
+fn rasterize_svg(svg: &str, size: u32) -> Option<Bitmap> {
     if size == 0 {
         return None;
     }
-    let tree = resvg::usvg::Tree::from_str(icon.svg(), &resvg::usvg::Options::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
     let w = tree.size().width();
     let h = tree.size().height();
@@ -295,6 +311,24 @@ mod tests {
                 assert!(px[0] == px[3] && px[1] == px[3] && px[2] == px[3]);
             }
         }
+    }
+
+    #[test]
+    fn thicker_stroke_increases_icon_coverage() {
+        for &icon in Icon::ALL {
+            let normal = rasterize(icon, 24).expect("normal rasterize");
+            let bold =
+                rasterize_with_stroke_width(icon, 24, 2.8).expect("bold rasterize");
+            let coverage = |b: &Bitmap| {
+                b.rgba.as_chunks::<4>().0.iter().map(|p| p[3] as u64).sum::<u64>()
+            };
+            assert!(
+                coverage(&bold) > coverage(&normal),
+                "icon {} should have more ink when stroke is thicker",
+                icon.name()
+            );
+        }
+        assert!(rasterize_with_stroke_width(Icon::Rect, 24, f32::NAN).is_none());
     }
 
     #[test]
