@@ -20,21 +20,30 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod color;
+pub mod controls;
 pub mod diag;
 pub mod draw;
+pub mod editor;
 pub mod gallery;
 pub mod gfx;
 pub mod glass;
 pub mod icon;
+pub mod input;
 pub mod material;
 pub mod palette;
 pub mod snapshot;
 pub mod tokens;
+pub mod ui;
+pub mod widgets;
 pub mod window;
 
 pub use color::Color;
+pub use editor::{EditorOptions, TextEditor};
 pub use gfx::{Canvas, GfxDevice, Offscreen};
 pub use icon::IconCache;
+pub use input::{CursorKind, FrameInput, InputEvent, Modifiers, PointerButton};
 pub use material::{GlassSystem, Material, MaterialSpec, ShadowSpec};
 pub use palette::{Palette, ThemeMode};
+pub use ui::{Rect, Response, TextAlign, Ui, UiState, WidgetId};
+pub use widgets::{flow_layout, BadgeTone, ButtonStyle};
 pub use window::{WindowHandler, WindowHost, WindowOptions};

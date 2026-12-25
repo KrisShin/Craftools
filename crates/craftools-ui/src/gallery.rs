@@ -453,7 +453,7 @@ pub fn draw_style_gallery(canvas: &mut Canvas<'_>, p: &Palette, icons: &mut Icon
     }
 }
 
-unsafe fn draw_wallpaper_bitmap(canvas: &Canvas<'_>) {
+pub(crate) unsafe fn draw_wallpaper_bitmap(canvas: &Canvas<'_>) {
     let w_px = canvas.width_px();
     let h_px = canvas.height_px();
     let bgra = wallpaper_bgra(w_px, h_px);

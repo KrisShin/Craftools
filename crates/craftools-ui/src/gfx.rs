@@ -20,8 +20,6 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDevice, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
     ID2D1Image, ID2D1RenderTarget, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -46,6 +44,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPRO
 use crate::color::Color;
 
 /// 绘制上下文：窗口与离屏目标共用；坐标单位为 DIP，`dpi` 为缩放系数（96 DPI = 1.0）。
+/// `rt` 同时提供绘制、裁剪栈与变换（滚动区域、文本编辑滚动用）。
 pub struct Canvas<'a> {
     pub device: &'a GfxDevice,
     pub rt: &'a ID2D1RenderTarget,
@@ -294,6 +293,11 @@ impl WindowSurface {
 }
 
 /// WIC 离屏渲染目标。
+///
+/// 用 `ID2D1Factory::CreateWicBitmapRenderTarget` 而不是硬件 `ID2D1DeviceContext` +
+/// `CreateBitmapFromWicBitmap`：后者在硬件设备上绘制调用会静默落空（EndDraw 仍返回 S_OK，
+/// 但 WIC 位图保持透明）。软件 WIC 目标与窗口的 `ID2D1RenderTarget` 共用同一套绘制接口，
+/// 且 `ID2D1RenderTarget` 本身支持裁剪栈与变换，无需设备上下文。
 pub struct Offscreen {
     rt: ID2D1RenderTarget,
     bitmap: IWICBitmap,
@@ -310,16 +314,16 @@ impl Offscreen {
             device.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)
         }
         .context("创建 WIC 位图失败")?;
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        let props = windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE_DEFAULT,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
             },
             dpiX: 96.0 * scale,
             dpiY: 96.0 * scale,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            usage: windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: windows::Win32::Graphics::Direct2D::D2D1_FEATURE_LEVEL_DEFAULT,
         };
         let rt = unsafe { device.d2d_factory.CreateWicBitmapRenderTarget(&bitmap, &props) }
             .context("CreateWicBitmapRenderTarget 失败")?;

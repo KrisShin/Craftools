@@ -33,20 +33,29 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, COMPOSITIONFORM,
+    CFS_POINT, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW, IME_COMPOSITION_STRING,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
     GetWindowRect, GetSystemMetrics, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_THICKFRAME,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_HREDRAW,
+    CS_VREDRAW, DLGC_WANTALLKEYS, DLGC_WANTARROWS, DLGC_WANTCHARS, GWLP_USERDATA, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETDLGCODE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETFOCUS,
+    WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::gfx::{Canvas, GfxDevice, WindowSurface};
+use crate::input::{CursorKind, FrameInput, InputEvent, InputQueue, Modifiers, PointerButton};
 
 /// 窗口宿主 DWM 属性应用结果，用于诊断与降级验证。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,15 +110,23 @@ impl Default for WindowOptions {
     }
 }
 
-/// 窗口内容回调：绘制在 UI 线程完成，`paint` 中坐标为 DIP。
+/// 窗口内容回调：绘制在 UI 线程完成，`paint` 中坐标为 DIP，`input` 为本帧输入事件快照。
 pub trait WindowHandler {
-    fn paint(&mut self, canvas: &mut Canvas<'_>);
+    fn paint(&mut self, canvas: &mut Canvas<'_>, input: &FrameInput);
     /// 拦截宿主未处理的消息；返回 `Some` 表示已处理。
     fn on_message(&mut self, _hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> Option<LRESULT> {
         None
     }
     fn on_resize(&mut self, _width_dip: f32, _height_dip: f32) {}
     fn on_dpi_changed(&mut self, _scale: f32) {}
+    /// 文本输入光标位置（窗口客户区 DIP），用于定位 IME 组合窗/候选窗；无编辑焦点时返回 None。
+    fn ime_caret(&self) -> Option<(f32, f32)> {
+        None
+    }
+    /// 当前期望的鼠标指针样式（由 `WM_SETCURSOR` 应用）。
+    fn cursor(&self) -> CursorKind {
+        CursorKind::Arrow
+    }
 }
 
 /// 通过裸指针访问窗口状态：窗口对象仅在 UI 线程创建与使用，`wnd_proc` 也经由
@@ -133,6 +150,7 @@ struct WindowInner {
     frames: u64,
     dark_pref: bool,
     backdrop_pref: bool,
+    input: InputQueue,
 }
 
 impl WindowInner {
@@ -144,6 +162,7 @@ impl WindowInner {
         if w_px == 0 || h_px == 0 {
             return Ok(());
         }
+        let frame_input = self.input.take_frame();
         unsafe {
             self.surface.context().BeginDraw();
             self.surface.context().Clear(Some(&crate::color::Color::TRANSPARENT.to_d2d_premultiplied()));
@@ -156,7 +175,7 @@ impl WindowInner {
                 height: self.height_dip,
                 dpi: self.scale,
             };
-            self.handler.paint(&mut canvas);
+            self.handler.paint(&mut canvas, &frame_input);
         }
         unsafe { self.surface.context().EndDraw(None, None) }.context("窗口 EndDraw 失败")?;
         self.surface.present()?;
@@ -330,6 +349,7 @@ impl WindowHost {
             frames: 0,
             dark_pref: options.dark,
             backdrop_pref: options.backdrop,
+            input: InputQueue::default(),
         });
         let inner = Box::into_raw(inner);
         unsafe {
@@ -581,6 +601,109 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 LRESULT(HTCLIENT as isize)
             }
+            WM_GETDLGCODE => LRESULT((DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_WANTARROWS) as isize),
+            WM_SETFOCUS => {
+                inner.input.push(InputEvent::Focus(true));
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                inner.input.push(InputEvent::Focus(false));
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                let hit = (lp.0 & 0xFFFF) as u32;
+                if hit == HTCLIENT {
+                    let id = match inner.handler.cursor() {
+                        CursorKind::IBeam => IDC_IBEAM,
+                        CursorKind::Hand => IDC_HAND,
+                        CursorKind::Arrow => IDC_ARROW,
+                    };
+                    if let Ok(cur) = LoadCursorW(None, id) {
+                        SetCursor(cur);
+                        return LRESULT(1);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = client_dip(lp, inner.scale);
+                inner.input.push(InputEvent::PointerMove { x, y });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let _ = SetFocus(hwnd);
+                let (x, y) = client_dip(lp, inner.scale);
+                inner.input.push(InputEvent::PointerDown {
+                    button: PointerButton::Left,
+                    x,
+                    y,
+                    modifiers: current_modifiers(),
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = client_dip(lp, inner.scale);
+                inner.input.push(InputEvent::PointerUp {
+                    button: PointerButton::Left,
+                    x,
+                    y,
+                    modifiers: current_modifiers(),
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let mut pt = POINT {
+                    x: (lp.0 & 0xFFFF) as i16 as i32,
+                    y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let units = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                let x = pt.x as f32 / inner.scale;
+                let y = pt.y as f32 / inner.scale;
+                inner.input.push(InputEvent::Wheel {
+                    delta: units * 48.0,
+                    x,
+                    y,
+                    modifiers: current_modifiers(),
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                inner.input.push(InputEvent::KeyDown { vk: wp.0 as u32, modifiers: current_modifiers() });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                inner.input.push(InputEvent::Char { ch: wp.0 as u16 });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_IME_SETCONTEXT => {
+                // 隐藏系统默认组合窗（组合串由编辑器内联绘制），候选窗口保留。
+                let masked = lp.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);
+                DefWindowProcW(hwnd, msg, wp, LPARAM(masked))
+            }
+            WM_IME_STARTCOMPOSITION => {
+                inner.input.push(InputEvent::ImeStart);
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_IME_COMPOSITION => {
+                handle_ime_composition(hwnd, inner, lp.0 as u32);
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_IME_ENDCOMPOSITION => {
+                inner.input.push(InputEvent::ImeEnd);
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
             _ => {
                 if let Some(result) = inner.handler.on_message(hwnd, msg, wp, lp) {
                     return result;
@@ -588,5 +711,77 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
         }
+    }
+}
+
+/// 客户区像素坐标（LPARAM 低/高 16 位有符号）→ 逻辑 DIP。
+fn client_dip(lp: LPARAM, scale: f32) -> (f32, f32) {
+    let x = (lp.0 & 0xFFFF) as i16 as f32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+    let s = if scale > 0.0 { scale } else { 1.0 };
+    (x / s, y / s)
+}
+
+fn current_modifiers() -> Modifiers {
+    unsafe {
+        Modifiers {
+            ctrl: GetKeyState(VK_CONTROL.0 as i32) < 0,
+            shift: GetKeyState(VK_SHIFT.0 as i32) < 0,
+            alt: GetKeyState(VK_MENU.0 as i32) < 0,
+        }
+    }
+}
+
+fn read_ime_string(himc: windows::Win32::UI::Input::Ime::HIMC, kind: IME_COMPOSITION_STRING) -> String {
+    unsafe {
+        let bytes = ImmGetCompositionStringW(himc, kind, None, 0);
+        if bytes <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        let got = ImmGetCompositionStringW(himc, kind, Some(buf.as_mut_ptr() as *mut c_void), bytes as u32);
+        if got <= 0 {
+            return String::new();
+        }
+        buf.truncate(got as usize / 2);
+        String::from_utf16_lossy(&buf)
+    }
+}
+
+/// 读取 IMM32 组合串/提交串并转为输入事件；组合期间把候选窗定位到文本光标处。
+unsafe fn handle_ime_composition(hwnd: HWND, inner: &mut WindowInner, flags: u32) {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.0.is_null() {
+            return;
+        }
+        let mut committed = false;
+        if flags & GCS_RESULTSTR.0 != 0 {
+            let result = read_ime_string(himc, GCS_RESULTSTR);
+            inner.input.push(InputEvent::ImeCommit { text: result });
+            committed = true;
+        }
+        if !committed && flags & GCS_COMPSTR.0 != 0 {
+            let comp = read_ime_string(himc, GCS_COMPSTR);
+            if comp.is_empty() {
+                inner.input.push(InputEvent::ImeEnd);
+            } else {
+                let cp = ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0);
+                let cursor = if cp >= 0 { cp as usize } else { comp.encode_utf16().count() };
+                inner.input.push(InputEvent::ImeCompose { text: comp, cursor });
+                if let Some((cx, cy)) = inner.handler.ime_caret() {
+                    let cf = COMPOSITIONFORM {
+                        dwStyle: CFS_POINT,
+                        ptCurrentPos: POINT {
+                            x: (cx * inner.scale).round() as i32,
+                            y: (cy * inner.scale).round() as i32,
+                        },
+                        rcArea: RECT::default(),
+                    };
+                    let _ = ImmSetCompositionWindow(himc, &cf);
+                }
+            }
+        }
+        let _ = ImmReleaseContext(hwnd, himc);
     }
 }

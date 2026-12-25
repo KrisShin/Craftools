@@ -66,7 +66,7 @@ struct GalleryHandler {
 }
 
 impl WindowHandler for GalleryHandler {
-    fn paint(&mut self, canvas: &mut craftools_ui::Canvas<'_>) {
+    fn paint(&mut self, canvas: &mut craftools_ui::Canvas<'_>, _input: &craftools_ui::FrameInput) {
         draw_style_gallery(canvas, &self.palette, &mut self.icons, false);
     }
 }

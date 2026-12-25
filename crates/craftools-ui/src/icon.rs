@@ -33,6 +33,8 @@ pub enum IconTone {
     Brand,
     /// 次级文字色：工具栏、关闭按钮等常规图标。
     Secondary,
+    /// 主文字色：次级按钮内图标。
+    Text,
     /// 强调色图标（搜索、分组标题等）。
     Accent,
     /// 成功状态（Toast 勾选等）。
@@ -48,6 +50,7 @@ impl IconTone {
         match self {
             IconTone::Brand => p.accent_text,
             IconTone::Secondary => p.text_secondary,
+            IconTone::Text => p.text,
             IconTone::Accent => p.accent,
             IconTone::Success => p.success,
             IconTone::Doc => p.icon_doc,
@@ -84,6 +87,11 @@ pub enum IconSlot {
     ButtonSettings,
     ButtonOpen,
     ButtonDelete,
+    ButtonCopy,
+    ButtonUndo,
+    ButtonRedo,
+    ButtonSave,
+    ButtonRefresh,
     /// 结果列表文件类型图标。
     RowDoc,
     RowImage,
@@ -147,6 +155,11 @@ pub fn icon_def(slot: IconSlot) -> IconDef {
         IconSlot::ButtonSettings => def(Icon::Settings, IconTone::Brand, 15.0),
         IconSlot::ButtonOpen => def(Icon::ExternalLink, IconTone::Brand, 15.0),
         IconSlot::ButtonDelete => def(Icon::Trash, IconTone::Brand, 15.0),
+        IconSlot::ButtonCopy => def(Icon::Copy, IconTone::Brand, 15.0),
+        IconSlot::ButtonUndo => def(Icon::Undo, IconTone::Text, 15.0),
+        IconSlot::ButtonRedo => def(Icon::Redo, IconTone::Text, 15.0),
+        IconSlot::ButtonSave => def(Icon::Save, IconTone::Brand, 15.0),
+        IconSlot::ButtonRefresh => def(Icon::Refresh, IconTone::Text, 15.0),
         IconSlot::RowDoc => def(Icon::Doc, IconTone::Doc, 16.0),
         IconSlot::RowImage => def(Icon::Image, IconTone::Image, 16.0),
         IconSlot::RowVideo => def(Icon::Video, IconTone::Video, 16.0),
@@ -323,6 +336,11 @@ mod tests {
             IconSlot::ButtonSettings,
             IconSlot::ButtonOpen,
             IconSlot::ButtonDelete,
+            IconSlot::ButtonCopy,
+            IconSlot::ButtonUndo,
+            IconSlot::ButtonRedo,
+            IconSlot::ButtonSave,
+            IconSlot::ButtonRefresh,
             IconSlot::RowDoc,
             IconSlot::RowImage,
             IconSlot::RowVideo,
