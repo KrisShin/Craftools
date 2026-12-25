@@ -15,7 +15,7 @@
 
 ### 产品与架构
 
-- [决策记录（ADR）](DECISIONS.md) — 技术选型与关键取舍（ADR-001..044）
+- [决策记录（ADR）](DECISIONS.md) — 技术选型与关键取舍（ADR-001..049）
 - [需求说明（PRD）](PRD.md) — 产品定位、MVP 范围、快捷键、默认排除清单、路径与预算
 - [架构设计](ARCHITECTURE.md) — crate 划分、进程/线程模型、公共接口契约、关键数据流
 - [索引格式与实现规范](INDEX_FORMAT.md) — manifest、chunk 二进制布局、查询语法、增量与对账
