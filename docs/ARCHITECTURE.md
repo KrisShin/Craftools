@@ -109,10 +109,15 @@ impl SearchEngine {
 }
 pub fn default_exclusion_rules() -> Vec<ExclusionRule>;
 pub use format::{Manifest, FORMAT_VERSION};
+// 文本智能匹配（供启动器应用/命令/书签/笔记复用，返回值越低越好：0 字面量完全相等 … 6 模糊单字符容错）
+pub fn match_text(haystack: &str, token: &str) -> Option<u8>; // 字面量 + 拼音 + 模糊
+pub fn match_text_basic(haystack: &str, token: &str) -> Option<u8>; // 字面量 + 拼音（辅助字段不用模糊）
+pub fn match_text_query(fields: &[&str], query: &str) -> Option<u8>; // 空格多关键字 AND、多字段，取最差质量
 ```
 
 - `search` 在任意时刻可调用；构建/更新期间返回已生效的部分，结果按相关度/排序返回，必须线程安全（`&self`）。
-- 排序：名称升序为主；对包含路径片段的查询可按匹配质量优先。
+- 排序：匹配质量（字面量 0..2 > 拼音 3..4 > 模糊 5..6）为主，同质量按名称升序；普通词项支持拼音全拼/首字母/多音字与模糊匹配（详见 `INDEX_FORMAT.md` §4），引号短语/路径/通配符保持字面量。
+- `match_text*` 只依赖 `craftools-index` 内部的 `smart` 模块与 `pinyin` crate，不改变索引格式；启动器中的应用、内置命令、书签与笔记与文件搜索共用同一套多关键字/拼音/模糊语义（应用关键字、命令关键字、书签 URL 等长辅助字段只做字面量 + 拼音，避免模糊噪声）。
 
 ### 3.3 craftools-capture
 
@@ -230,7 +235,7 @@ pub fn rasterize_with_stroke_width(icon: Icon, size: u32, stroke_width: f32) -> 
 
 1. `Alt+Space` → 热键线程 → 事件通道 → 主线程显示窗口并聚焦输入框。
 2. 每次文本变化调用 `engine.search(query, limit)`（已建索引部分即时返回）。
-3. 引擎内部：解析查询为词项/过滤条件 → 多线程扫描各 chunk 的热区（`name_meta`/`name_off` + 名字池）→ 命中后用冷区字段排序/过滤 → 重建完整路径 → 返回前 limit 条。
+3. 引擎内部：解析查询为词项/过滤条件 → 多线程扫描各 chunk 的热区（`name_meta`/`name_off` + 名字池）→ 普通词项按字面量 → 拼音 → 模糊分层评测（第一阶段不做模糊；仅零命中且有可模糊词项时第二阶段只收集模糊命中补位）→ 命中后用冷区字段排序/过滤 → 重建完整路径 → 返回前 limit 条。
 4. 应用层合成结果：结果列表行高固定 38px、图标底板 26px，所有状态共用 `result_row_layout(rect, kind)` 给出的固定几何（高亮铺满整行高度，仅横向内缩 1px；图标、两行文字起点、大小/修改时间列与行尾操作区坐标均与悬停/选中状态无关）；悬停即时命中（`row_hover_active`，不再有防抖延迟）并用 `animate_bool_with_time`（80ms）平滑过渡底色/描边/文字配色与行尾操作按钮透明度；`result_row_highlight` 在玻璃悬停/选中材质上叠加强调色（深浅主题均清晰），列表行高、图标、文字与各列坐标在所有状态下完全一致。`ScrollArea` 消费滚轮后若本帧存在 `smooth_scroll_delta` 则主动 `request_repaint()` 连续出帧，且应用空闲限流（`should_idle_throttle`）在有输入事件、拖动、在途立即重绘请求（动画）或滚动时不生效。快捷算术表达式（`calc::evaluate`）置顶为首条计算结果；`note:` 前缀查询/保存快捷笔记（`%LOCALAPPDATA%\Craftools\notes.json` 原子持久化），普通查询与「笔记」分类匹配笔记正文与详细描述，新建笔记默认置顶；置顶笔记（`Note.pinned`）固定为搜索框下方的可点击复制胶囊，普通搜索仅在关键词匹配时进入候选（匹配时优先于普通笔记），不再无条件占用结果首项；`app:`/`cmd:`/`bm:`/`note:` 前缀互斥过滤；结果图标经 `shell_icons`（`SHGetFileInfoW` + `GetIconInfo/GetDIBits`，文件优先真实路径再回退扩展名，Store 应用经 Appx 清单读取徽标资产）缓存为纹理，失败回退内置 SVG。结果行悬停经 `step_result_hover` 防抖（停留 45ms 生效、离开 90ms 清除）后在固定行高矩形内以静态底色高亮（`rect_filled`，无动画、无外投影、不改变行矩形高度/位置）；笔记结果行「编辑」在搜索面板内展开正文+详细内容内嵌编辑器（`NoteInlineEditor`，紧凑布局，Ctrl+Enter 保存、Esc 取消，不跳转设置页）。
 5. 状态栏显示 `stats()`：已索引条目数、是否正在扫描、缓存大小。
 6. `Enter` 的打开/定位动作由 app 通过 `ShellExecuteW` / `explorer /select,` 完成；计算结果复制数值到剪贴板，笔记项复制正文或写入新笔记；隐藏窗口时按 `keep_last_results` 决定是否清空上一次查询与结果。
