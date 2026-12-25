@@ -19,6 +19,11 @@ const TOAST_FADE_IN_MS: f32 = 220.0;
 const TOAST_FADE_OUT_MS: f32 = 380.0;
 
 pub(crate) fn render(app: &mut CraftoolsApp, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    render_ui(app, ctx);
+}
+
+/// 主界面渲染入口（离屏出图直接复用同一份代码，保证官网截图与当前版本一致）。
+pub(crate) fn render_ui(app: &mut CraftoolsApp, ctx: &egui::Context) {
     let p = app.palette.clone();
     let alpha = app.window_alpha.clamp(0.0, 1.0);
     // 整窗圆角玻璃底板（Liquid Glass / 毛玻璃兜底）绘制在最底层，供所有面板透出。
@@ -1591,8 +1596,9 @@ fn ui_status_bar(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
             }
             theme::centered_row(ui, 20.0, |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let stats = app.engine.as_ref().map(|e| e.stats()).unwrap_or_default();
-                let engine_present = app.engine.is_some();
+                let stats_opt = app.status_stats();
+                let engine_present = stats_opt.is_some();
+                let stats = stats_opt.unwrap_or_default();
                 if engine_present {
                     theme::badge_small(
                         ui,

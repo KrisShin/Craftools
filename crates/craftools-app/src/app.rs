@@ -440,6 +440,19 @@ impl CraftoolsApp {
     }
 
     /// 当前进程专用工作集（字节，与任务管理器内存列一致），缓存 1 秒避免每帧查询。
+    /// 状态栏使用的索引统计：正常运行取引擎实时值；离屏出图没有引擎时使用预置的示例统计。
+    pub(crate) fn status_stats(&self) -> Option<craftools_index::IndexStats> {
+        if let Some(engine) = &self.engine {
+            return Some(engine.stats());
+        }
+        if self.engine_error.is_none() {
+            if let Some((_, stats)) = &self.stats_cache {
+                return Some(stats.clone());
+            }
+        }
+        None
+    }
+
     pub(crate) fn memory_bytes(&mut self) -> u64 {
         if let Some((at, bytes)) = self.memory_cache {
             if at.elapsed() < Duration::from_secs(1) {

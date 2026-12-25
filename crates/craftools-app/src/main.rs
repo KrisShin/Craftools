@@ -13,6 +13,8 @@ mod preview;
 mod preview_heavy;
 mod record_manager;
 mod record_ui;
+#[cfg(any(test, feature = "render"))]
+mod render;
 mod settings;
 mod shell_icons;
 mod theme;
@@ -51,6 +53,14 @@ fn acquire_single_instance() -> Option<craftools_core::single_instance::SingleIn
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(feature = "render")]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(code) = render::run_from_args(&args) {
+            std::process::exit(code);
+        }
+    }
+
     let migrated = craftools_core::paths::migrate_legacy_data_dir();
     craftools_core::logging::init();
     if migrated {

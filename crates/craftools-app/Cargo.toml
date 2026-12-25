@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# 离屏出图（--render，供 tools/make_site_images 生成官网截图）；不进 release 产物。
+render = []
+
 [[bin]]
 name = "Craftools"
 path = "src/main.rs"
