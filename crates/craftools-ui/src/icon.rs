@@ -1,0 +1,363 @@
+//! 图标统一登记与位图缓存：所有图标的字形、语义样式（着色）、逻辑尺寸与缩放比例都集中在
+//! 本文件的 `IconSlot` / `icon_def` 表中定义，调用方只按 `IconSlot` 名字引用，不再各自写死
+//! 尺寸与颜色，避免不同界面出现同一图标大小/色调漂移。
+//!
+//! 取舍：
+//! - 光栅化沿用 `craftools-icons::rasterize_with_stroke_width(icon, px, 2.8)`（与现有 egui
+//!   图标贴图同线宽）；位图按 (图标, 物理像素尺寸, 目标颜色) 缓存，缩放改变时只重算像素尺寸。
+//! - 位图以 96 DPI 创建，绘制时按 `size * scale` DIP 目标矩形缩放，由 D2D 线性插值呈现。
+//! - 样式语义（`IconTone`）只描述用调色板里的哪一种前景色，具体色值仍由主题调色板决定，
+//!   深色/浅色与液态/毛玻璃主题切换时无需改动调用点。
+
+use std::collections::HashMap;
+
+use craftools_icons::Icon;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, ID2D1RenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+use crate::color::Color;
+use crate::palette::Palette;
+
+/// 与 egui 图标一致的 SVG 描边宽度（24×24 viewBox）。
+pub const ICON_STROKE_WIDTH: f32 = 2.8;
+
+/// 图标语义着色：引用调色板字段，不直接写死颜色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IconTone {
+    /// 强调色底上的前景（白字/白图标）。
+    Brand,
+    /// 次级文字色：工具栏、关闭按钮等常规图标。
+    Secondary,
+    /// 强调色图标（搜索、分组标题等）。
+    Accent,
+    /// 成功状态（Toast 勾选等）。
+    Success,
+    /// 文件类型着色：文档、图片、视频。
+    Doc,
+    Image,
+    Video,
+}
+
+impl IconTone {
+    pub fn color(self, p: &Palette) -> Color {
+        match self {
+            IconTone::Brand => p.accent_text,
+            IconTone::Secondary => p.text_secondary,
+            IconTone::Accent => p.accent,
+            IconTone::Success => p.success,
+            IconTone::Doc => p.icon_doc,
+            IconTone::Image => p.icon_image,
+            IconTone::Video => p.icon_video,
+        }
+    }
+}
+
+/// 命名图标位置（调用方只按名字引用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IconSlot {
+    /// 顶栏品牌 Logo 内的星芒。
+    BrandLogo,
+    /// 顶栏右侧动作按钮。
+    TopCapture,
+    TopThemeDark,
+    TopThemeLight,
+    TopSettings,
+    TopClose,
+    TopLiquid,
+    /// 搜索框内左侧搜索图标。
+    SearchChip,
+    /// 搜索框内清空按钮。
+    SearchClear,
+    /// 分类胶囊：选中态与普通态。
+    PillAllActive,
+    PillAll,
+    PillFile,
+    PillApp,
+    PillCommand,
+    PillBookmark,
+    /// 按钮内图标。
+    ButtonSettings,
+    ButtonOpen,
+    ButtonDelete,
+    /// 结果列表文件类型图标。
+    RowDoc,
+    RowImage,
+    RowVideo,
+    /// 预览面板标题与关闭按钮。
+    PreviewDoc,
+    PreviewClose,
+    /// 交互控件分组标题。
+    ControlsSection,
+    /// 复选框勾选。
+    CheckboxCheck,
+    /// Toast 成功勾选。
+    ToastCheck,
+}
+
+/// 单个图标位置的全部样式定义：字形、着色语义、逻辑尺寸（DIP）与缩放倍数。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IconDef {
+    pub icon: Icon,
+    pub tone: IconTone,
+    /// 基准逻辑尺寸（DIP）。
+    pub size: f32,
+    /// 相对基准的缩放倍数（默认 1.0）；最终绘制尺寸为 `size * scale`。
+    pub scale: f32,
+}
+
+impl IconDef {
+    /// 最终绘制尺寸（DIP）。
+    pub fn draw_size(&self) -> f32 {
+        self.size * self.scale
+    }
+
+    /// 该位置在给定主题下的最终着色。
+    pub fn color(&self, p: &Palette) -> Color {
+        self.tone.color(p)
+    }
+}
+
+const fn def(icon: Icon, tone: IconTone, size: f32) -> IconDef {
+    IconDef { icon, tone, size, scale: 1.0 }
+}
+
+/// 统一图标定义表：新增或调整图标只改这里。
+pub fn icon_def(slot: IconSlot) -> IconDef {
+    match slot {
+        IconSlot::BrandLogo => def(Icon::Sparkles, IconTone::Brand, 17.0),
+        IconSlot::TopCapture => def(Icon::Camera, IconTone::Secondary, 15.0),
+        IconSlot::TopThemeDark => def(Icon::Moon, IconTone::Secondary, 15.0),
+        IconSlot::TopThemeLight => def(Icon::Sun, IconTone::Secondary, 15.0),
+        IconSlot::TopSettings => def(Icon::Settings, IconTone::Secondary, 15.0),
+        IconSlot::TopClose => def(Icon::Close, IconTone::Secondary, 15.0),
+        IconSlot::TopLiquid => def(Icon::Sparkles, IconTone::Secondary, 15.0),
+        IconSlot::SearchChip => def(Icon::Search, IconTone::Accent, 16.0),
+        IconSlot::SearchClear => def(Icon::Close, IconTone::Secondary, 12.0),
+        IconSlot::PillAllActive => def(Icon::Sparkles, IconTone::Brand, 14.0),
+        IconSlot::PillAll => def(Icon::Sparkles, IconTone::Secondary, 14.0),
+        IconSlot::PillFile => def(Icon::File, IconTone::Secondary, 14.0),
+        IconSlot::PillApp => def(Icon::App, IconTone::Secondary, 14.0),
+        IconSlot::PillCommand => def(Icon::Command, IconTone::Secondary, 14.0),
+        IconSlot::PillBookmark => def(Icon::Bookmark, IconTone::Secondary, 14.0),
+        IconSlot::ButtonSettings => def(Icon::Settings, IconTone::Brand, 15.0),
+        IconSlot::ButtonOpen => def(Icon::ExternalLink, IconTone::Brand, 15.0),
+        IconSlot::ButtonDelete => def(Icon::Trash, IconTone::Brand, 15.0),
+        IconSlot::RowDoc => def(Icon::Doc, IconTone::Doc, 16.0),
+        IconSlot::RowImage => def(Icon::Image, IconTone::Image, 16.0),
+        IconSlot::RowVideo => def(Icon::Video, IconTone::Video, 16.0),
+        IconSlot::PreviewDoc => def(Icon::Doc, IconTone::Doc, 14.0),
+        IconSlot::PreviewClose => def(Icon::Close, IconTone::Secondary, 12.0),
+        IconSlot::ControlsSection => def(Icon::Sparkles, IconTone::Accent, 15.0),
+        IconSlot::CheckboxCheck => def(Icon::Check, IconTone::Brand, 11.0),
+        IconSlot::ToastCheck => def(Icon::Check, IconTone::Success, 14.0),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    icon: Icon,
+    px: u32,
+    color: Color,
+}
+
+/// 图标位图缓存（单线程 UI 使用；一个窗口一个缓存即可）。
+#[derive(Default)]
+pub struct IconCache {
+    bitmaps: HashMap<Key, ID2D1Bitmap>,
+}
+
+impl IconCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.bitmaps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bitmaps.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.bitmaps.clear();
+    }
+
+    /// 按物理像素尺寸光栅化并缓存图标位图；`color` 为预乘颜色，图标自身 alpha 再乘以颜色 alpha。
+    pub fn bitmap_for(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        icon: Icon,
+        px: u32,
+        color: Color,
+    ) -> Option<ID2D1Bitmap> {
+        let px = px.clamp(8, 512);
+        let key = Key { icon, px, color };
+        if let Some(b) = self.bitmaps.get(&key) {
+            return Some(b.clone());
+        }
+        let src = craftools_icons::rasterize_with_stroke_width(icon, px, ICON_STROKE_WIDTH)?;
+        if src.width != px || src.height != px {
+            return None;
+        }
+        // 源位图为预乘白色 RGBA：rgb = a。着色到预乘 BGRA：
+        // 目标直通 RGB = color 直通 RGB，alpha = src.a * color.a。
+        let cr = (color.r as u32 * 255 / color.a.max(1) as u32).min(255);
+        let cg = (color.g as u32 * 255 / color.a.max(1) as u32).min(255);
+        let cb = (color.b as u32 * 255 / color.a.max(1) as u32).min(255);
+        let mut bgra = Vec::with_capacity(src.rgba.len());
+        for p in src.rgba.chunks_exact(4) {
+            let a = p[3] as u32;
+            let out_a = (a * color.a as u32 + 127) / 255;
+            let out_b = (a * cb * color.a as u32 / 255 + 127) / 255;
+            let out_g = (a * cg * color.a as u32 / 255 + 127) / 255;
+            let out_r = (a * cr * color.a as u32 / 255 + 127) / 255;
+            bgra.extend_from_slice(&[out_b as u8, out_g as u8, out_r as u8, out_a as u8]);
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let bitmap = unsafe {
+            rt.CreateBitmap(
+                D2D_SIZE_U { width: px, height: px },
+                Some(bgra.as_ptr() as *const core::ffi::c_void),
+                px * 4,
+                &props,
+            )
+        }
+        .ok()?;
+        self.bitmaps.insert(key, bitmap.clone());
+        Some(bitmap)
+    }
+
+    /// 在 (x, y) 处绘制 `size` DIP 见方的图标，`dpi` 为当前缩放系数。
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        icon: Icon,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: Color,
+        dpi: f32,
+    ) {
+        if size <= 0.0 || color.a == 0 {
+            return;
+        }
+        let px = (size * dpi).round().max(8.0) as u32;
+        let Some(bitmap) = self.bitmap_for(rt, icon, px, color) else {
+            return;
+        };
+        let dst = D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size };
+        unsafe {
+            rt.DrawBitmap(&bitmap, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+    }
+
+    /// 以矩形中心为锚绘制图标。
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_centered(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        icon: Icon,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        color: Color,
+        dpi: f32,
+    ) {
+        self.draw(rt, icon, cx - size * 0.5, cy - size * 0.5, size, color, dpi);
+    }
+
+    /// 按统一图标定义绘制：尺寸、缩放与颜色全部取自 `icon_def(slot)`，调用处只给锚点。
+    pub fn draw_slot(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        slot: IconSlot,
+        cx: f32,
+        cy: f32,
+        p: &Palette,
+        dpi: f32,
+    ) {
+        let d = icon_def(slot);
+        let size = d.draw_size();
+        let color = d.color(p);
+        self.draw_centered(rt, d.icon, cx, cy, size, color, dpi);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_registered_icon_slot_has_positive_size_and_scale() {
+        // 覆盖全部变体，防止新增位置忘记登记尺寸/缩放。
+        let slots = [
+            IconSlot::BrandLogo,
+            IconSlot::TopCapture,
+            IconSlot::TopThemeDark,
+            IconSlot::TopThemeLight,
+            IconSlot::TopSettings,
+            IconSlot::TopClose,
+            IconSlot::TopLiquid,
+            IconSlot::SearchChip,
+            IconSlot::SearchClear,
+            IconSlot::PillAllActive,
+            IconSlot::PillAll,
+            IconSlot::PillFile,
+            IconSlot::PillApp,
+            IconSlot::PillCommand,
+            IconSlot::PillBookmark,
+            IconSlot::ButtonSettings,
+            IconSlot::ButtonOpen,
+            IconSlot::ButtonDelete,
+            IconSlot::RowDoc,
+            IconSlot::RowImage,
+            IconSlot::RowVideo,
+            IconSlot::PreviewDoc,
+            IconSlot::PreviewClose,
+            IconSlot::ControlsSection,
+            IconSlot::CheckboxCheck,
+            IconSlot::ToastCheck,
+        ];
+        for slot in slots {
+            let d = icon_def(slot);
+            assert!(d.size > 0.0 && d.scale > 0.0, "{slot:?} 尺寸/缩放必须为正: {d:?}");
+            assert_eq!(d.draw_size(), d.size * d.scale);
+            assert!(!d.icon.svg().is_empty(), "{slot:?} 缺少 SVG");
+        }
+    }
+
+    #[test]
+    fn icon_tone_resolves_to_theme_palette_colors() {
+        let dark = Palette::dark();
+        let light = Palette::light();
+        assert_eq!(icon_def(IconSlot::BrandLogo).color(&dark), dark.accent_text);
+        assert_eq!(icon_def(IconSlot::SearchChip).color(&light), light.accent);
+        assert_eq!(icon_def(IconSlot::RowDoc).color(&dark), dark.icon_doc);
+        assert_eq!(icon_def(IconSlot::RowImage).color(&light), light.icon_image);
+        assert_eq!(icon_def(IconSlot::RowVideo).color(&dark), dark.icon_video);
+        assert_eq!(icon_def(IconSlot::ToastCheck).color(&light), light.success);
+    }
+
+    #[test]
+    fn scaling_changes_draw_size_proportionally() {
+        let mut d = icon_def(IconSlot::SearchChip);
+        d.scale = 1.5;
+        assert_eq!(d.draw_size(), 24.0);
+        d.scale = 0.5;
+        assert_eq!(d.draw_size(), 8.0);
+    }
+}
