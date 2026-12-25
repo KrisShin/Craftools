@@ -1,9 +1,8 @@
-# GitHub Actions — 自动测试与发布打包（Windows x64）
+# GitHub Actions — 发布 Release 时自动测试与打包（Windows x64）
 #
-# 触发：
-#   - push main / pull_request：只运行工作区测试（含 Windows 专属代码的编译与单元测试）。
-#   - release: published：测试 → Release 构建并打包 ZIP + NSIS 安装包 + MSIX → 上传到该 Release。
-#   - workflow_dispatch：手动试跑测试与打包，产物只作为 workflow artifact 保留，不上传 Release。
+# 触发：仅发布 GitHub Release（release: published）时触发；push / pull_request / 手动触发均不运行。
+# 流程：测试 → 校验 tag vX.Y.Z 与 Cargo.toml 版本一致 → Release 构建并打包 ZIP + NSIS + MSIX
+#       → 生成并校验 SHA256SUMS.txt → 上传全部资产到该 Release。
 # 版本：以 Cargo.toml 的 workspace.package.version 为准；Release tag 必须为 vX.Y.Z 且与之一致。
 # 校验和：SHA256SUMS.txt 包含 zip / setup.exe / msix 三个资产的 SHA-256（更新器按 zip 名查找）。
 # MSIX 包标识默认使用 scripts/build-msix.ps1 的占位值；可在仓库 Variables 配置
@@ -11,12 +10,8 @@
 name: Build and Release
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   release:
     types: [published]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -54,7 +49,6 @@ jobs:
             ${{ runner.os }}-cargo-test-
 
       - name: Check the tag against Cargo.toml
-        if: github.event_name == 'release'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -73,7 +67,6 @@ jobs:
   package:
     name: Package (ZIP + NSIS + MSIX)
     needs: test
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -101,7 +94,6 @@ jobs:
             ${{ runner.os }}-cargo-release-
 
       - name: Check the tag against Cargo.toml
-        if: github.event_name == 'release'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -186,7 +178,6 @@ jobs:
   publish:
     name: Publish packages to the release
     needs: [test, package]
-    if: github.event_name == 'release'
     runs-on: windows-latest
     permissions:
       contents: write
