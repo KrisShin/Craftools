@@ -54,11 +54,6 @@ pub struct CraftoolsApp {
     pub(crate) notes: Vec<Note>,
     pub(crate) selected: usize,
     pub(crate) scroll_to_selected: bool,
-    /// 结果列表经过防抖后的当前悬停行；用于避免鼠标快速划过时逐行闪烁/抽动。
-    pub(crate) result_hover_debounced: Option<usize>,
-    /// 正在等待防抖确认的候选悬停行与开始时间（egui 秒）。
-    pub(crate) result_hover_pending: Option<usize>,
-    pub(crate) result_hover_pending_since: f64,
     pub(crate) last_search_us: u64,
     pub(crate) focus_search: bool,
     pub(crate) list_mode: bool,
@@ -166,9 +161,6 @@ impl CraftoolsApp {
             notes,
             selected: 0,
             scroll_to_selected: false,
-            result_hover_debounced: None,
-            result_hover_pending: None,
-            result_hover_pending_since: 0.0,
             last_search_us: 0,
             focus_search: false,
             list_mode: false,
@@ -535,24 +527,6 @@ impl CraftoolsApp {
         ctx.request_repaint();
     }
 
-    pub(crate) fn reset_result_hover(&mut self) {
-        self.result_hover_debounced = None;
-        self.result_hover_pending = None;
-        self.result_hover_pending_since = 0.0;
-    }
-
-    /// 结果行悬停防抖：指针在新行停留 `RESULT_HOVER_DWELL_SECS` 后才切换悬停行；
-    /// 离开列表后稍作延迟再清除，避免鼠标划过行间隙或快速上下移动时按钮/底色反复切换。
-    pub(crate) fn update_result_hover(&mut self, raw: Option<usize>, now: f64) {
-        step_result_hover(
-            &mut self.result_hover_debounced,
-            &mut self.result_hover_pending,
-            &mut self.result_hover_pending_since,
-            raw,
-            now,
-        );
-    }
-
     pub(crate) fn run_search(&mut self) {
         // 新的搜索/分类切换会关闭内嵌笔记编辑器，回到结果列表。
         self.note_inline_editor = None;
@@ -560,7 +534,6 @@ impl CraftoolsApp {
         self.selected = 0;
         self.list_mode = false;
         self.scroll_to_selected = true;
-        self.reset_result_hover();
         if q.is_empty() && self.category != Category::Notes {
             self.items.clear();
             self.last_search_us = 0;
@@ -1583,8 +1556,16 @@ impl eframe::App for CraftoolsApp {
         }
 
         // 透明窗口在锁屏/远程桌面等合成场景下可能被系统持续触发重绘，
-        // 空闲时限流约 15fps；有输入事件时全速响应，避免空转吃满 CPU。
-        if !dragging && !ctx.input(|i| !i.events.is_empty()) {
+        // 空闲时限流约 15fps；有输入事件、动画（上一帧已请求立即重绘）或滚轮平滑
+        // 滚动在途时全速响应，避免拖慢悬停过渡与列表滚动。
+        let repaint_in_flight = ctx.requested_repaint_last_pass();
+        let (has_events, scrolling) = ctx.input(|i| {
+            (
+                !i.events.is_empty(),
+                i.smooth_scroll_delta != egui::Vec2::ZERO || i.raw_scroll_delta != egui::Vec2::ZERO,
+            )
+        });
+        if should_idle_throttle(dragging, repaint_in_flight, has_events, scrolling) {
             let min_gap = Duration::from_millis(66);
             let wait = min_gap.saturating_sub(self.last_paint.elapsed());
             if !wait.is_zero() {
@@ -1867,39 +1848,15 @@ pub(crate) fn setup_fonts(ctx: &egui::Context) {
     }
 }
 
-/// 悬停进入新行需停留的防抖时长（秒）。
-pub(crate) const RESULT_HOVER_DWELL_SECS: f64 = 0.045;
-/// 指针离开结果区域后延迟清除悬停的时长（秒）。
-pub(crate) const RESULT_HOVER_LEAVE_SECS: f64 = 0.09;
-
-/// 结果列表悬停防抖状态推进（纯函数，方便单测）：
-/// 同一行需连续命中 `DWELL` 秒才成为视觉悬停行；离开后延迟 `LEAVE` 秒清除，
-/// 快速上下滑动时不会逐行触发扩张底色与操作按钮抖动。
-pub(crate) fn step_result_hover(
-    debounced: &mut Option<usize>,
-    pending: &mut Option<usize>,
-    pending_since: &mut f64,
-    raw: Option<usize>,
-    now: f64,
-) {
-    if raw == *debounced {
-        *pending = None;
-        return;
-    }
-    if *pending == raw {
-        let delay = if raw.is_some() {
-            RESULT_HOVER_DWELL_SECS
-        } else {
-            RESULT_HOVER_LEAVE_SECS
-        };
-        if now - *pending_since >= delay {
-            *debounced = raw;
-            *pending = None;
-        }
-    } else {
-        *pending = raw;
-        *pending_since = now;
-    }
+/// 空闲限流判定：只有在没有拖动、没有在途立即重绘请求（动画/平滑滚动）、没有输入事件
+/// 且当前帧没有滚动增量时才把空闲帧压到约 15fps；其余情况全速渲染保证跟手。
+pub(crate) fn should_idle_throttle(
+    dragging: bool,
+    repaint_in_flight: bool,
+    has_events: bool,
+    scrolling: bool,
+) -> bool {
+    !dragging && !repaint_in_flight && !has_events && !scrolling
 }
 
 fn looks_like_font(bytes: &[u8]) -> bool {
@@ -1930,30 +1887,16 @@ mod tests {
     }
 
     #[test]
-    fn result_hover_switches_only_after_dwell_and_leave_is_delayed() {
-        let mut debounced: Option<usize> = None;
-        let mut pending: Option<usize> = None;
-        let mut since = 0.0f64;
-        // 快速扫过 0 → 1 → 2：任何一行都没停留足够久，不应切换视觉悬停。
-        step_result_hover(&mut debounced, &mut pending, &mut since, Some(0), 0.00);
-        step_result_hover(&mut debounced, &mut pending, &mut since, Some(1), 0.02);
-        step_result_hover(&mut debounced, &mut pending, &mut since, Some(2), 0.04);
-        assert_eq!(debounced, None);
-        assert_eq!(pending, Some(2));
-        // 在第 2 行停留满 45ms 后才生效。
-        step_result_hover(&mut debounced, &mut pending, &mut since, Some(2), 0.085);
-        assert_eq!(debounced, Some(2));
-        assert_eq!(pending, None);
-        // 离开瞬间不立即清除；短暂划过间隙又回到同一行时保持稳定。
-        step_result_hover(&mut debounced, &mut pending, &mut since, None, 0.10);
-        assert_eq!(debounced, Some(2));
-        step_result_hover(&mut debounced, &mut pending, &mut since, Some(2), 0.13);
-        assert_eq!(debounced, Some(2));
-        assert_eq!(pending, None);
-        // 真正离开超过 90ms 才清除。
-        step_result_hover(&mut debounced, &mut pending, &mut since, None, 0.20);
-        step_result_hover(&mut debounced, &mut pending, &mut since, None, 0.29);
-        assert_eq!(debounced, None);
+    fn idle_throttle_skips_when_scrolling_or_animating_and_applies_only_when_idle() {
+        // 完全空闲才限流到约 15fps。
+        assert!(should_idle_throttle(false, false, false, false));
+        // 悬停颜色过渡进行中（上一帧已请求立即重绘）不限流。
+        assert!(!should_idle_throttle(false, true, false, false));
+        // 滚轮平滑滚动在途不限流。
+        assert!(!should_idle_throttle(false, false, false, true));
+        // 有输入事件或正在拖动窗口不限流。
+        assert!(!should_idle_throttle(false, false, true, false));
+        assert!(!should_idle_throttle(true, false, false, false));
     }
 
     #[test]

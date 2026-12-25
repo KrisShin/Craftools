@@ -621,6 +621,81 @@ pub(crate) fn row_hover_active(ui: &egui::Ui, resp: &egui::Response, rect: egui:
     resp.hovered() || ui.rect_contains_pointer(rect)
 }
 
+/// 结果行紧凑高度：内容（26px 图标与两行文字）上下各留约 4–6px，不预留悬停“扩张”空间。
+pub(crate) const RESULT_ROW_H: f32 = 38.0;
+const RESULT_ICON_SIZE: f32 = 26.0;
+const RESULT_ICON_INSET_X: f32 = 12.0;
+/// 行尾操作区固定宽度（3 个 26px 图标按钮；笔记多一个「编辑」按钮）。
+const RESULT_ACTIONS_W_FILE: f32 = 78.0;
+const RESULT_ACTIONS_W_NOTE: f32 = 104.0;
+
+/// 结果行的固定几何。只由行矩形与条目类型决定，与悬停/选中状态无关：
+/// 所有状态共用同一份坐标，悬停只替换配色，不改动任何矩形或文字位置。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResultRowLayout {
+    /// 高亮底色矩形：铺满整行高度，仅横向内缩 1px，不预留纵向扩张空间。
+    pub(crate) highlight: egui::Rect,
+    pub(crate) icon: egui::Rect,
+    pub(crate) text_x: f32,
+    pub(crate) name_y: f32,
+    pub(crate) detail_y: f32,
+    /// 行尾操作按钮的固定区域（始终参与布局，非激活时仅透明不可见）。
+    pub(crate) actions: egui::Rect,
+    pub(crate) time_right: f32,
+    pub(crate) size_right: f32,
+    pub(crate) name_max_w: f32,
+}
+
+/// 结果行高亮配色 `(填充色, 强调色描边)`：在玻璃悬停/选中材质上叠加强调色，
+/// 深浅主题下都清晰可辨；仅用于绘制同一固定矩形，不改变任何几何。
+pub(crate) fn result_row_highlight(p: &Palette, selected: bool) -> (egui::Color32, egui::Color32) {
+    let accent_at = |a: u8| glass::premul(p.accent.r(), p.accent.g(), p.accent.b(), a);
+    if selected {
+        (
+            glass::lerp_color(p.glass.control_active.top, accent_at(168), 0.38),
+            accent_at(215),
+        )
+    } else {
+        (
+            glass::lerp_color(p.glass.control_hover.top, accent_at(108), 0.68),
+            accent_at(140),
+        )
+    }
+}
+
+pub(crate) fn result_row_layout(rect: egui::Rect, kind: ItemKind) -> ResultRowLayout {
+    let cy = rect.center().y;
+    let icon = egui::Rect::from_min_size(
+        egui::pos2(rect.min.x + RESULT_ICON_INSET_X, cy - RESULT_ICON_SIZE * 0.5),
+        egui::vec2(RESULT_ICON_SIZE, RESULT_ICON_SIZE),
+    );
+    let text_x = icon.max.x + 10.0;
+    let actions_w = if kind == ItemKind::Note {
+        RESULT_ACTIONS_W_NOTE
+    } else {
+        RESULT_ACTIONS_W_FILE
+    };
+    let actions_right = rect.max.x - 8.0;
+    let actions_left = actions_right - actions_w;
+    let actions = egui::Rect::from_min_max(
+        egui::pos2(actions_left, cy - 13.0),
+        egui::pos2(actions_right, cy + 13.0),
+    );
+    let time_right = actions_left - 12.0;
+    let size_right = time_right - 104.0;
+    ResultRowLayout {
+        highlight: rect.shrink2(egui::vec2(1.0, 0.0)),
+        icon,
+        text_x,
+        name_y: cy - 7.0,
+        detail_y: cy + 8.0,
+        actions,
+        time_right,
+        size_right,
+        name_max_w: (size_right - text_x - 8.0).max(40.0),
+    }
+}
+
 /// 单行截断文本（超宽以省略号结尾），避免结果行名称/路径压到右侧大小与时间列。
 fn elided_text(
     ui: &egui::Ui,
@@ -852,9 +927,12 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
 
     // 列标题
     let w = ui.available_width();
-    let (head_rect, _) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::empty());
+    let (head_rect, _) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::empty());
     ui.painter().text(
-        egui::pos2(head_rect.min.x + 44.0, head_rect.center().y),
+        egui::pos2(
+            head_rect.min.x + RESULT_ICON_INSET_X + RESULT_ICON_SIZE + 10.0,
+            head_rect.center().y,
+        ),
         egui::Align2::LEFT_CENTER,
         "名称 / 位置",
         egui::FontId::proportional(11.0),
@@ -877,7 +955,7 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
     hairline(ui, p);
     ui.add_space(2.0);
 
-    let row_h = 44.0;
+    let row_h = RESULT_ROW_H;
     let total = app.items.len();
     let mut clicked: Option<usize> = None;
     let mut double_clicked: Option<usize> = None;
@@ -885,8 +963,9 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
     let mut action: Option<(usize, &'static str)> = None;
     let selected_idx = app.selected;
     let scroll_flag = app.scroll_to_selected;
-    let now = ctx.input(|i| i.time);
-    let mut raw_hover_row: Option<usize> = None;
+    // ScrollArea 会消费并清零 smooth_scroll_delta，进入前先记录本帧是否存在滚动输入，
+    // 结束后据此请求下一帧继续消费 egui 的指数平滑余量，滚动才连贯跟手。
+    let scrolling_this_frame = ctx.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
 
     egui::ScrollArea::vertical()
         .id_salt("craftools_results_scroll")
@@ -903,43 +982,54 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                     scroll_to = Some(rect);
                 }
                 let selected = i == selected_idx;
-                // 原始命中先记录，经过防抖确认后才切换视觉悬停行，避免鼠标快速上下滑动时
-                // 逐行底色与操作区频繁弹出/消失造成列表抽动。
-                if row_hover_active(ui, &resp, rect) {
-                    raw_hover_row = Some(i);
-                }
-                let hovered = app.result_hover_debounced == Some(i);
-                // 悬停/选中只切换固定行矩形内的静态底色，不做尺寸或透明度动画，
-                // 也不使用带外投影的玻璃材质，避免视觉上向外扩张与列表抽动。
-                let active = selected || hovered;
-                let row_rect = rect.shrink2(egui::vec2(1.0, 1.0));
-                if active {
-                    let fill = if selected {
-                        p.glass.control_active.top
-                    } else {
-                        p.glass.control_hover.top
-                    };
-                    ui.painter().rect_filled(row_rect, egui::CornerRadius::same(10), fill);
+                // 悬停即时命中（不再防抖延迟）：行尾按钮始终参与布局且整行矩形包含判断，
+                // 不存在子控件抢 hover 导致的闪烁；颜色用 80ms 平滑过渡，跟手且丝滑。
+                let hovered = row_hover_active(ui, &resp, rect);
+                // 悬停/选中只替换固定几何上的配色：行高、图标、文字与列坐标全部来自
+                // `result_row_layout`，与状态无关，因此不会产生任何文字或控件位移。
+                let row = result_row_layout(rect, item.kind);
+                let sel_t = ctx.animate_bool_with_time(resp.id.with("row_sel"), selected, 0.08);
+                let hov_t = ctx.animate_bool_with_time(
+                    resp.id.with("row_hov"),
+                    hovered && !selected,
+                    0.08,
+                );
+                let active_t = sel_t.max(hov_t);
+                if active_t > 0.01 {
+                    let (fill, rim) = result_row_highlight(p, selected);
+                    let radius = egui::CornerRadius::same(10);
+                    ui.painter().rect_filled(
+                        row.highlight,
+                        radius,
+                        glass::scale_alpha(fill, active_t),
+                    );
+                    ui.painter().rect_stroke(
+                        row.highlight.shrink(0.5),
+                        radius,
+                        egui::Stroke::new(1.0_f32, glass::scale_alpha(rim, active_t)),
+                        egui::epaint::StrokeKind::Inside,
+                    );
                     if selected {
                         let bar = egui::Rect::from_min_size(
-                            egui::pos2(row_rect.min.x + 4.0, row_rect.center().y - 9.0),
+                            egui::pos2(row.highlight.min.x + 4.0, row.highlight.center().y - 9.0),
                             egui::vec2(3.0, 18.0),
                         );
-                        ui.painter().rect_filled(bar, egui::CornerRadius::same(2), p.accent);
+                        ui.painter().rect_filled(
+                            bar,
+                            egui::CornerRadius::same(2),
+                            glass::scale_alpha(p.accent, sel_t),
+                        );
                     }
                 }
 
-                let icon_rect = egui::Rect::from_min_size(
-                    egui::pos2(rect.min.x + 14.0, rect.center().y - 14.0),
-                    egui::vec2(28.0, 28.0),
-                );
-                let tile_fill = if selected {
+                let icon_rect = row.icon;
+                let tile_target = if selected {
                     p.glass.control_active.bottom
-                } else if hovered {
-                    p.glass.control_hover.bottom
                 } else {
-                    p.glass.control.bottom
+                    p.glass.control_hover.bottom
                 };
+                let tile_fill =
+                    glass::lerp_color(p.glass.control.bottom, tile_target, active_t);
                 ui.painter().rect_filled(icon_rect, egui::CornerRadius::same(8), tile_fill);
                 let ictx = ui.ctx().clone();
                 let shell_tex = item.shell_icon_path.as_ref().and_then(|path| {
@@ -947,7 +1037,7 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                         .shell_texture(&ictx, path, item.shell_is_dir, item.shell_is_app)
                 });
                 if let Some(tex) = shell_tex {
-                    let r = egui::Rect::from_center_size(icon_rect.center(), egui::vec2(21.0, 21.0));
+                    let r = egui::Rect::from_center_size(icon_rect.center(), egui::vec2(19.0, 19.0));
                     ui.painter().image(
                         tex,
                         r,
@@ -955,49 +1045,42 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                         egui::Color32::WHITE,
                     );
                 } else {
-                    let icon_img = app.icons.image_tinted(&ictx, item.icon, 15.0, item.tint);
+                    let icon_img = app.icons.image_tinted(&ictx, item.icon, 14.0, item.tint);
                     icon_img.paint_at(
                         ui,
-                        egui::Rect::from_center_size(icon_rect.center(), egui::vec2(15.0, 15.0)),
+                        egui::Rect::from_center_size(icon_rect.center(), egui::vec2(14.0, 14.0)),
                     );
                 }
 
-                let text_x = icon_rect.max.x + 10.0;
-                // 操作区固定占据行尾 78px（笔记多一个「编辑」按钮占 104px），元数据列在其左侧排布，
-                // 互不覆盖：行尾 8px 内边距 → 图标按钮 → 12px 间隔 → 修改时间 → 104px → 大小。
-                // 这样悬停/选中时右侧列不跳动，也与表头“大小/修改时间”右对齐位置一致。
-                let actions_right = rect.max.x - 8.0;
-                let actions_left =
-                    actions_right - if item.kind == ItemKind::Note { 104.0 } else { 78.0 };
+                // 操作区占据行尾固定宽度（笔记多一个「编辑」按钮），元数据列在其左侧排布：
+                // 行尾 8px 内边距 → 图标按钮 → 12px 间隔 → 修改时间 → 104px → 大小。
+                // 悬停/选中时右侧列不跳动，也与表头“大小/修改时间”右对齐位置一致。
                 let cy = rect.center().y;
-                let time_right = actions_left - 12.0;
-                let size_right = time_right - 104.0;
-
-                let name_max_w = (size_right - text_x - 8.0).max(40.0);
                 elided_text(
                     ui,
-                    egui::pos2(text_x, cy - 7.0),
+                    egui::pos2(row.text_x, row.name_y),
                     egui::Align2::LEFT_CENTER,
                     &item.name,
                     egui::FontId::proportional(13.0),
                     p.text,
-                    name_max_w,
+                    row.name_max_w,
                 );
-                let detail_color = if active { p.text_secondary } else { p.text_muted };
+                let detail_color =
+                    glass::lerp_color(p.text_muted, p.text_secondary, active_t);
                 elided_text(
                     ui,
-                    egui::pos2(text_x, cy + 8.0),
+                    egui::pos2(row.text_x, row.detail_y),
                     egui::Align2::LEFT_CENTER,
                     &item.detail,
                     egui::FontId::proportional(11.0),
                     detail_color,
-                    name_max_w,
+                    row.name_max_w,
                 );
 
                 let size_text = item.size_label();
                 if !size_text.is_empty() {
                     ui.painter().text(
-                        egui::pos2(size_right, cy),
+                        egui::pos2(row.size_right, cy),
                         egui::Align2::RIGHT_CENTER,
                         size_text,
                         egui::FontId::proportional(11.0),
@@ -1007,7 +1090,7 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                 let time_text = item.time_label();
                 if !time_text.is_empty() {
                     ui.painter().text(
-                        egui::pos2(time_right, cy),
+                        egui::pos2(row.time_right, cy),
                         egui::Align2::RIGHT_CENTER,
                         time_text,
                         egui::FontId::proportional(11.0),
@@ -1015,52 +1098,50 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                     );
                 }
 
-                if active {
-                    let actions_rect = egui::Rect::from_min_max(
-                        egui::pos2(actions_left, cy - 13.0),
-                        egui::pos2(actions_right, cy + 13.0),
-                    );
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(actions_rect)
-                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            let pin_tip = if item.pinned { "取消置顶" } else { "置顶笔记" };
-                            let actions: &[(Icon, &str, &str)] = match item.kind {
-                                ItemKind::Note => &[
-                                    (Icon::Copy, "复制笔记", "open"),
-                                    (Icon::Text, "编辑笔记", "edit"),
-                                    (Icon::Pin, pin_tip, "pin"),
-                                    (Icon::Trash, "删除笔记", "delete"),
-                                ],
-                                ItemKind::Calculator => {
-                                    &[(Icon::Copy, "复制结果", "open")]
-                                }
-                                ItemKind::File => &[
-                                    (Icon::ExternalLink, "打开 / 执行", "open"),
-                                    (Icon::Folder, "打开所在文件夹", "reveal"),
-                                    (Icon::Copy, "复制路径", "copy"),
-                                ],
-                                _ => &[(Icon::ExternalLink, "打开 / 执行", "open")],
-                            };
-                            for (icon, tip, act) in actions {
-                                if theme::icon_button(
-                                    ui,
-                                    &mut app.icons,
-                                    *icon,
-                                    11.0,
-                                    p,
-                                    tip,
-                                )
-                                .clicked()
-                                {
-                                    action = Some((i, *act));
-                                }
+                // 操作按钮始终以固定矩形参与布局；非激活行只把透明度置 0。这样悬停时
+                // 不新增/移除控件，只改变底色、文字与按钮的配色/透明度，零位移。
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("craftools_row_actions", i))
+                        .max_rect(row.actions)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
+                        ui.set_opacity(active_t.clamp(0.0, 1.0));
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let pin_tip = if item.pinned { "取消置顶" } else { "置顶笔记" };
+                        let actions: &[(Icon, &str, &str)] = match item.kind {
+                            ItemKind::Note => &[
+                                (Icon::Copy, "复制笔记", "open"),
+                                (Icon::Text, "编辑笔记", "edit"),
+                                (Icon::Pin, pin_tip, "pin"),
+                                (Icon::Trash, "删除笔记", "delete"),
+                            ],
+                            ItemKind::Calculator => {
+                                &[(Icon::Copy, "复制结果", "open")]
                             }
-                        },
-                    );
-                }
+                            ItemKind::File => &[
+                                (Icon::ExternalLink, "打开 / 执行", "open"),
+                                (Icon::Folder, "打开所在文件夹", "reveal"),
+                                (Icon::Copy, "复制路径", "copy"),
+                            ],
+                            _ => &[(Icon::ExternalLink, "打开 / 执行", "open")],
+                        };
+                        for (icon, tip, act) in actions {
+                            if theme::icon_button(
+                                ui,
+                                &mut app.icons,
+                                *icon,
+                                11.0,
+                                p,
+                                tip,
+                            )
+                            .clicked()
+                            {
+                                action = Some((i, *act));
+                            }
+                        }
+                    },
+                );
 
                 if resp.clicked() {
                     clicked = Some(i);
@@ -1069,11 +1150,12 @@ fn ui_results(app: &mut CraftoolsApp, ui: &mut egui::Ui, ctx: &egui::Context, p:
                     double_clicked = Some(i);
                 }
             }
-            app.update_result_hover(raw_hover_row, now);
-            if app.result_hover_pending.is_some() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(20));
-            }
         });
+
+    if scrolling_this_frame {
+        // egui 对滚轮做指数平滑，本帧只消费部分增量；主动请求连续帧直到平滑余量耗尽。
+        ctx.request_repaint();
+    }
 
     if let Some(rect) = scroll_to {
         ui.scroll_to_rect(rect, Some(egui::Align::Center));
@@ -1357,5 +1439,86 @@ fn ui_toast(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
             );
             ui.set_max_width(440.0);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, Rect};
+
+    #[test]
+    fn compact_result_row_fits_content_without_vertical_reserved_space() {
+        let rect = Rect::from_min_size(pos2(0.0, 10.0), vec2(640.0, RESULT_ROW_H));
+        assert!(
+            rect.height() < 44.0,
+            "result rows should be tighter than the previous 44px layout"
+        );
+        let row = result_row_layout(rect, ItemKind::File);
+        assert_eq!(
+            row.highlight.height(),
+            rect.height(),
+            "highlight must fill the whole row height with no vertical inset"
+        );
+        assert!(row.icon.min.y >= rect.min.y && row.icon.max.y <= rect.max.y);
+        // 两行文字（13px/11px 字号）上下边界均落在行内。
+        assert!(row.name_y - 9.0 >= rect.min.y);
+        assert!(row.detail_y + 8.0 <= rect.max.y);
+    }
+
+    #[test]
+    fn result_row_columns_align_with_header_and_never_overlap_name_area() {
+        let rect = Rect::from_min_size(pos2(12.0, 0.0), vec2(700.0, RESULT_ROW_H));
+        for kind in [ItemKind::File, ItemKind::Note, ItemKind::Calculator] {
+            let row = result_row_layout(rect, kind);
+            assert_eq!(row.time_right, row.actions.min.x - 12.0);
+            assert_eq!(row.size_right, row.time_right - 104.0);
+            if kind != ItemKind::Note {
+                assert_eq!(row.time_right, rect.max.x - 98.0);
+                assert_eq!(row.size_right, rect.max.x - 202.0);
+            }
+            assert!(row.text_x + row.name_max_w <= row.size_right - 8.0 + 0.01);
+            assert_eq!(row.actions.max.x, rect.max.x - 8.0);
+            assert!(row.actions.min.x > row.time_right);
+            assert_eq!(row.actions.min.x - row.time_right, 12.0);
+            assert!(row.actions.min.y >= rect.min.y && row.actions.max.y <= rect.max.y);
+        }
+    }
+
+    #[test]
+    fn result_row_highlight_is_more_prominent_than_plain_glass_in_both_themes() {
+        for palette in [Palette::dark(), Palette::light()] {
+            let (hover_fill, hover_rim) = result_row_highlight(&palette, false);
+            assert!(
+                hover_fill.a() >= 64,
+                "hover fill should be clearly visible, got alpha {}",
+                hover_fill.a()
+            );
+            let tint = hover_fill.b() as i32 - hover_fill.r() as i32;
+            assert!(tint >= 20, "hover fill should carry an accent tint, got {tint}");
+            assert!(hover_rim.a() >= 120, "hover rim should outline the row");
+            let base = palette.glass.control_hover.top;
+            assert!(
+                hover_fill.a() > base.a() || tint > base.b() as i32 - base.r() as i32,
+                "highlight must be more visible than the plain control hover color"
+            );
+            let (sel_fill, sel_rim) = result_row_highlight(&palette, true);
+            assert!(sel_fill.a() > hover_fill.a());
+            assert!(sel_rim.a() > hover_rim.a());
+        }
+    }
+
+    #[test]
+    fn stacked_result_rows_keep_identical_relative_geometry() {
+        let first = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, RESULT_ROW_H));
+        let second = first.translate(vec2(0.0, RESULT_ROW_H));
+        let a = result_row_layout(first, ItemKind::File);
+        let b = result_row_layout(second, ItemKind::File);
+        assert_eq!(b.icon.min.y - a.icon.min.y, RESULT_ROW_H);
+        assert_eq!(b.name_y - a.name_y, RESULT_ROW_H);
+        assert_eq!(b.detail_y - a.detail_y, RESULT_ROW_H);
+        assert_eq!(b.actions.min.y - a.actions.min.y, RESULT_ROW_H);
+        assert_eq!(a.text_x, b.text_x);
+        assert_eq!(a.name_max_w, b.name_max_w);
+    }
 }
 

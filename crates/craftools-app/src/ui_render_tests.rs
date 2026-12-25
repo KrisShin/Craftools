@@ -220,8 +220,8 @@ fn demo_row(
 ) {
     let ctx = ui.ctx().clone();
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 44.0), egui::Sense::hover());
-    let row = rect.shrink2(vec2(2.0, 1.5));
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 38.0), egui::Sense::hover());
+    let row = rect.shrink2(vec2(1.0, 0.0));
     match state {
         2 => glass::paint_glass(ui.painter(), row, 10.0, &p.glass.control_active),
         1 => glass::paint_glass(ui.painter(), row, 10.0, &p.glass.control_hover),
@@ -231,14 +231,14 @@ fn demo_row(
         let bar = Rect::from_min_size(pos2(row.min.x + 4.0, row.center().y - 9.0), vec2(3.0, 18.0));
         ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
     }
-    let tile = Rect::from_min_size(pos2(rect.min.x + 14.0, rect.center().y - 14.0), vec2(28.0, 28.0));
+    let tile = Rect::from_min_size(pos2(rect.min.x + 12.0, rect.center().y - 13.0), vec2(26.0, 26.0));
     let tile_spec = if state == 2 {
         p.glass.control_active.clone()
     } else {
         p.glass.control.clone()
     };
     glass::paint_glass(ui.painter(), tile, 8.0, &tile_spec);
-    let icon_rect = Rect::from_center_size(tile.center(), vec2(15.0, 15.0));
+    let icon_rect = Rect::from_center_size(tile.center(), vec2(14.0, 14.0));
     icons.image_tinted(&ctx, icon, 15.0, tint).paint_at(ui, icon_rect);
     let text_x = tile.max.x + 10.0;
     let cy = rect.center().y;
