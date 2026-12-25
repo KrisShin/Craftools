@@ -349,3 +349,10 @@
 - **无重叠首尾直连与底栏处理**：内容区确实没有有效位移时不再返回 `NoOverlap` 拒绝拼接，而是 `ScrollAppend::DirectConcat`：从新帧顶栏下沿起向下最多 6% 高度找第一行有纹理内容（`entryRow`，跳过顶栏与顶部留白），把该行到内容区底部（跳过底栏）接到结果底部；首帧固定底栏只裁一次，顶栏只保留一次；纯色/无纹理帧仍返回 `NoOverlap`，超限返回 `HeightLimit` 并保持原结果。成功后更新 `last_sigs`，结果提示「无重叠，已首尾直连 · N px」（不再作为失败红色告警）；自动滚动中遇到直连时暂停并把每单位像素估计放大 1.6 倍，供用户继续时缩小步长。
 - **提示窗排除出抓屏**：Windows 11 DWM 下 `BitBlt` 即使不带 `CAPTUREBLT` 仍会把置顶分层提示窗画进抓屏结果，导致「上一屏已有」绿色遮罩/分界线/标签被追加进最终长图（尤其覆盖区高度动画尚未跟上时，遮罩会落入新帧底部追加区）。现对长截图控制条、外边框、四角标记与重叠遮罩/分界线/标签全部调用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`：屏幕上保持可见，BitBlt 抓屏显示底层真实页面内容（已用临时桌面探针验证：绿底上叠加红色分层窗，设置前抓到红色，设置后抓到绿色底层）；同时固定栏探测新增纹理行要求，避免纯背景空白行被误判为底栏。
 - **验证**：`cargo test --workspace` 全部通过（craftools-app 82、capture 86 含 7 ignored、core 33、icons 3、index 8+12、packs 25、record 29，共 278 通过 7 ignored；scrollshot 25 个测试含固定群名顶栏+输入框底栏、半透明 dock 边缘 Jaccard、首尾直连跳过新帧顶/底栏且后续仍可重叠拼接、暗色稀疏页面滚动不误判静止、底部纯背景空白行不被当固定底栏、白底±8亮度漂移归一化、右侧 45% 动画列、左侧 45% 固定侧栏、小数像素、动图静止不误拼等）；`cargo clippy --workspace --all-targets` 无 error，`scrollshot.rs` 无告警（其他文件既有告警不变）。尚未人工验证：真实微信聊天记录/浏览器页面长截图的固定栏边界（尤其半透明悬浮 dock 的 Jaccard 阈值）、首尾直连后长图接缝观感、自动滚动在直连后的继续步长、以及本次修复在 B 站评论区真机上的完整效果（未运行完整 GUI 自动化；仅用独立桌面探针验证 WDA 抓屏排除行为）。
+
+## ADR-050 批注画笔光标合批与托盘搜索/截图快捷键列
+
+- **问题**：画笔粗细预览圆原先画在浮层缓冲的 `paint_brush_cursor`，系统 `IDC_CROSS` 光标由硬件通道叠在最上层。Windows 十字光标对底图做反相混合，红圆与白色十字重合处会显示成绿色；且圆只随 `WM_MOUSEMOVE` 触发整屏重绘，落后于即时移动的系统光标，看起来不跟随鼠标。
+- **方案**：把白色十字（带深色描边）与画笔预览圆栅格化到同一张预乘 BGRA 位图（`render_brush_cursor_image`），用 `CreateIconIndirect` 创建透明 `HCURSOR`（`create_brush_cursor`），热点在位图中心；绘制顺序为十字在下、深色外沿 + 当前颜色整圆 + 对比描边在上，圆天然覆盖十字且不经过系统反相。`Overlay` 通过快捷键 `(线宽, DPI, 颜色)` 缓存光标，键变化时先 `SetCursor` 新句柄再 `DestroyCursor` 旧句柄；鼠标移动、`WM_SETCURSOR` 与粗细/颜色/工具变化都走 `apply_cursor` 选择自定义光标或系统指针，不再在 `paint_chrome` 绘制预览圆，也去掉了移动鼠标时的预览失效重绘。光标由系统光标通道绘制，位置与十字严格同步。
+- **托盘菜单**：固定项「搜索」「截图」用 `tray_menu_label_with_hotkey` 生成 `名称\t绑定`，Win32 菜单将制表符后内容右侧对齐显示为快捷键列；绑定从托盘线程持有的 `HOTKEY_CFG` 读取，为空时只显示名称；其他固定项与可选功能不加宽列。
+- **验证**：`cargo test -p craftools-capture brush_cursor`（中心与圆内像素为当前红色、圆外十字臂仍为白色、边缘透明；1/4/24px 线宽均能创建非空光标句柄）、`cargo test -p craftools-app tray_menu_labels_show_search_and_screenshot_hotkeys` 通过；需真机观察自定义光标观感与托盘菜单快捷键列（未运行 GUI 自动化）。
