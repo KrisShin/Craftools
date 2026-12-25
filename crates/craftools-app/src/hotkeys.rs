@@ -7,6 +7,7 @@
 
 use eframe::egui;
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -42,6 +43,10 @@ const WM_APP: u32 = 0x8000;
 const WM_TRAY_MSG: u32 = WM_APP + 1;
 const WM_TRAY_CLEANUP: u32 = WM_APP + 2;
 const WM_TRAY_RELOAD_HOTKEYS: u32 = WM_APP + 3;
+/// 托盘气泡通知事件（WinUser.h）：隐藏、超时、用户左键点击。
+const NIN_BALLOONHIDE: u32 = 0x0403;
+const NIN_BALLOONTIMEOUT: u32 = 0x0404;
+const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
@@ -266,6 +271,20 @@ thread_local! {
     static EMITTER: RefCell<Option<Emitter>> = const { RefCell::new(None) };
     static AWAKE_STATE: RefCell<Option<Arc<Mutex<TrayAwakeState>>>> = const { RefCell::new(None) };
     static HOTKEY_CFG: RefCell<Option<Arc<Mutex<HotkeyConfig>>>> = const { RefCell::new(None) };
+    static BALLOON_REVEAL: RefCell<Option<Arc<Mutex<Option<PathBuf>>>>> = const { RefCell::new(None) };
+}
+
+/// 处理托盘气泡回调事件：用户点击气泡时取出待定位的文件路径（只消费一次）；
+/// 气泡超时或隐藏时清掉旧路径，避免之后点击其他通知误打开旧文件。
+fn take_balloon_reveal_on_event(slot: &Mutex<Option<PathBuf>>, event: u32) -> Option<PathBuf> {
+    match event {
+        NIN_BALLOONUSERCLICK => slot.lock().unwrap_or_else(|p| p.into_inner()).take(),
+        NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => {
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            None
+        }
+        _ => None,
+    }
 }
 
 fn emit(ev: AppEvent) {
@@ -281,6 +300,8 @@ fn emit(ev: AppEvent) {
 pub struct TrayControl {
     hwnd: Arc<Mutex<Option<isize>>>,
     hotkeys: Arc<Mutex<HotkeyConfig>>,
+    /// 当前显示的气泡通知对应的待定位文件；用户点击气泡时由托盘线程取走。
+    balloon_reveal: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl TrayControl {
@@ -327,9 +348,20 @@ impl TrayControl {
     /// 主窗口隐藏时（热键/托盘触发录屏、保持唤醒、区域录屏、OCR）界面 Toast 不可见，
     /// 用户会误以为操作未生效；气泡提示不抢焦点，是最轻量的可见反馈。
     pub fn notify(&self, title: &str, text: &str) {
+        self.notify_inner(title, text, None);
+    }
+
+    /// 显示「文件已保存」气泡通知；点击气泡后在资源管理器中打开所在目录并选中该文件。
+    pub fn notify_saved(&self, title: &str, text: &str, path: &Path) {
+        self.notify_inner(title, text, Some(path.to_path_buf()));
+    }
+
+    fn notify_inner(&self, title: &str, text: &str, reveal: Option<PathBuf>) {
         let Some(h) = *self.hwnd.lock().unwrap_or_else(|p| p.into_inner()) else {
+            *self.balloon_reveal.lock().unwrap_or_else(|p| p.into_inner()) = None;
             return;
         };
+        *self.balloon_reveal.lock().unwrap_or_else(|p| p.into_inner()) = reveal;
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: HWND(h as _),
@@ -400,17 +432,26 @@ pub fn spawn_hotkey_tray(
 ) -> TrayHandle {
     let hwnd_slot: Arc<Mutex<Option<isize>>> = Arc::new(Mutex::new(None));
     let hotkeys = Arc::new(Mutex::new(config));
+    let balloon_reveal: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
     let control = TrayControl {
         hwnd: Arc::clone(&hwnd_slot),
         hotkeys: Arc::clone(&hotkeys),
+        balloon_reveal: Arc::clone(&balloon_reveal),
     };
     let stop_flag = Arc::clone(&stop);
     let join = std::thread::Builder::new()
         .name("craftools-tray-hotkeys".to_string())
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_tray_thread(emitter.clone(), hwnd_slot, hotkeys, awake_state, stop_flag)
+                run_tray_thread(
+                    emitter.clone(),
+                    hwnd_slot,
+                    hotkeys,
+                    awake_state,
+                    balloon_reveal,
+                    stop_flag,
+                )
             }));
             if outcome.is_err() {
                 emitter.send(AppEvent::Notice {
@@ -508,11 +549,13 @@ fn run_tray_thread(
     hwnd_slot: Arc<Mutex<Option<isize>>>,
     hotkeys: Arc<Mutex<HotkeyConfig>>,
     awake_state: Arc<Mutex<TrayAwakeState>>,
+    balloon_reveal: Arc<Mutex<Option<PathBuf>>>,
     stop: Arc<AtomicBool>,
 ) {
     EMITTER.with(|cell| *cell.borrow_mut() = Some(emitter.clone()));
     AWAKE_STATE.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&awake_state)));
     HOTKEY_CFG.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&hotkeys)));
+    BALLOON_REVEAL.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&balloon_reveal)));
 
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
@@ -765,6 +808,23 @@ unsafe extern "system" fn wnd_proc(
                     emit(AppEvent::TrayLeftClick);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
+                NIN_BALLOONUSERCLICK | NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => {
+                    let path = BALLOON_REVEAL.with(|cell| {
+                        let slot = cell.borrow().clone();
+                        slot.map(|slot| {
+                            take_balloon_reveal_on_event(&slot, ev)
+                        })
+                        .unwrap_or(None)
+                    });
+                    if let Some(path) = path {
+                        // explorer 启动与错误日志放到后台线程，避免阻塞托盘消息循环。
+                        std::thread::spawn(move || {
+                            if let Err(e) = crate::winutil::reveal_in_explorer(&path) {
+                                craftools_core::log_warn!("打开文件所在位置失败: {e:#}");
+                            }
+                        });
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -780,6 +840,32 @@ unsafe extern "system" fn wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicking_saved_file_notification_takes_reveal_path_once() {
+        let slot = Mutex::new(Some(PathBuf::from(r"C:\Pictures\shot.png")));
+        // 其他托盘事件（左键/右键）不消费保存路径。
+        assert!(take_balloon_reveal_on_event(&slot, WM_LBUTTONUP).is_none());
+        assert!(take_balloon_reveal_on_event(&slot, WM_RBUTTONUP).is_none());
+        assert_eq!(
+            take_balloon_reveal_on_event(&slot, NIN_BALLOONUSERCLICK),
+            Some(PathBuf::from(r"C:\Pictures\shot.png"))
+        );
+        // 只消费一次，重复点击同一事件不会再打开。
+        assert!(take_balloon_reveal_on_event(&slot, NIN_BALLOONUSERCLICK).is_none());
+    }
+
+    #[test]
+    fn balloon_timeout_clears_stale_reveal_path() {
+        let slot = Mutex::new(Some(PathBuf::from(r"C:\Videos\rec.mp4")));
+        assert!(take_balloon_reveal_on_event(&slot, NIN_BALLOONTIMEOUT).is_none());
+        assert!(slot.lock().unwrap().is_none());
+        // 清空后点击不会误定位到上一条通知的文件。
+        assert!(take_balloon_reveal_on_event(&slot, NIN_BALLOONUSERCLICK).is_none());
+        *slot.lock().unwrap() = Some(PathBuf::from(r"C:\Videos\rec2.mp4"));
+        assert!(take_balloon_reveal_on_event(&slot, NIN_BALLOONHIDE).is_none());
+        assert!(slot.lock().unwrap().is_none());
+    }
 
     #[test]
     fn awake_state_summary() {

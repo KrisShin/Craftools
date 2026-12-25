@@ -51,8 +51,9 @@ pub struct Rect {
 pub enum CaptureAction {
     /// 使用截图选区直接开始区域录屏（虚拟屏幕物理像素坐标）。
     Record(Rect),
-    /// 操作结果提示（例如 OCR 识别完成/失败），用于驱动状态栏 Toast 或日志。
-    Notice { ok: bool, text: String },
+    /// 操作结果提示（例如 OCR 识别完成/失败、保存完成），用于驱动状态栏 Toast 或系统通知；
+    /// `reveal` 为已保存文件的路径，系统通知点击后可在资源管理器中定位该文件。
+    Notice { ok: bool, text: String, reveal: Option<PathBuf> },
 }
 
 pub type CaptureActionHandler = Arc<dyn Fn(CaptureAction) + Send + Sync>;

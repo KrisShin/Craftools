@@ -1007,7 +1007,7 @@ impl CraftoolsApp {
                 has_audio: true,
             }
         });
-        let mut state = RecordManagerState::new(vec![VideoClip::new(path, info)]);
+        let mut state = RecordManagerState::new(vec![VideoClip::new(path.clone(), info)]);
         state.load_preview(ctx, 0.0);
         state.start_filmstrip();
         self.record_manager = Some(state);
@@ -1019,6 +1019,12 @@ impl CraftoolsApp {
         self.set_status(
             format!("录屏已保存（{frames} 帧），可在设置 → 视频编辑中裁剪与导出"),
             true,
+        );
+        // 系统通知点击后直接定位到刚保存的录屏文件。
+        self.notify_tray_reveal(
+            "Craftools 录屏",
+            &format!("录屏已保存到 {}", path.display()),
+            Some(&path),
         );
     }
 

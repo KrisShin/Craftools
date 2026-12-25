@@ -2,6 +2,7 @@
 //! 标注完成后选中修改、复制/保存/贴图/区域录屏/OCR。
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -11,8 +12,8 @@ use windows::Win32::Foundation::{COLORREF, GetLastError, SetLastError, HINSTANCE
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_ESCAPE,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent,
+    INPUT, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -35,8 +36,36 @@ const OVERLAY_CLASS: &str = "CraftoolsCaptureOverlayWnd";
 const LONG_HUD_CLASS: &str = "CraftoolsLongShotHudWnd";
 const LONG_POLL_TIMER_ID: usize = 3;
 const LONG_POLL_INTERVAL_MS: u32 = 140;
+/// 重叠区域高度缩放跟随动画的定时器（约 60fps），只更新分层覆盖窗位置/尺寸。
+const LONG_OVERLAP_TIMER_ID: usize = 4;
+const LONG_OVERLAP_ANIM_MS: u32 = 16;
+/// 「上一屏已有」遮罩与分界线的绿色玻璃风格颜色/透明度（与蓝色选区边框区分）。
+const LONG_OVERLAP_TINT_ALPHA: u8 = 70;
+const LONG_OVERLAP_LINE_ALPHA: u8 = 236;
+const LONG_OVERLAP_LABEL_ALPHA: u8 = 240;
 const WM_APP_LONG_FINISH: u32 = WM_APP + 41;
 const WM_APP_LONG_CANCEL: u32 = WM_APP + 42;
+/// 低层鼠标滚轮钩子把滚轮增量投递回浮层窗口，用于即时抓帧与预期位移提示。
+const WM_APP_LONG_WHEEL: u32 = WM_APP + 43;
+/// 点击长截图 HUD 的「自动/暂停/继续」按钮。
+const WM_APP_LONG_AUTO: u32 = WM_APP + 44;
+/// 自动滚动期间检测到用户键盘/鼠标输入（在钩子线程投递，wparam 为 VK，0 表示鼠标）。
+const WM_APP_LONG_USER_INPUT: u32 = WM_APP + 45;
+/// 每次自动滚动完成后等待画面稳定再发下一次滚轮。
+const AUTO_SCROLL_NEXT_DELAY: Duration = Duration::from_millis(140);
+/// 发送自动滚轮后等待目标应用开始滚动的超时；超时视为本次未滚动。
+const AUTO_SCROLL_RESPONSE_TIMEOUT: Duration = Duration::from_millis(950);
+/// 连续未检测到画面变化的次数达到该值即判定已触底/无法继续。
+const AUTO_SCROLL_MAX_NO_CHANGE: u8 = 2;
+/// 自动滚动单次发送的滚轮增量（120 为一格）上下限，避免极端估算产生无效输入。
+const AUTO_SCROLL_MIN_UNITS: f32 = 24.0;
+const AUTO_SCROLL_MAX_UNITS: f32 = 120.0 * 16.0;
+/// 自动滚动目标位移 = 选区高度 / 3（早期按 1/2 估算，滚轮格数换算偏差会直接越过重叠区）。
+const AUTO_SCROLL_TARGET_DIVISOR: f32 = 3.0;
+/// 未校准时按每格滚轮保守估算像素位移：每行 36px、每格至少 96px（浏览器等按 3 行约 100px），
+/// 宁可首轮少滚一些也不要一次滚出重叠区，实测后由 `auto_px_per_unit` 校准到目标位移。
+const AUTO_SCROLL_ASSUMED_LINE_PX: f32 = 36.0;
+const AUTO_SCROLL_MIN_NOTCH_PX: f32 = 96.0;
 /// `Win32_UI_Controls` feature 未启用时 Windows crate 不导出该常量；值取自 WinUser.h。
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const OVERLAY_TITLE: &str = "Craftools 截图";
@@ -210,7 +239,8 @@ pub fn capture_screen() -> Result<CapturedScreen> {
 }
 
 /// 抓取虚拟屏幕上的指定矩形（物理像素，BGRA 自上而下）。
-/// 长截图滚动时按选区逐帧调用；故意不带 `CAPTUREBLT`，让置顶的分层控制条不进入拼接结果。
+/// 长截图滚动时按选区逐帧调用；提示窗通过 `WDA_EXCLUDEFROMCAPTURE` 从抓屏排除
+/// （Windows 11 DWM 下只省略 `CAPTUREBLT` 仍可能抓到置顶分层窗）。
 fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
     if w <= 0 || h <= 0 || w > 32768 || h > 32768 {
         return None;
@@ -490,10 +520,162 @@ fn resize_frame(
     }
 }
 
+/// 选区可拖拽修改的边/角手柄。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SelHandle {
+    N,
+    S,
+    W,
+    E,
+    Nw,
+    Ne,
+    Sw,
+    Se,
+}
+
+impl SelHandle {
+    fn cursor(self) -> PCWSTR {
+        match self {
+            SelHandle::N | SelHandle::S => IDC_SIZENS,
+            SelHandle::W | SelHandle::E => IDC_SIZEWE,
+            SelHandle::Nw | SelHandle::Se => IDC_SIZENWSE,
+            SelHandle::Ne | SelHandle::Sw => IDC_SIZENESW,
+        }
+    }
+}
+
+/// 记录一次选区边缘/角拖拽的起始选区与手柄。
+#[derive(Clone, Copy)]
+struct SelectionResizeDrag {
+    handle: SelHandle,
+    orig: Rect,
+}
+
+/// 选区边缘/角命中测试：四角优先级高于边；只作用于已建立选区且未在框选/文字编辑时。
+fn selection_handle_at(sel: Rect, x: i32, y: i32, scale: f32) -> Option<SelHandle> {
+    let s = scale.max(0.5);
+    let corner_tol = (12.0 * s).round().max(8.0) as i32;
+    let edge_tol = (7.0 * s).round().max(5.0) as i32;
+    let near_left = (x - sel.x).abs() <= corner_tol;
+    let near_right = (x - (sel.x + sel.w)).abs() <= corner_tol;
+    let near_top = (y - sel.y).abs() <= corner_tol;
+    let near_bottom = (y - (sel.y + sel.h)).abs() <= corner_tol;
+    if near_left && near_top {
+        return Some(SelHandle::Nw);
+    }
+    if near_right && near_top {
+        return Some(SelHandle::Ne);
+    }
+    if near_left && near_bottom {
+        return Some(SelHandle::Sw);
+    }
+    if near_right && near_bottom {
+        return Some(SelHandle::Se);
+    }
+    let within_y = y >= sel.y - edge_tol && y <= sel.y + sel.h + edge_tol;
+    let within_x = x >= sel.x - edge_tol && x <= sel.x + sel.w + edge_tol;
+    if within_y && (x - sel.x).abs() <= edge_tol {
+        return Some(SelHandle::W);
+    }
+    if within_y && (x - (sel.x + sel.w)).abs() <= edge_tol {
+        return Some(SelHandle::E);
+    }
+    if within_x && (y - sel.y).abs() <= edge_tol {
+        return Some(SelHandle::N);
+    }
+    if within_x && (y - (sel.y + sel.h)).abs() <= edge_tol {
+        return Some(SelHandle::S);
+    }
+    None
+}
+
+/// 按手柄拖拽计算新选区：限制在浮层/屏幕范围内并保持至少 `MIN_SEL_SIZE` 像素。
+fn resize_selection_rect(
+    orig: Rect,
+    handle: SelHandle,
+    x: i32,
+    y: i32,
+    screen_w: i32,
+    screen_h: i32,
+) -> Rect {
+    const MIN_SEL_SIZE: i32 = 4;
+    let orig_r = orig.x + orig.w;
+    let orig_b = orig.y + orig.h;
+    let screen_w = screen_w.max(MIN_SEL_SIZE);
+    let screen_h = screen_h.max(MIN_SEL_SIZE);
+    let mut l = orig.x.clamp(0, screen_w - MIN_SEL_SIZE);
+    let mut t = orig.y.clamp(0, screen_h - MIN_SEL_SIZE);
+    let mut r = orig_r.clamp(MIN_SEL_SIZE, screen_w);
+    let mut b = orig_b.clamp(MIN_SEL_SIZE, screen_h);
+    if r < l + MIN_SEL_SIZE {
+        r = (l + MIN_SEL_SIZE).min(screen_w);
+    }
+    if b < t + MIN_SEL_SIZE {
+        b = (t + MIN_SEL_SIZE).min(screen_h);
+    }
+    match handle {
+        SelHandle::N => {
+            t = y.clamp(0, b - MIN_SEL_SIZE);
+        }
+        SelHandle::S => {
+            b = y.clamp(t + MIN_SEL_SIZE, screen_h);
+        }
+        SelHandle::W => {
+            l = x.clamp(0, r - MIN_SEL_SIZE);
+        }
+        SelHandle::E => {
+            r = x.clamp(l + MIN_SEL_SIZE, screen_w);
+        }
+        SelHandle::Nw => {
+            t = y.clamp(0, b - MIN_SEL_SIZE);
+            l = x.clamp(0, r - MIN_SEL_SIZE);
+        }
+        SelHandle::Ne => {
+            t = y.clamp(0, b - MIN_SEL_SIZE);
+            r = x.clamp(l + MIN_SEL_SIZE, screen_w);
+        }
+        SelHandle::Sw => {
+            b = y.clamp(t + MIN_SEL_SIZE, screen_h);
+            l = x.clamp(0, r - MIN_SEL_SIZE);
+        }
+        SelHandle::Se => {
+            b = y.clamp(t + MIN_SEL_SIZE, screen_h);
+            r = x.clamp(l + MIN_SEL_SIZE, screen_w);
+        }
+    }
+    Rect {
+        x: l,
+        y: t,
+        w: (r - l).max(MIN_SEL_SIZE),
+        h: (b - t).max(MIN_SEL_SIZE),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LongHudButton {
+    Auto,
     Finish,
     Cancel,
+}
+
+/// 长截图自动滚动状态：尚未开始 / 自动滚动中 / 被用户中断可继续 / 触底或达上限不可继续。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AutoScrollState {
+    Idle,
+    Running,
+    Paused,
+    Finished,
+}
+
+impl AutoScrollState {
+    fn label(self) -> &'static str {
+        match self {
+            AutoScrollState::Idle => "自动",
+            AutoScrollState::Running => "暂停",
+            AutoScrollState::Paused => "继续",
+            AutoScrollState::Finished => "已停止",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -501,6 +683,7 @@ struct LongHudLayout {
     width: i32,
     height: i32,
     status: Rect,
+    auto_scroll: Rect,
     finish: Rect,
     cancel: Rect,
 }
@@ -511,20 +694,121 @@ fn long_hud_layout(scale: f32) -> LongHudLayout {
     let margin = (4.0 * s).round().max(2.0) as i32;
     let btn_h = (24.0 * s).round().max(18.0) as i32;
     let gap = (3.0 * s).round().max(2.0) as i32;
-    let status_w = (176.0 * s).round() as i32;
+    let status_w = (170.0 * s).round() as i32;
+    let auto_w = (50.0 * s).round() as i32;
     let btn_w = (46.0 * s).round() as i32;
     let height = btn_h + margin * 2;
     let y = margin;
     let status = Rect { x: margin, y, w: status_w, h: btn_h };
-    let finish_x = status.x + status.w + gap * 2;
-    let finish = Rect { x: finish_x, y, w: btn_w, h: btn_h };
+    let auto_scroll = Rect {
+        x: status.x + status.w + gap * 2,
+        y,
+        w: auto_w,
+        h: btn_h,
+    };
+    let finish = Rect {
+        x: auto_scroll.x + auto_scroll.w + gap,
+        y,
+        w: btn_w,
+        h: btn_h,
+    };
     let cancel = Rect { x: finish.x + finish.w + gap, y, w: btn_w, h: btn_h };
     LongHudLayout {
         width: cancel.x + cancel.w + margin,
         height,
         status,
+        auto_scroll,
         finish,
         cancel,
+    }
+}
+
+/// 截图工具条的放置矩形：靠近选区鼠标释放点（`anchor`）。
+/// - 小选区沿释放点所在的上/下半边优先放在选区外侧（下方/上方），水平方向贴近释放点并钳制在屏幕内；
+/// - 选区较大（面积 ≥ 屏幕一半）或外侧都放不下且选区内部能容纳时，放在选区内部靠近释放点的
+///   位置（优先释放点下方/上方，再回退到对应角落，并内缩 8 逻辑像素）；
+/// - 工具条只绘制在浮层上，最终合成仍从原始截屏裁剪，不会进入保存的图片。
+fn toolbar_layout_rect(
+    sel: Rect,
+    anchor: (i32, i32),
+    total_w: i32,
+    total_h: i32,
+    screen_w: i32,
+    screen_h: i32,
+    scale: f32,
+) -> Rect {
+    const SCREEN_MARGIN: i32 = 4;
+    let offset = (6.0 * scale).round() as i32;
+    let inset = (8.0 * scale).round() as i32;
+    let ax = anchor.0.clamp(sel.x, sel.x + sel.w);
+    let ay = anchor.1.clamp(sel.y, sel.y + sel.h);
+    let release_lower = ay >= sel.y + sel.h / 2;
+    let area = sel.w as i64 * sel.h as i64;
+    let screen_area = (screen_w as i64 * screen_h as i64).max(1);
+    let large = area * 2 >= screen_area;
+    let fits_below = sel.y + sel.h + offset + total_h <= screen_h - SCREEN_MARGIN;
+    let fits_above = sel.y - offset - total_h >= SCREEN_MARGIN;
+    let fits_inside = sel.w >= total_w + inset * 2 && sel.h >= total_h + inset * 2;
+    let outside_y = if release_lower {
+        if fits_below {
+            Some(sel.y + sel.h + offset)
+        } else if fits_above {
+            Some(sel.y - total_h - offset)
+        } else {
+            None
+        }
+    } else if fits_above {
+        Some(sel.y - total_h - offset)
+    } else if fits_below {
+        Some(sel.y + sel.h + offset)
+    } else {
+        None
+    };
+    let place_inside = fits_inside && (large || outside_y.is_none());
+    let preferred_x = ax - total_w / 2;
+    let (mut x, mut y) = if place_inside {
+        let min_x = sel.x + inset;
+        let max_x = sel.x + sel.w - total_w - inset;
+        let min_y = sel.y + inset;
+        let max_y = sel.y + sel.h - total_h - inset;
+        let x = preferred_x.clamp(min_x, max_x.max(min_x));
+        let below_y = ay + offset;
+        let above_y = ay - offset - total_h;
+        let y = if below_y >= min_y && below_y <= max_y {
+            below_y
+        } else if above_y >= min_y && above_y <= max_y {
+            above_y
+        } else if release_lower {
+            max_y
+        } else {
+            min_y
+        };
+        (x, y)
+    } else {
+        let y = outside_y.unwrap_or(sel.y + sel.h + offset);
+        (preferred_x, y)
+    };
+    if !place_inside {
+        if x + total_w > screen_w - SCREEN_MARGIN {
+            x = screen_w - total_w - SCREEN_MARGIN;
+        }
+        if y + total_h > screen_h - SCREEN_MARGIN {
+            y = screen_h - total_h - SCREEN_MARGIN;
+        }
+    }
+    x = x.clamp(
+        SCREEN_MARGIN,
+        (screen_w - total_w - SCREEN_MARGIN).max(SCREEN_MARGIN),
+    );
+    y = y.clamp(
+        SCREEN_MARGIN,
+        (screen_h - total_h - SCREEN_MARGIN).max(SCREEN_MARGIN),
+    );
+    Rect {
+        x,
+        y,
+        w: total_w,
+        h: total_h,
     }
 }
 
@@ -538,6 +822,214 @@ fn long_border_strips(sel: Rect, border: i32) -> [Rect; 4] {
     ]
 }
 
+/// 长截图选区四角 L 形标记尺寸：`(arm, thickness)`，按 DPI 缩放。
+fn long_corner_metrics(scale: f32) -> (i32, i32) {
+    let s = scale.max(0.5);
+    let thickness = (4.0 * s).round().max(3.0) as i32;
+    let arm = (16.0 * s).round().max(10.0) as i32;
+    (arm, thickness)
+}
+
+/// 四角标记的窗口矩形（位于选区外侧，不覆盖选区内容；窗口内再用 L 形区域裁剪）。
+fn long_corner_rects(sel: Rect, scale: f32) -> [(Corner, Rect); 4] {
+    let (arm, t) = long_corner_metrics(scale);
+    let size = arm + t;
+    [
+        (Corner::Nw, Rect { x: sel.x - t, y: sel.y - t, w: size, h: size }),
+        (Corner::Ne, Rect { x: sel.x + sel.w - arm, y: sel.y - t, w: size, h: size }),
+        (Corner::Sw, Rect { x: sel.x - t, y: sel.y + sel.h - arm, w: size, h: size }),
+        (Corner::Se, Rect { x: sel.x + sel.w - arm, y: sel.y + sel.h - arm, w: size, h: size }),
+    ]
+}
+
+/// L 形区域的两条臂（窗口本地坐标）：水平臂 + 垂直臂。
+fn long_corner_arm_rects(corner: Corner, arm: i32, t: i32) -> (Rect, Rect) {
+    let size = arm + t;
+    match corner {
+        Corner::Nw => (
+            Rect { x: 0, y: 0, w: size, h: t },
+            Rect { x: 0, y: 0, w: t, h: size },
+        ),
+        Corner::Ne => (
+            Rect { x: 0, y: 0, w: size, h: t },
+            Rect { x: arm, y: 0, w: t, h: size },
+        ),
+        Corner::Sw => (
+            Rect { x: 0, y: arm, w: size, h: t },
+            Rect { x: 0, y: 0, w: t, h: size },
+        ),
+        Corner::Se => (
+            Rect { x: 0, y: arm, w: size, h: t },
+            Rect { x: arm, y: 0, w: t, h: size },
+        ),
+    }
+}
+
+/// 长截图提示窗只给用户看，不能进入抓屏结果：`WDA_EXCLUDEFROMCAPTURE` 让 DWM 在
+/// BitBlt/PrintWindow 等捕获通道中排除该窗口（显示底层真实页面内容），同时屏幕上照常可见。
+/// 仅依赖「BitBlt 不带 CAPTUREBLT」在 Windows 11 DWM 下仍会抓到分层置顶窗，导致
+/// 「上一屏已有」绿色遮罩被拼进最终长图；此调用失败时返回 false 由调用方兜底。
+unsafe fn exclude_overlay_from_capture(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok()
+}
+
+/// 创建长截图用的分层可穿透覆盖窗口（初始隐藏；区域/位置由浮层在长截图期间更新）。
+unsafe fn create_long_overlay_window(
+    class_name: &[u16],
+    hinstance: HINSTANCE,
+    alpha: u8,
+    click_through: bool,
+) -> Option<HWND> {
+    // 重叠覆盖窗只做提示，必须穿透鼠标；四角/边缘需要接收拖拽改选区的鼠标消息，不能穿透。
+    let mut ex_style =
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+    if click_through {
+        ex_style |= WS_EX_TRANSPARENT;
+    }
+    let hwnd = CreateWindowExW(
+        ex_style,
+        PCWSTR(class_name.as_ptr()),
+        PCWSTR::null(),
+        WS_POPUP,
+        0,
+        0,
+        10,
+        10,
+        None,
+        None,
+        hinstance,
+        None,
+    )
+    .ok()?;
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    let _ = exclude_overlay_from_capture(hwnd);
+    Some(hwnd)
+}
+
+/// 每次滚轮刻度（120）对应多少行由系统设置决定；WHEEL_PAGESCROLL / 0 表示整页/不滚动。
+fn wheel_scroll_lines() -> u32 {
+    unsafe {
+        let mut lines: u32 = 3;
+        let ok = SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some(&mut lines as *mut u32 as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok();
+        if ok && lines > 0 {
+            lines
+        } else {
+            3
+        }
+    }
+}
+
+/// 用滚轮增量估算页面纵向位移（物理像素）：不同应用行高/平滑滚动策略不同，
+/// 该值只作为候选位移的预期提示，最终仍由选区像素行匹配确认。
+fn estimate_wheel_shift_px(delta_abs: i32, scale: f32, selection_h: i32) -> u32 {
+    estimate_wheel_shift_from_lines(delta_abs, scale, selection_h, wheel_scroll_lines())
+}
+
+fn estimate_wheel_shift_from_lines(
+    delta_abs: i32,
+    scale: f32,
+    selection_h: i32,
+    lines: u32,
+) -> u32 {
+    let notches = (delta_abs as f32 / 120.0).max(0.25);
+    if lines == u32::MAX {
+        return ((selection_h as f32 * 0.9).round().max(1.0)) as u32;
+    }
+    let lines = lines.max(1) as f32;
+    let line_px = 20.0 * scale.max(0.5);
+    ((notches * lines * line_px).round().max(1.0)) as u32
+}
+
+/// 自动滚动每次向下翻选区高度的约 1/3（至少 1px）。
+/// 1/2 目标在部分应用实际每格像素大于估算时会一次性滚过可见区、失去重叠；
+/// 1/3 目标在估算偏差与平滑滚动下仍保留足够重叠，实测后再由校准值收敛到该高度。
+fn auto_scroll_target_shift(selection_h: i32) -> u32 {
+    ((selection_h.max(1) as f32) / AUTO_SCROLL_TARGET_DIVISOR)
+        .round()
+        .max(1.0) as u32
+}
+
+/// 未校准时按系统滚轮行数/DPI 保守估算滚动目标像素所需的 wheel 增量（120 为一格）。
+fn auto_scroll_initial_wheel_units(
+    target_px: u32,
+    scale: f32,
+    selection_h: i32,
+    lines: u32,
+) -> f32 {
+    let target = target_px.max(1) as f32;
+    let s = scale.max(0.5);
+    let units = if lines == u32::MAX {
+        let page_px = (selection_h.max(1) as f32 * 0.9).max(1.0);
+        target / page_px * 120.0
+    } else {
+        let px_per_notch = (lines.max(1) as f32 * AUTO_SCROLL_ASSUMED_LINE_PX * s)
+            .max(AUTO_SCROLL_MIN_NOTCH_PX * s);
+        target / px_per_notch * 120.0
+    };
+    units.clamp(AUTO_SCROLL_MIN_UNITS, AUTO_SCROLL_MAX_UNITS)
+}
+
+/// 计算自动滚动发送的 wheel 增量：有像素匹配实测的校准值（每 wheel 单位对应物理像素）
+/// 时按校准值换算，否则按系统滚轮估算；不同应用滚动步长差异由校准自动收敛。
+fn auto_scroll_wheel_units(
+    target_px: u32,
+    scale: f32,
+    selection_h: i32,
+    calibrated_px_per_unit: Option<f32>,
+    lines: u32,
+) -> f32 {
+    if let Some(px_per_unit) = calibrated_px_per_unit.filter(|v| *v > 0.001) {
+        return (target_px.max(1) as f32 / px_per_unit)
+            .clamp(AUTO_SCROLL_MIN_UNITS, AUTO_SCROLL_MAX_UNITS);
+    }
+    auto_scroll_initial_wheel_units(target_px, scale, selection_h, lines)
+}
+
+/// 重叠覆盖区单帧高度演进：指数阻尼跟随目标，不瞬跳也不越过目标。
+fn advance_overlap_rows(current: f32, target: f32, dt: f32) -> f32 {
+    if (target - current).abs() <= 0.35 {
+        return target;
+    }
+    let k = 1.0 - (-dt.clamp(0.001, 0.05) * 18.0).exp();
+    current + (target - current) * k
+}
+
+/// 向系统注入纵向滚轮输入（负值向下滚动），位置取当前光标所在窗口。
+/// 按每格 120 拆分为多次滚轮事件，避免单次超大 delta 被部分应用截断/忽略。
+fn send_mouse_wheel(delta: i32) {
+    let mut remaining = delta.unsigned_abs().min(120 * 40) as i32;
+    let sign = delta.signum();
+    let mut inputs = Vec::with_capacity((remaining / 120 + 1) as usize);
+    while remaining > 0 {
+        let chunk = remaining.min(120);
+        inputs.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: (sign * chunk) as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        remaining -= chunk;
+    }
+    if !inputs.is_empty() {
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
 struct LongShotState {
     stitcher: ScrollStitcher,
     screen_x: i32,
@@ -546,16 +1038,106 @@ struct LongShotState {
     height: i32,
     last_poll_frame: Vec<u8>,
     last_poll_hash: u64,
+    last_poll_sig: scrollshot::FrameSig,
     stable_polls: u8,
     last_attempt_hash: u64,
+    /// 当前相对上一张已拼接帧的重叠行数（选区顶部「上一屏已有」区域）；None 表示未滚动或未匹配。
+    overlap_rows: Option<i32>,
+    /// 最近一次滚轮事件估算的预期位移（时间 + 物理像素），仅作为候选位移提示。
+    wheel_hint: Option<(Instant, u32)>,
     status: String,
     status_ok: bool,
     esc_was_down: bool,
     hud_hover: Option<LongHudButton>,
+    auto_state: AutoScrollState,
+    /// 已发送自动滚轮时记录 (发送时间, 实际发送的 wheel 增量)，等待画面滚动并稳定后拼接。
+    auto_sent: Option<(Instant, f32)>,
+    /// 下一次允许发送自动滚轮的时间；None 表示当前等待响应中。
+    auto_next_scroll_at: Option<Instant>,
+    /// 连续未检测到滚动画面的次数；达到上限判定触底。
+    auto_no_change_rounds: u8,
+    /// 由像素匹配实测校准的位移：每 wheel 单位（delta=1）对应物理像素。
+    auto_px_per_unit: Option<f32>,
+    /// 点击「自动/继续」后短暂忽略鼠标输入，避免启动点击的抬起事件立刻把自动滚动暂停。
+    auto_input_grace_until: Option<Instant>,
 }
 
 thread_local! {
     static LONG_HUD_PTR: Cell<*mut Overlay> = const { Cell::new(ptr::null_mut()) };
+    /// 长截图低层鼠标滚轮/键盘钩子投递事件的浮层窗口句柄（0 表示未启用）。
+    static LONG_WHEEL_TARGET: Cell<isize> = const { Cell::new(0) };
+    /// 自动滚动进行中：钩子据此把任意用户键盘/鼠标输入投递为中断事件。
+    static LONG_AUTO_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 低层鼠标钩子：滚轮增量投递给浮层用于即时抓帧/预期位移；自动滚动期间把真实鼠标输入
+/// 投递为中断事件（忽略 SendInput 注入的自动滚轮），回调内只做 PostMessage，不做耗时操作。
+unsafe extern "system" fn long_mouse_wheel_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let target = LONG_WHEEL_TARGET.with(|c| c.get());
+        if target != 0 {
+            let injected = info.flags & LLMHF_INJECTED != 0;
+            if !injected
+                && LONG_AUTO_ACTIVE.with(|c| c.get())
+                && matches!(
+                    msg,
+                    WM_MOUSEMOVE
+                        | WM_LBUTTONDOWN
+                        | WM_LBUTTONUP
+                        | WM_RBUTTONDOWN
+                        | WM_RBUTTONUP
+                        | WM_MBUTTONDOWN
+                        | WM_MBUTTONUP
+                        | WM_MOUSEWHEEL
+                        | WM_MOUSEHWHEEL
+                )
+            {
+                let _ = PostMessageW(
+                    HWND(target as _),
+                    WM_APP_LONG_USER_INPUT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            if msg == WM_MOUSEWHEEL {
+                let delta = ((info.mouseData >> 16) & 0xFFFF) as i16 as i32;
+                if delta != 0 {
+                    let _ = PostMessageW(
+                        HWND(target as _),
+                        WM_APP_LONG_WHEEL,
+                        WPARAM(delta as i16 as u16 as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// 低层键盘钩子：自动滚动期间任意真实按键（非注入）都投递中断事件并立即返回。
+unsafe extern "system" fn long_keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && LONG_AUTO_ACTIVE.with(|c| c.get()) {
+        let msg = wparam.0 as u32;
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let injected = (info.flags.0 & LLKHF_INJECTED.0) != 0;
+            if !injected {
+                let target = LONG_WHEEL_TARGET.with(|c| c.get());
+                if target != 0 {
+                    let _ = PostMessageW(
+                        HWND(target as _),
+                        WM_APP_LONG_USER_INPUT,
+                        WPARAM(info.vkCode as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
 }
 
 struct Overlay {
@@ -594,6 +1176,9 @@ struct Overlay {
     selected_ann: Option<usize>,
     move_drag: Option<MoveDrag>,
     resize_drag: Option<ResizeDrag>,
+    /// 正在拖拽选区边缘/角修改选区（普通截图与长截图各自独立字段）。
+    sel_resize_drag: Option<SelectionResizeDrag>,
+    long_sel_resize: Option<SelectionResizeDrag>,
     slider_dragging: bool,
     color_slider_dragging: bool,
     ocr_available: bool,
@@ -616,12 +1201,32 @@ struct Overlay {
     click_origin: (i32, i32),
     /// 截图选区完成的时间，用于过滤紧随其后的合成复制快捷键。
     pointer_released_at: Option<Instant>,
+    /// 截图选区完成时鼠标释放点（浮层客户区坐标），工具条据此贴近释放位置出现。
+    sel_release: Option<(i32, i32)>,
     /// 当前光标在浮层客户区的位置（用于绘制批注画笔粗细/颜色预览圆）。
     cursor: Option<(i32, i32)>,
     /// 长截图模式使用的独立小型玻璃控制条窗口（独立窗口类，不进入冻结浮层绘制）。
     long_hud: HWND,
     /// 长截图模式显示在选区外侧的可穿透边框（4 条独立分层窗口，不拦截目标窗口鼠标）。
     long_borders: Vec<HWND>,
+    /// 长截图选区四角 L 形框选标记（位于选区外侧，可穿透、不进入抓屏）。
+    long_corners: Vec<HWND>,
+    /// 长截图滚动时标记选区顶部「上一屏已有」区域的半透明遮罩窗口。
+    long_overlap_tint: HWND,
+    /// 「上一屏已有」区域底部的分界线窗口。
+    long_overlap_line: HWND,
+    /// 分界线旁的“上一屏已有”小标签窗口。
+    long_overlap_label: HWND,
+    /// 重叠区域高度动画：当前显示行数、目标行数、上一帧时间与是否已显示。
+    long_overlap_anim_rows: f32,
+    long_overlap_anim_target: f32,
+    long_overlap_anim_last: Option<Instant>,
+    long_overlap_visible: bool,
+    long_overlap_rendered_rows: f32,
+    /// 长截图期间安装的低层鼠标滚轮钩子；停止长截图时卸载。
+    long_wheel_hook: Option<HHOOK>,
+    /// 长截图期间安装的低层键盘钩子（自动滚动时拦截任意按键）；停止长截图时卸载。
+    long_keyboard_hook: Option<HHOOK>,
     /// 正在进行的滚动长截图状态；None 表示普通截图模式。
     long_shot: Option<LongShotState>,
 }
@@ -641,11 +1246,31 @@ fn dim_screen_into(back: &mut [u8], screen: &[u8]) {
 impl Drop for Overlay {
     fn drop(&mut self) {
         unsafe {
+            if let Some(hook) = self.long_wheel_hook.take() {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            if let Some(hook) = self.long_keyboard_hook.take() {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            LONG_AUTO_ACTIVE.with(|c| c.set(false));
+            LONG_WHEEL_TARGET.with(|c| c.set(0));
             if !self.long_hud.0.is_null() {
                 let _ = DestroyWindow(self.long_hud);
                 self.long_hud = HWND::default();
             }
-            for h in self.long_borders.drain(..) {
+            for h in [
+                self.long_overlap_tint,
+                self.long_overlap_line,
+                self.long_overlap_label,
+            ] {
+                if !h.0.is_null() {
+                    let _ = DestroyWindow(h);
+                }
+            }
+            self.long_overlap_tint = HWND::default();
+            self.long_overlap_line = HWND::default();
+            self.long_overlap_label = HWND::default();
+            for h in self.long_borders.drain(..).chain(self.long_corners.drain(..)) {
                 if !h.0.is_null() {
                     let _ = DestroyWindow(h);
                 }
@@ -921,6 +1546,8 @@ impl Overlay {
             selected_ann: None,
             move_drag: None,
             resize_drag: None,
+            sel_resize_drag: None,
+            long_sel_resize: None,
             slider_dragging: false,
             color_slider_dragging: false,
             ocr_available: !select_for_record && ocr::is_available(),
@@ -935,9 +1562,21 @@ impl Overlay {
             snap_windows: Vec::new(),
             click_origin: (0, 0),
             pointer_released_at: None,
+            sel_release: None,
             cursor: None,
             long_hud: HWND::default(),
             long_borders: Vec::new(),
+            long_corners: Vec::new(),
+            long_overlap_tint: HWND::default(),
+            long_overlap_line: HWND::default(),
+            long_overlap_label: HWND::default(),
+            long_overlap_anim_rows: 0.0,
+            long_overlap_anim_target: 0.0,
+            long_overlap_anim_last: None,
+            long_overlap_visible: false,
+            long_overlap_rendered_rows: 0.0,
+            long_wheel_hook: None,
+            long_keyboard_hook: None,
             long_shot: None,
         })
     }
@@ -1718,18 +2357,20 @@ impl Overlay {
             + btn_h * rows.len() as i32
             + gap.max((3.0 * self.scale).round() as i32) * (rows.len() as i32 - 1).max(0);
 
-        let offset = (6.0 * self.scale).round() as i32;
-        let mut y = sel.y + sel.h + offset;
-        if y + total_h > self.h - 4 {
-            y = sel.y - total_h - offset;
-        }
-        y = y.clamp(4, (self.h - total_h - 4).max(4));
-        let mut x = sel.x;
-        if x + total_w > self.w - 4 {
-            x = self.w - total_w - 4;
-        }
-        x = x.clamp(4, (self.w - total_w - 4).max(4));
-        self.toolbar_bounds = Some(Rect { x, y, w: total_w, h: total_h });
+        let anchor = self
+            .sel_release
+            .unwrap_or((sel.x + sel.w, sel.y + sel.h));
+        let tb = toolbar_layout_rect(
+            sel,
+            anchor,
+            total_w,
+            total_h,
+            self.w,
+            self.h,
+            self.scale,
+        );
+        let (x, y) = (tb.x, tb.y);
+        self.toolbar_bounds = Some(tb);
         self.toolbar.clear();
         self.toolbar_dividers.clear();
 
@@ -1879,8 +2520,20 @@ impl Overlay {
             .map(|(c, _, _)| c)
     }
 
+    /// 命中选区自身边缘/角手柄（用于拖拽修改选区）。
+    fn sel_handle_hit(&self, x: i32, y: i32) -> Option<SelHandle> {
+        if self.selecting || self.select_for_record || self.text_input.is_some() {
+            return None;
+        }
+        let sel = self.sel?;
+        selection_handle_at(sel, x, y, self.scale)
+    }
+
     /// 当前光标位置应显示的鼠标指针：手柄显示对角缩放，可拖动标注显示十字箭头。
     fn cursor_at(&self, x: i32, y: i32) -> PCWSTR {
+        if let Some(drag) = &self.sel_resize_drag {
+            return drag.handle.cursor();
+        }
         if let Some(drag) = &self.resize_drag {
             return drag.handle.cursor();
         }
@@ -1889,6 +2542,9 @@ impl Overlay {
         }
         if let Some(c) = self.handle_hit(x, y) {
             return c.cursor();
+        }
+        if let Some(h) = self.sel_handle_hit(x, y) {
+            return h.cursor();
         }
         if self.text_input.is_some() {
             return IDC_IBEAM;
@@ -2280,6 +2936,20 @@ impl Overlay {
             self.handle_toolbar_press(action, cx);
             return;
         }
+        // 选区边缘/四角：拖拽修改当前选区（工具条与选中标注手柄优先）。
+        if self.handle_hit(cx, cy).is_none() {
+            if let Some(handle) = self.sel_handle_hit(cx, cy) {
+                if let Some(orig) = self.sel {
+                    self.select_annotation(None);
+                    self.hide_tooltip();
+                    self.sel_resize_drag = Some(SelectionResizeDrag { handle, orig });
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                    return;
+                }
+            }
+        }
         // 选区内：选中已有标注或开始新标注
         if let Some(sel) = self.sel {
             if !self.selecting && !self.select_for_record && rect_contains(sel, cx, cy) {
@@ -2388,6 +3058,7 @@ impl Overlay {
         self.toolbar_bounds = None;
         self.reset_hover_state();
         self.sel = Some(Rect { x: px, y: py, w: 0, h: 0 });
+        self.sel_release = None;
         unsafe {
             SetCapture(self.hwnd);
         }
@@ -2478,6 +3149,25 @@ impl Overlay {
             return;
         }
         self.apply_cursor(cx, cy);
+        if let Some(drag) = self.sel_resize_drag {
+            let new_sel = resize_selection_rect(
+                drag.orig,
+                drag.handle,
+                cx.clamp(0, self.w),
+                cy.clamp(0, self.h),
+                self.w,
+                self.h,
+            );
+            let old = self.sel;
+            if old != Some(new_sel) {
+                self.sel = Some(new_sel);
+                self.sel_release =
+                    Some((cx.clamp(0, self.w), cy.clamp(0, self.h)));
+                self.invalidate_selection_change(old, Some(new_sel));
+                self.update_toolbar();
+            }
+            return;
+        }
         if let Some(mut drag) = self.resize_drag.take() {
             let (mut px, mut py) = (cx, cy);
             if let Some(sel) = self.sel {
@@ -2672,6 +3362,15 @@ impl Overlay {
             self.update_toolbar();
             return;
         }
+        if self.sel_resize_drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.sel_release = Some((cx.clamp(0, self.w), cy.clamp(0, self.h)));
+            self.update_toolbar();
+            self.invalidate(None);
+            return;
+        }
         if self.resize_drag.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -2702,6 +3401,7 @@ impl Overlay {
             if let Some(win) = window_pick {
                 // 单击（未明显拖动）：选中光标下的整个窗口。
                 self.sel = Some(win);
+                self.sel_release = Some((px, py));
                 self.complete_selection();
                 return;
             }
@@ -2709,6 +3409,7 @@ impl Overlay {
             if sel.w < 3 || sel.h < 3 {
                 // 太小视为误触：取消选区
                 self.sel = None;
+                self.sel_release = None;
                 self.selected_ann = None;
                 self.toolbar.clear();
                 self.toolbar_dividers.clear();
@@ -2718,6 +3419,7 @@ impl Overlay {
                 return;
             }
             self.sel = Some(sel);
+            self.sel_release = Some((px, py));
             self.complete_selection();
             return;
         }
@@ -2810,6 +3512,13 @@ impl Overlay {
         self.color_slider_dragging = false;
         self.move_drag = None;
         self.resize_drag = None;
+        if self.sel_resize_drag.take().is_some() {
+            self.update_toolbar();
+            self.invalidate(None);
+        }
+        if self.long_sel_resize.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+        }
         if self.selecting || self.draft.is_some() {
             let (sx, sy) = wutil::cursor_pos();
             self.on_lbutton_up(sx - self.ox, sy - self.oy);
@@ -2833,6 +3542,8 @@ impl Overlay {
         self.selected_ann = None;
         self.move_drag = None;
         self.resize_drag = None;
+        self.sel_resize_drag = None;
+        self.long_sel_resize = None;
         self.slider_dragging = false;
         self.color_slider_dragging = false;
         self.hover = None;
@@ -2849,7 +3560,18 @@ impl Overlay {
             long_windows.push(self.long_hud);
             self.long_hud = HWND::default();
         }
-        long_windows.extend(self.long_borders.drain(..));
+        long_windows.append(&mut self.long_borders);
+        long_windows.append(&mut self.long_corners);
+        for slot in [
+            &mut self.long_overlap_tint,
+            &mut self.long_overlap_line,
+            &mut self.long_overlap_label,
+        ] {
+            if !slot.0.is_null() {
+                long_windows.push(*slot);
+                *slot = HWND::default();
+            }
+        }
         unsafe {
             for h in long_windows {
                 if !h.0.is_null() {
@@ -3013,8 +3735,13 @@ impl Overlay {
     }
 
     fn notify_action(&self, ok: bool, text: &str) {
+        self.notify_action_reveal(ok, text, None);
+    }
+
+    /// 发送操作结果提示，并携带可在系统通知点击后定位的文件路径。
+    fn notify_action_reveal(&self, ok: bool, text: &str, reveal: Option<PathBuf>) {
         if let Some(cb) = &self.opts.on_action {
-            cb(CaptureAction::Notice { ok, text: text.to_string() });
+            cb(CaptureAction::Notice { ok, text: text.to_string(), reveal });
         }
     }
 
@@ -3082,7 +3809,11 @@ impl Overlay {
                 if let Some(img) = self.composite() {
                     let stem = save::screenshot_stem(&save::now_parts());
                     match save::save_png(&self.opts.save_dir, &stem, &img) {
-                        Ok(_) => self.close(),
+                        Ok(path) => {
+                            let text = format!("截图已保存到 {}", path.display());
+                            self.notify_action_reveal(true, &text, Some(path));
+                            self.close();
+                        }
                         Err(e) => self.show_error("保存失败", &e.to_string()),
                     }
                 }
@@ -3126,15 +3857,34 @@ impl Overlay {
     }
 
     fn stop_long_shot(&mut self) {
+        LONG_AUTO_ACTIVE.with(|c| c.set(false));
+        LONG_WHEEL_TARGET.with(|c| c.set(0));
+        if let Some(hook) = self.long_wheel_hook.take() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+        if let Some(hook) = self.long_keyboard_hook.take() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
         unsafe {
             let _ = KillTimer(self.hwnd, LONG_POLL_TIMER_ID);
+            let _ = KillTimer(self.hwnd, LONG_OVERLAP_TIMER_ID);
             if !self.long_hud.0.is_null() {
                 let _ = ShowWindow(self.long_hud, SW_HIDE);
             }
-            for h in &self.long_borders {
+            for h in self.long_borders.iter().chain(self.long_corners.iter()) {
                 if !h.0.is_null() {
                     let _ = ShowWindow(*h, SW_HIDE);
                 }
+            }
+        }
+        self.reset_long_overlap_animation();
+        if self.long_sel_resize.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
             }
         }
         self.long_shot = None;
@@ -3189,8 +3939,14 @@ impl Overlay {
             self.restore_overlay_after_long_failure();
             return;
         };
+        let Some(first_sig) = scrollshot::analyze_frame(&first, sel.w as usize, sel.h as usize) else {
+            self.show_error("长截图失败", "选区尺寸无效");
+            self.restore_overlay_after_long_failure();
+            return;
+        };
         let hash = frame_fingerprint(&first);
         let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) & (0x8000u16 as i16)) != 0 };
+        self.reset_long_overlap_animation();
         self.long_shot = Some(LongShotState {
             stitcher,
             screen_x,
@@ -3199,16 +3955,44 @@ impl Overlay {
             height: sel.h,
             last_poll_frame: first,
             last_poll_hash: hash,
+            last_poll_sig: first_sig,
             stable_polls: 2,
             last_attempt_hash: hash,
+            overlap_rows: None,
+            wheel_hint: None,
             status: "滚动页面开始截取".to_string(),
             status_ok: true,
             esc_was_down: esc_down,
             hud_hover: None,
+            auto_state: AutoScrollState::Idle,
+            auto_sent: None,
+            auto_next_scroll_at: None,
+            auto_no_change_rounds: 0,
+            auto_px_per_unit: None,
+            auto_input_grace_until: None,
         });
         self.position_long_hud();
+        // 低层滚轮/键盘钩子：滚动时即时触发抓帧更新“上一屏已有”标记，自动滚动时捕获用户中断；
+        // 任一安装失败不阻塞，仍由 140ms 轮询兜底。
+        LONG_WHEEL_TARGET.with(|c| c.set(self.hwnd.0 as isize));
+        if self.long_wheel_hook.is_none() {
+            let hinstance = wutil::module_instance();
+            if let Ok(hook) =
+                unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(long_mouse_wheel_hook), hinstance, 0) }
+            {
+                self.long_wheel_hook = Some(hook);
+            }
+        }
+        if self.long_keyboard_hook.is_none() {
+            let hinstance = wutil::module_instance();
+            if let Ok(hook) =
+                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(long_keyboard_hook), hinstance, 0) }
+            {
+                self.long_keyboard_hook = Some(hook);
+            }
+        }
         unsafe {
-            for h in &self.long_borders {
+            for h in self.long_borders.iter().chain(self.long_corners.iter()) {
                 if !h.0.is_null() {
                     let _ = ShowWindow(*h, SW_SHOWNOACTIVATE);
                     let _ = InvalidateRect(*h, None, false);
@@ -3217,6 +4001,12 @@ impl Overlay {
             let _ = ShowWindow(self.long_hud, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(self.long_hud, None, false);
             let _ = SetTimer(self.hwnd, LONG_POLL_TIMER_ID, LONG_POLL_INTERVAL_MS, None);
+            let _ = SetTimer(
+                self.hwnd,
+                LONG_OVERLAP_TIMER_ID,
+                LONG_OVERLAP_ANIM_MS,
+                None,
+            );
         }
     }
 
@@ -3258,7 +4048,7 @@ impl Overlay {
         }
         if !self.long_borders.is_empty() {
             let s = self.scale.max(0.5);
-            let border = (3.0 * s).round().max(2.0) as i32;
+            let border = (4.0 * s).round().max(2.0) as i32;
             let strips = long_border_strips(sel, border);
             unsafe {
                 for (hwnd, strip) in self.long_borders.iter().zip(strips) {
@@ -3277,6 +4067,357 @@ impl Overlay {
                 }
             }
         }
+        if !self.long_corners.is_empty() {
+            let (arm, thickness) = long_corner_metrics(self.scale);
+            let rects = long_corner_rects(sel, self.scale);
+            unsafe {
+                for (hwnd, (corner, rect)) in self.long_corners.iter().zip(rects) {
+                    if hwnd.0.is_null() {
+                        continue;
+                    }
+                    let _ = SetWindowPos(
+                        *hwnd,
+                        None,
+                        self.ox + rect.x,
+                        self.oy + rect.y,
+                        rect.w.max(1),
+                        rect.h.max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    let (h_arm, v_arm) = long_corner_arm_rects(corner, arm, thickness);
+                    let hr = CreateRectRgn(h_arm.x, h_arm.y, h_arm.x + h_arm.w, h_arm.y + h_arm.h);
+                    let vr = CreateRectRgn(v_arm.x, v_arm.y, v_arm.x + v_arm.w, v_arm.y + v_arm.h);
+                    if !hr.0.is_null() && !vr.0.is_null() {
+                        let rgn = CreateRectRgn(0, 0, 0, 0);
+                        if !rgn.0.is_null() {
+                            let _ = CombineRgn(rgn, hr, vr, RGN_OR);
+                            if SetWindowRgn(*hwnd, rgn, true) == 0 {
+                                let _ = DeleteObject(HGDIOBJ(rgn.0));
+                            }
+                        }
+                        let _ = DeleteObject(HGDIOBJ(hr.0));
+                        let _ = DeleteObject(HGDIOBJ(vr.0));
+                    }
+                }
+            }
+        }
+    }
+
+    fn hide_long_overlap_windows(&self) {
+        unsafe {
+            for h in [
+                self.long_overlap_tint,
+                self.long_overlap_line,
+                self.long_overlap_label,
+            ] {
+                if !h.0.is_null() {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    fn reset_long_overlap_animation(&mut self) {
+        self.long_overlap_anim_rows = 0.0;
+        self.long_overlap_anim_target = 0.0;
+        self.long_overlap_anim_last = None;
+        self.long_overlap_visible = false;
+        self.long_overlap_rendered_rows = 0.0;
+        self.hide_long_overlap_windows();
+    }
+
+    /// 更新「上一屏已有」覆盖区的目标重叠行数；实际显示高度由 16ms 定时器做缩放跟随动画，
+    /// 覆盖窗一旦出现就保持常亮不随每次拼接隐藏/重显，避免自动滚动过程中闪烁。
+    fn update_long_overlap_windows(&mut self, overlap_rows: Option<i32>) {
+        let Some(sel) = self.sel else {
+            return;
+        };
+        if let Some(rows) = overlap_rows.filter(|&r| r > 0 && r < sel.h) {
+            self.long_overlap_anim_target = rows as f32;
+            self.long_overlap_anim_last = None;
+            self.step_long_overlap_animation();
+        }
+    }
+
+    /// 推进重叠覆盖区高度动画并更新分层窗；只改尺寸/位置，不反复隐藏或无效化整个窗口。
+    fn step_long_overlap_animation(&mut self) {
+        let Some(sel) = self.sel else {
+            return;
+        };
+        if self.long_overlap_tint.0.is_null()
+            || self.long_overlap_line.0.is_null()
+            || self.long_overlap_label.0.is_null()
+        {
+            return;
+        }
+        let target = self
+            .long_overlap_anim_target
+            .clamp(0.0, (sel.h - 1).max(0) as f32);
+        if !self.long_overlap_visible && target <= 0.5 {
+            self.long_overlap_anim_last = None;
+            return;
+        }
+        let now = Instant::now();
+        let dt = self
+            .long_overlap_anim_last
+            .map(|last| now.duration_since(last).as_secs_f32())
+            .unwrap_or(LONG_OVERLAP_ANIM_MS as f32 / 1000.0)
+            .clamp(0.001, 0.05);
+        self.long_overlap_anim_last = Some(now);
+        let diff = target - self.long_overlap_anim_rows;
+        self.long_overlap_anim_rows = advance_overlap_rows(self.long_overlap_anim_rows, target, dt);
+        if diff.abs() <= 0.35 {
+            self.long_overlap_anim_rows = target;
+        }
+        let rows = self
+            .long_overlap_anim_rows
+            .clamp(0.0, (sel.h - 1).max(0) as f32);
+        if !self.long_overlap_visible && rows < 1.0 {
+            return;
+        }
+        if self.long_overlap_visible
+            && (rows - self.long_overlap_rendered_rows).abs() < 0.05
+            && (rows - target).abs() < 0.5
+        {
+            return;
+        }
+        self.long_overlap_rendered_rows = rows;
+        let display_rows = rows.round().max(1.0) as i32;
+        let s = self.scale.max(0.5);
+        let line_h = (2.0 * s).round().max(2.0) as i32;
+        let tint = Rect {
+            x: sel.x,
+            y: sel.y,
+            w: sel.w,
+            h: display_rows.max(line_h).min(sel.h),
+        };
+        let line_y = (sel.y + display_rows - line_h)
+            .clamp(sel.y, (sel.y + sel.h - line_h).max(sel.y));
+        let line = Rect {
+            x: sel.x,
+            y: line_y,
+            w: sel.w,
+            h: line_h,
+        };
+        let label_text = "上一屏已有";
+        let pad_x = (10.0 * s).round().max(6.0) as i32;
+        let gap = (4.0 * s).round().max(3.0) as i32;
+        let edge = (8.0 * s).round().max(4.0) as i32;
+        let label_w = (self.measure_ui_bold(label_text) + pad_x * 2).max((48.0 * s).round() as i32);
+        let label_h = (22.0 * s).round().max(18.0) as i32;
+        let label_x = (sel.x + sel.w - label_w - edge)
+            .clamp(sel.x + gap, (sel.x + sel.w - label_w - gap).max(sel.x + gap));
+        let mut label_y = line.y - gap - label_h;
+        if label_y < sel.y + gap {
+            label_y = (line.y + line_h + gap)
+                .min(sel.y + sel.h - label_h - gap)
+                .max(sel.y + gap);
+        }
+        let label = Rect {
+            x: label_x,
+            y: label_y,
+            w: label_w.max(1),
+            h: label_h.max(1),
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                self.long_overlap_tint,
+                None,
+                self.ox + tint.x,
+                self.oy + tint.y,
+                tint.w.max(1),
+                tint.h.max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.long_overlap_line,
+                None,
+                self.ox + line.x,
+                self.oy + line.y,
+                line.w.max(1),
+                line.h.max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.long_overlap_label,
+                None,
+                self.ox + label.x,
+                self.oy + label.y,
+                label.w,
+                label.h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if !self.long_overlap_visible {
+                let radius = (label.h as f32 * 0.5).round().max(2.0) as i32;
+                let rgn = CreateRoundRectRgn(0, 0, label.w + 1, label.h + 1, radius * 2, radius * 2);
+                if !rgn.0.is_null() && SetWindowRgn(self.long_overlap_label, rgn, true) == 0 {
+                    let _ = DeleteObject(HGDIOBJ(rgn.0));
+                }
+                for h in [
+                    self.long_overlap_tint,
+                    self.long_overlap_line,
+                    self.long_overlap_label,
+                ] {
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    let _ = InvalidateRect(h, None, false);
+                }
+                self.long_overlap_visible = true;
+            }
+        }
+    }
+
+    /// 暂停自动滚动（用户中断或点击暂停），保留已有结果，用户可点击继续或手动滚动。
+    fn pause_auto_scroll(&mut self) {
+        let mut paused = false;
+        if let Some(st) = self.long_shot.as_mut() {
+            if st.auto_state == AutoScrollState::Running {
+                st.auto_state = AutoScrollState::Paused;
+                st.auto_sent = None;
+                st.auto_next_scroll_at = None;
+                st.auto_no_change_rounds = 0;
+                st.status = "已暂停，可继续或手动滚动".to_string();
+                st.status_ok = true;
+                paused = true;
+            }
+        }
+        if paused {
+            LONG_AUTO_ACTIVE.with(|c| c.set(false));
+            if !self.long_hud.0.is_null() {
+                unsafe {
+                    let _ = InvalidateRect(self.long_hud, None, false);
+                }
+            }
+        }
+    }
+
+    /// 点击「自动/继续」：把光标移到选区中心保证滚轮落在选区内容上，随后由轮询发送滚轮。
+    fn start_or_resume_auto_scroll(&mut self) {
+        let Some(st) = self.long_shot.as_ref() else {
+            return;
+        };
+        if matches!(st.auto_state, AutoScrollState::Running | AutoScrollState::Finished) {
+            return;
+        }
+        let center_x = st.screen_x + st.width / 2;
+        let center_y = st.screen_y + st.height / 2;
+        unsafe {
+            // 选区外框/四角/重叠标记均为 WS_EX_TRANSPARENT，光标在选区中心时滚轮直达目标窗口。
+            let _ = SetCursorPos(center_x, center_y);
+        }
+        if let Some(st) = self.long_shot.as_mut() {
+            st.auto_state = AutoScrollState::Running;
+            st.auto_sent = None;
+            st.auto_no_change_rounds = 0;
+            st.auto_next_scroll_at = Some(Instant::now() + Duration::from_millis(120));
+            st.auto_input_grace_until = Some(Instant::now() + Duration::from_millis(260));
+            st.status = "自动滚动中…".to_string();
+            st.status_ok = true;
+        }
+        LONG_AUTO_ACTIVE.with(|c| c.set(true));
+        if !self.long_hud.0.is_null() {
+            unsafe {
+                let _ = InvalidateRect(self.long_hud, None, false);
+            }
+        }
+        self.on_long_poll();
+    }
+
+    fn toggle_auto_scroll(&mut self) {
+        let state = self
+            .long_shot
+            .as_ref()
+            .map(|st| st.auto_state)
+            .unwrap_or(AutoScrollState::Finished);
+        match state {
+            AutoScrollState::Running => self.pause_auto_scroll(),
+            AutoScrollState::Idle | AutoScrollState::Paused => self.start_or_resume_auto_scroll(),
+            AutoScrollState::Finished => {}
+        }
+    }
+
+    /// 自动滚动期间的任意真实键盘/鼠标输入：暂停自动滚动，保留结果可继续。
+    fn on_long_user_input(&mut self, vk_code: usize) {
+        // 启动自动滚动的点击其抬起事件与光标归位可能紧随其后，短暂宽限内忽略鼠标事件。
+        if vk_code == 0 {
+            if let Some(st) = self.long_shot.as_ref() {
+                if st.auto_input_grace_until.is_some_and(|until| Instant::now() < until) {
+                    return;
+                }
+            }
+        }
+        if vk_code == VK_ESCAPE.0 as usize {
+            if let Some(st) = self.long_shot.as_mut() {
+                if st.auto_state == AutoScrollState::Running {
+                    st.esc_was_down = true;
+                }
+            }
+        }
+        self.pause_auto_scroll();
+    }
+
+    /// 发送下一次自动滚动滚轮：目标位移固定为选区高度的一半，滚轮增量由实测像素位移校准。
+    fn send_auto_scroll_step(&mut self) {
+        let Some(st) = self.long_shot.as_ref() else {
+            return;
+        };
+        if st.auto_state != AutoScrollState::Running || st.auto_sent.is_some() {
+            return;
+        }
+        let target_shift = auto_scroll_target_shift(st.height);
+        let lines = wheel_scroll_lines();
+        let units = auto_scroll_wheel_units(
+            target_shift,
+            self.scale,
+            st.height,
+            st.auto_px_per_unit,
+            lines,
+        );
+        let send_units = units.round().clamp(AUTO_SCROLL_MIN_UNITS, AUTO_SCROLL_MAX_UNITS) as i32;
+        if send_units <= 0 {
+            return;
+        }
+        if let Some(st) = self.long_shot.as_mut() {
+            st.auto_sent = Some((Instant::now(), send_units as f32));
+            st.auto_next_scroll_at = None;
+            // 自动滚动直接以目标位移作为候选提示，不让系统行高估算覆盖已校准的增量。
+            st.wheel_hint = Some((Instant::now(), target_shift));
+        }
+        send_mouse_wheel(-send_units);
+    }
+
+    /// 滚轮事件：立即抓一帧并重置轮询计时，滚动过程中及时刷新重叠标记；
+    /// 向下滚动时按系统滚轮行数估算预期位移，作为候选位移提示交给像素行匹配确认。
+    fn on_long_wheel(&mut self, delta: i32) {
+        let Some((height, scale)) = self
+            .long_shot
+            .as_ref()
+            .map(|st| (st.height, self.scale))
+        else {
+            return;
+        };
+        let hint = if delta < 0 {
+            Some(estimate_wheel_shift_px(-delta, scale, height))
+        } else {
+            None
+        };
+        let auto_state = self
+            .long_shot
+            .as_ref()
+            .map(|st| st.auto_state)
+            .unwrap_or(AutoScrollState::Idle);
+        if auto_state == AutoScrollState::Running {
+            // 自动滚动自己注入的滚轮（用户手动滚轮会先投递 USER_INPUT 暂停自动滚动）：
+            // 目标位移提示已在校准后设置，分段注入的事件无需逐个触发整帧抓取，交给轮询即可。
+            return;
+        }
+        if let Some(st) = self.long_shot.as_mut() {
+            st.wheel_hint = hint.map(|px| (Instant::now(), px));
+        }
+        self.on_long_poll();
+        unsafe {
+            let _ = KillTimer(self.hwnd, LONG_POLL_TIMER_ID);
+            let _ = SetTimer(self.hwnd, LONG_POLL_TIMER_ID, LONG_POLL_INTERVAL_MS, None);
+        }
     }
 
     fn on_long_poll(&mut self) {
@@ -3285,53 +4426,199 @@ impl Overlay {
         };
         let (sx, sy, sw, sh) = (st.screen_x, st.screen_y, st.width, st.height);
         let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) & (0x8000u16 as i16)) != 0 };
-        let esc_pressed = {
+        let (esc_pressed, auto_running) = {
             let Some(st) = self.long_shot.as_mut() else {
                 return;
             };
             let pressed = esc_down && !st.esc_was_down;
             st.esc_was_down = esc_down;
-            pressed
+            (pressed, st.auto_state == AutoScrollState::Running)
         };
         if esc_pressed {
+            // 自动滚动中第一次 Esc 仅暂停自动滚动（仍可继续）；未自动滚动时 Esc 取消长截图。
+            if auto_running {
+                self.pause_auto_scroll();
+                return;
+            }
             self.cancel_long_shot();
+            return;
+        }
+        // 正在拖拽边缘/四角调整选区：暂停抓帧拼接，等松手后按新选区重启。
+        if self.long_sel_resize.is_some() {
             return;
         }
         let Some(frame) = capture_region_bgra(sx, sy, sw, sh) else {
             return;
         };
-        let mut changed = false;
-        let Some(st) = self.long_shot.as_mut() else {
+        let Some(sig) = scrollshot::analyze_frame(&frame, sw as usize, sh as usize) else {
             return;
         };
-        if frame != st.last_poll_frame {
+        let hint = self.long_shot.as_ref().and_then(|st| {
+            st.wheel_hint
+                .filter(|(at, _)| at.elapsed() < Duration::from_millis(1500))
+                .map(|(_, px)| px)
+        });
+        let mut changed = false;
+        let mut overlap_changed = false;
+        {
+            let Some(st) = self.long_shot.as_mut() else {
+                return;
+            };
+            // 稳定帧判定不再要求整帧完全相等：动图/视频区域持续变化时，只要其余内容行
+            // 仍在原位置就视为画面稳定，避免动图永久打断「重复帧」判定。
+            let mostly_same = frame == st.last_poll_frame
+                || scrollshot::frames_mostly_same(&st.last_poll_sig, &sig);
+            if mostly_same {
+                if st.stable_polls < 2 {
+                    st.stable_polls += 1;
+                }
+            } else {
+                st.stable_polls = 0;
+            }
             st.last_poll_hash = frame_fingerprint(&frame);
             st.last_poll_frame = frame;
-            st.stable_polls = 0;
-        } else if st.stable_polls < 2 {
-            st.stable_polls += 1;
-        }
-        if st.stable_polls >= 2 && st.last_poll_hash != st.last_attempt_hash {
-            st.last_attempt_hash = st.last_poll_hash;
-            let outcome = st.stitcher.push_frame(&st.last_poll_frame);
-            match outcome {
-                ScrollAppend::Unchanged | ScrollAppend::InvalidFrame => {}
-                ScrollAppend::Appended { total_height, .. } => {
-                    st.status = format!("已截取 {total_height} px");
-                    st.status_ok = true;
-                    changed = true;
-                }
-                ScrollAppend::NoOverlap => {
-                    st.status = "未找到重叠，请小幅滚动".to_string();
-                    st.status_ok = false;
-                    changed = true;
-                }
-                ScrollAppend::HeightLimit => {
-                    st.status = format!("已达最大高度 {} px，请完成", st.stitcher.max_height());
-                    st.status_ok = false;
-                    changed = true;
+            st.last_poll_sig = sig.clone();
+            let static_to_base = st.stitcher.is_same_position_as_base(&sig);
+            let overlap = if static_to_base {
+                None
+            } else {
+                st.stitcher.overlap_preview(&sig, hint)
+            };
+            let overlap_rows = overlap.map(|v| v as i32);
+            if overlap_rows != st.overlap_rows {
+                st.overlap_rows = overlap_rows;
+                overlap_changed = true;
+            }
+            if st.auto_state == AutoScrollState::Running {
+                if let Some((sent_at, _)) = st.auto_sent {
+                    if static_to_base
+                        && Instant::now().duration_since(sent_at) >= AUTO_SCROLL_RESPONSE_TIMEOUT
+                    {
+                        st.auto_sent = None;
+                        st.auto_no_change_rounds = st.auto_no_change_rounds.saturating_add(1);
+                        if st.auto_no_change_rounds >= AUTO_SCROLL_MAX_NO_CHANGE {
+                            st.auto_state = AutoScrollState::Finished;
+                            st.auto_next_scroll_at = None;
+                            st.status = "已滚动到底部，自动滚动已停止".to_string();
+                            st.status_ok = true;
+                            changed = true;
+                        } else {
+                            st.auto_next_scroll_at = Some(Instant::now());
+                        }
+                    }
                 }
             }
+            if st.stable_polls >= 2 && st.last_poll_hash != st.last_attempt_hash && !static_to_base {
+                st.last_attempt_hash = st.last_poll_hash;
+                let outcome = st.stitcher.push_frame_with_sig(&st.last_poll_frame, sig, hint);
+                match outcome {
+                    ScrollAppend::Unchanged | ScrollAppend::InvalidFrame => {}
+                    ScrollAppend::Appended { shift, total_height } => {
+                        if let Some((_, sent_units)) = st.auto_sent.take() {
+                            if sent_units > 0.5 {
+                                let observed = shift as f32 / sent_units;
+                                let target_shift = auto_scroll_target_shift(st.height) as f32;
+                                let merged = if (shift as f32) > target_shift * 1.25 {
+                                    // 本轮明显超过目标（初始估算偏小或应用步长变大）：
+                                    // 直接以实测值并再保守放大 8%，让下一轮立即缩小滚轮量。
+                                    observed * 1.08
+                                } else {
+                                    st.auto_px_per_unit
+                                        .map_or(observed, |old| old * 0.3 + observed * 0.7)
+                                };
+                                st.auto_px_per_unit = Some(merged.clamp(0.01, 100.0));
+                            }
+                            st.auto_no_change_rounds = 0;
+                            st.auto_next_scroll_at =
+                                Some(Instant::now() + AUTO_SCROLL_NEXT_DELAY);
+                        }
+                        st.status = match st.auto_state {
+                            AutoScrollState::Running => {
+                                format!("自动滚动中 · {total_height} px")
+                            }
+                            AutoScrollState::Paused => format!("已暂停 · {total_height} px"),
+                            _ => format!("已截取 {total_height} px"),
+                        };
+                        st.status_ok = true;
+                        changed = true;
+                        if st.overlap_rows.take().is_some() {
+                            overlap_changed = true;
+                        }
+                        st.wheel_hint = None;
+                    }
+                    ScrollAppend::DirectConcat { total_height } => {
+                        let sent = st.auto_sent.take();
+                        if st.auto_state == AutoScrollState::Running {
+                            st.auto_state = AutoScrollState::Paused;
+                            st.auto_next_scroll_at = None;
+                            st.auto_no_change_rounds = 0;
+                            if let Some((_, sent_units)) = sent {
+                                if sent_units > 0.5 {
+                                    let nominal =
+                                        auto_scroll_target_shift(st.height) as f32 / sent_units;
+                                    let current = st.auto_px_per_unit.unwrap_or(nominal).max(0.01);
+                                    st.auto_px_per_unit = Some((current * 1.6).min(100.0));
+                                }
+                            }
+                        }
+                        st.status = format!("无重叠，已首尾直连 · {total_height} px");
+                        st.status_ok = true;
+                        changed = true;
+                        if st.overlap_rows.take().is_some() {
+                            overlap_changed = true;
+                        }
+                        st.wheel_hint = None;
+                    }
+                    ScrollAppend::NoOverlap => {
+                        let sent = st.auto_sent.take();
+                        if st.auto_state == AutoScrollState::Running {
+                            st.auto_state = AutoScrollState::Paused;
+                            st.auto_next_scroll_at = None;
+                            st.auto_no_change_rounds = 0;
+                            if let Some((_, sent_units)) = sent {
+                                if sent_units > 0.5 {
+                                    // 位移过大导致无重叠：提高每单位像素估计，下次继续时减小步长。
+                                    let nominal =
+                                        auto_scroll_target_shift(st.height) as f32 / sent_units;
+                                    let current = st.auto_px_per_unit.unwrap_or(nominal).max(0.01);
+                                    st.auto_px_per_unit = Some((current * 1.6).min(100.0));
+                                }
+                            }
+                        }
+                        st.status = "未找到重叠，请小幅滚动".to_string();
+                        st.status_ok = false;
+                        changed = true;
+                    }
+                    ScrollAppend::HeightLimit => {
+                        st.auto_sent = None;
+                        st.auto_next_scroll_at = None;
+                        st.auto_state = AutoScrollState::Finished;
+                        st.status = format!("已达最大高度 {} px，请完成", st.stitcher.max_height());
+                        st.status_ok = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if overlap_changed {
+            let rows = self.long_shot.as_ref().and_then(|st| st.overlap_rows);
+            self.update_long_overlap_windows(rows);
+        }
+        LONG_AUTO_ACTIVE.with(|c| {
+            c.set(
+                self.long_shot
+                    .as_ref()
+                    .is_some_and(|st| st.auto_state == AutoScrollState::Running),
+            )
+        });
+        let send_due = self.long_shot.as_ref().is_some_and(|st| {
+            st.auto_state == AutoScrollState::Running
+                && st.auto_sent.is_none()
+                && st.stable_polls >= 2
+                && st.auto_next_scroll_at.is_none_or(|at| Instant::now() >= at)
+        });
+        if send_due {
+            self.send_auto_scroll_step();
         }
         if changed && !self.long_hud.0.is_null() {
             unsafe {
@@ -3367,13 +4654,13 @@ impl Overlay {
             (Ok(path), Ok(())) => {
                 let text = format!("长截图已保存并复制到剪贴板（{dims}）：{}", path.display());
                 self.stop_long_shot();
-                self.notify_action(true, &text);
+                self.notify_action_reveal(true, &text, Some(path));
                 self.close();
             }
             (Ok(path), Err(e)) => {
                 let text = format!("长截图已保存到 {}，但复制失败: {e:#}", path.display());
                 self.stop_long_shot();
-                self.notify_action(false, &text);
+                self.notify_action_reveal(false, &text, Some(path));
                 self.close();
             }
             (Err(e), Ok(())) => {
@@ -3401,6 +4688,12 @@ impl Overlay {
             .map(|st| st.status.clone())
             .unwrap_or_default();
         let status_ok = self.long_shot.as_ref().is_none_or(|st| st.status_ok);
+        let auto_state = self
+            .long_shot
+            .as_ref()
+            .map(|st| st.auto_state)
+            .unwrap_or(AutoScrollState::Finished);
+        let auto_label = auto_state.label();
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -3419,6 +4712,60 @@ impl Overlay {
                     );
                     c.stroke_rounded_rect(card, radius, 1.0, Rgba::new(255, 255, 255, 38));
                     let btn_radius = (7.0 * s).min(layout.finish.h as f32 * 0.5);
+                    let auto_hover =
+                        hover == Some(LongHudButton::Auto) && auto_state != AutoScrollState::Finished;
+                    match auto_state {
+                        AutoScrollState::Running => {
+                            let fill = if auto_hover {
+                                Rgba::new(58, 174, 136, 255)
+                            } else {
+                                Rgba::new(42, 148, 114, 255)
+                            };
+                            c.fill_rounded_rect(layout.auto_scroll, btn_radius, fill);
+                            c.stroke_rounded_rect(
+                                layout.auto_scroll,
+                                btn_radius,
+                                1.0,
+                                Rgba::new(255, 255, 255, 88),
+                            );
+                        }
+                        AutoScrollState::Paused => {
+                            let fill = if auto_hover {
+                                Rgba::new(210, 142, 62, 255)
+                            } else {
+                                Rgba::new(188, 124, 50, 255)
+                            };
+                            c.fill_rounded_rect(layout.auto_scroll, btn_radius, fill);
+                            c.stroke_rounded_rect(
+                                layout.auto_scroll,
+                                btn_radius,
+                                1.0,
+                                Rgba::new(255, 255, 255, 82),
+                            );
+                        }
+                        AutoScrollState::Idle => {
+                            if auto_hover {
+                                c.fill_rounded_rect(
+                                    layout.auto_scroll,
+                                    btn_radius,
+                                    Rgba::new(255, 255, 255, 36),
+                                );
+                            }
+                            c.stroke_rounded_rect(
+                                layout.auto_scroll,
+                                btn_radius,
+                                1.0,
+                                Rgba::new(255, 255, 255, if auto_hover { 72 } else { 38 }),
+                            );
+                        }
+                        AutoScrollState::Finished => {
+                            c.fill_rounded_rect(
+                                layout.auto_scroll,
+                                btn_radius,
+                                Rgba::new(255, 255, 255, 8),
+                            );
+                        }
+                    }
                     let finish_fill = if hover == Some(LongHudButton::Finish) {
                         Rgba::new(92, 150, 255, 255)
                     } else {
@@ -3447,6 +4794,19 @@ impl Overlay {
                     to_rc(layout.status),
                     &status,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOCLIP,
+                );
+                let auto_color = if auto_state == AutoScrollState::Finished {
+                    rgb(142, 150, 164)
+                } else {
+                    rgb(255, 255, 255)
+                };
+                draw::draw_text_in_rect(
+                    hdc,
+                    self.ui_font_bold,
+                    auto_color,
+                    to_rc(layout.auto_scroll),
+                    auto_label,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
                 );
                 draw::draw_text_in_rect(
                     hdc,
@@ -3484,14 +4844,201 @@ impl Overlay {
         let _ = EndPaint(hwnd, &ps);
     }
 
+    unsafe fn paint_long_overlap_fill(&self, hwnd: HWND, color: COLORREF) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if !hdc.0.is_null() {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let brush = CreateSolidBrush(color);
+            if !brush.0.is_null() {
+                let _ = FillRect(hdc, &rc, brush);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+        }
+        let _ = EndPaint(hwnd, &ps);
+    }
+
+    fn paint_long_overlap_label(&self, hwnd: HWND) {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.0.is_null() {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let brush = CreateSolidBrush(rgb(26, 122, 92));
+                if !brush.0.is_null() {
+                    let _ = FillRect(hdc, &rc, brush);
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                }
+                draw::draw_text_in_rect(
+                    hdc,
+                    self.ui_font_bold,
+                    rgb(255, 255, 255),
+                    rc,
+                    "上一屏已有",
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
+                );
+            }
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
+
+    /// 长截图模式下边缘/四角窗口对应的缩放句柄；顺序与创建顺序一致：
+    /// `long_borders = [上, 下, 左, 右]`，`long_corners = [左上, 右上, 左下, 右下]`。
+    fn long_handle_for_hwnd(&self, hwnd: HWND) -> Option<SelHandle> {
+        for (i, h) in self.long_borders.iter().enumerate() {
+            if h.0 == hwnd.0 {
+                return match i {
+                    0 => Some(SelHandle::N),
+                    1 => Some(SelHandle::S),
+                    2 => Some(SelHandle::W),
+                    3 => Some(SelHandle::E),
+                    _ => None,
+                };
+            }
+        }
+        for (i, h) in self.long_corners.iter().enumerate() {
+            if h.0 == hwnd.0 {
+                return match i {
+                    0 => Some(SelHandle::Nw),
+                    1 => Some(SelHandle::Ne),
+                    2 => Some(SelHandle::Sw),
+                    3 => Some(SelHandle::Se),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    /// 长截图拖拽结束（鼠标抬起或捕获被系统收回）：选区确实变化时用新选区重新抓首帧，
+    /// 旧拼接结果按旧宽高生成已失效，直接重启长截图。
+    fn finish_long_selection_drag(&mut self) {
+        let Some(drag) = self.long_sel_resize.take() else {
+            return;
+        };
+        let changed = self.sel != Some(drag.orig);
+        if changed {
+            if let Some(sel) = self.sel {
+                self.sel_release = Some((sel.x + sel.w / 2, sel.y + sel.h / 2));
+            }
+            if self.long_shot.is_some() {
+                self.stop_long_shot();
+                self.start_long_shot();
+            }
+        }
+    }
+
     fn handle_long_hud(&mut self, hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-        if self.long_borders.iter().any(|h| h.0 == hwnd.0) {
+        if self.long_borders.iter().any(|h| h.0 == hwnd.0)
+            || self.long_corners.iter().any(|h| h.0 == hwnd.0)
+        {
             return match msg {
                 WM_ERASEBKGND => Some(LRESULT(1)),
                 WM_PAINT => {
                     unsafe {
                         self.paint_long_border(hwnd);
                     }
+                    Some(LRESULT(0))
+                }
+                WM_SETCURSOR => {
+                    // 拖拽中光标以已抓取句柄为准，避免光标移出细边框时闪回箭头。
+                    let handle = self
+                        .long_sel_resize
+                        .map(|d| d.handle)
+                        .or_else(|| self.long_handle_for_hwnd(hwnd));
+                    if let Some(handle) = handle {
+                        if let Ok(cursor) = unsafe { LoadCursorW(HINSTANCE(ptr::null_mut()), handle.cursor()) } {
+                            unsafe {
+                                SetCursor(cursor);
+                            }
+                        }
+                    }
+                    Some(LRESULT(1))
+                }
+                WM_LBUTTONDOWN => {
+                    if self.long_shot.is_some() && self.long_sel_resize.is_none() {
+                        if let (Some(handle), Some(orig)) =
+                            (self.long_handle_for_hwnd(hwnd), self.sel)
+                        {
+                            self.reset_long_overlap_animation();
+                            self.long_sel_resize = Some(SelectionResizeDrag { handle, orig });
+                            unsafe {
+                                SetCapture(hwnd);
+                            }
+                        }
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_MOUSEMOVE => {
+                    if let Some(drag) = self.long_sel_resize {
+                        let (sx, sy) = wutil::cursor_pos();
+                        let cx = sx - self.ox;
+                        let cy = sy - self.oy;
+                        let next = resize_selection_rect(
+                            drag.orig, drag.handle, cx, cy, self.w, self.h,
+                        );
+                        if self.sel != Some(next) {
+                            self.sel = Some(next);
+                            self.position_long_hud();
+                        }
+                        // 鼠标被捕获期间系统不一定再发 WM_SETCURSOR，主动维持缩放光标。
+                        if let Ok(cursor) =
+                            unsafe { LoadCursorW(HINSTANCE(ptr::null_mut()), drag.handle.cursor()) }
+                        {
+                            unsafe {
+                                SetCursor(cursor);
+                            }
+                        }
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_LBUTTONUP => {
+                    if self.long_sel_resize.is_some() {
+                        self.finish_long_selection_drag();
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_CAPTURECHANGED => {
+                    self.finish_long_selection_drag();
+                    Some(LRESULT(0))
+                }
+                _ => None,
+            };
+        }
+        if !self.long_overlap_tint.0.is_null() && hwnd.0 == self.long_overlap_tint.0 {
+            return match msg {
+                WM_ERASEBKGND => Some(LRESULT(1)),
+                WM_PAINT => {
+                    unsafe {
+                        self.paint_long_overlap_fill(hwnd, rgb(72, 204, 148));
+                    }
+                    Some(LRESULT(0))
+                }
+                _ => None,
+            };
+        }
+        if !self.long_overlap_line.0.is_null() && hwnd.0 == self.long_overlap_line.0 {
+            return match msg {
+                WM_ERASEBKGND => Some(LRESULT(1)),
+                WM_PAINT => {
+                    unsafe {
+                        self.paint_long_overlap_fill(hwnd, rgb(132, 242, 192));
+                    }
+                    Some(LRESULT(0))
+                }
+                _ => None,
+            };
+        }
+        if !self.long_overlap_label.0.is_null() && hwnd.0 == self.long_overlap_label.0 {
+            return match msg {
+                WM_ERASEBKGND => Some(LRESULT(1)),
+                WM_PAINT => {
+                    self.paint_long_overlap_label(hwnd);
                     Some(LRESULT(0))
                 }
                 _ => None,
@@ -3506,7 +5053,13 @@ impl Overlay {
             WM_MOUSEMOVE => {
                 let (x, y) = wutil::lparam_xy(lparam);
                 let layout = long_hud_layout(self.scale);
-                let hover = if rect_contains(layout.finish, x, y) {
+                let auto_enabled = self
+                    .long_shot
+                    .as_ref()
+                    .is_some_and(|st| st.auto_state != AutoScrollState::Finished);
+                let hover = if auto_enabled && rect_contains(layout.auto_scroll, x, y) {
+                    Some(LongHudButton::Auto)
+                } else if rect_contains(layout.finish, x, y) {
                     Some(LongHudButton::Finish)
                 } else if rect_contains(layout.cancel, x, y) {
                     Some(LongHudButton::Cancel)
@@ -3551,7 +5104,15 @@ impl Overlay {
             WM_LBUTTONDOWN => {
                 let (x, y) = wutil::lparam_xy(lparam);
                 let layout = long_hud_layout(self.scale);
-                if rect_contains(layout.finish, x, y) {
+                let auto_enabled = self
+                    .long_shot
+                    .as_ref()
+                    .is_some_and(|st| st.auto_state != AutoScrollState::Finished);
+                if auto_enabled && rect_contains(layout.auto_scroll, x, y) {
+                    unsafe {
+                        let _ = PostMessageW(self.hwnd, WM_APP_LONG_AUTO, WPARAM(0), LPARAM(0));
+                    }
+                } else if rect_contains(layout.finish, x, y) {
                     unsafe {
                         let _ = PostMessageW(self.hwnd, WM_APP_LONG_FINISH, WPARAM(0), LPARAM(0));
                     }
@@ -3692,6 +5253,9 @@ impl Overlay {
                 } else if wparam.0 == LONG_POLL_TIMER_ID {
                     self.on_long_poll();
                     Some(LRESULT(0))
+                } else if wparam.0 == LONG_OVERLAP_TIMER_ID {
+                    self.step_long_overlap_animation();
+                    Some(LRESULT(0))
                 } else {
                     None
                 }
@@ -3702,6 +5266,18 @@ impl Overlay {
             }
             WM_APP_LONG_CANCEL => {
                 self.cancel_long_shot();
+                Some(LRESULT(0))
+            }
+            WM_APP_LONG_WHEEL => {
+                self.on_long_wheel(wparam.0 as i16 as i32);
+                Some(LRESULT(0))
+            }
+            WM_APP_LONG_AUTO => {
+                self.toggle_auto_scroll();
+                Some(LRESULT(0))
+            }
+            WM_APP_LONG_USER_INPUT => {
+                self.on_long_user_input(wparam.0);
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
@@ -3846,11 +5422,12 @@ pub fn run_overlay(screen: CapturedScreen, opts: CaptureOptions, select_for_reco
             None,
         ) {
             let _ = SetLayeredWindowAttributes(hud, COLORREF(0), 252, LWA_ALPHA);
+            let _ = exclude_overlay_from_capture(hud);
             (*raw).long_hud = hud;
         }
         for _ in 0..4 {
             if let Ok(border) = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
                 PCWSTR(hud_class_name.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -3864,9 +5441,29 @@ pub fn run_overlay(screen: CapturedScreen, opts: CaptureOptions, select_for_reco
                 None,
             ) {
                 let _ = SetLayeredWindowAttributes(border, COLORREF(0), 242, LWA_ALPHA);
+                let _ = exclude_overlay_from_capture(border);
                 (*raw).long_borders.push(border);
             }
         }
+        for _ in 0..4 {
+            if let Some(corner) = create_long_overlay_window(&hud_class_name, hinstance, 255, false)
+            {
+                (*raw).long_corners.push(corner);
+            }
+        }
+        (*raw).long_overlap_tint =
+            create_long_overlay_window(&hud_class_name, hinstance, LONG_OVERLAP_TINT_ALPHA, true)
+                .unwrap_or_default();
+        (*raw).long_overlap_line =
+            create_long_overlay_window(&hud_class_name, hinstance, LONG_OVERLAP_LINE_ALPHA, true)
+                .unwrap_or_default();
+        (*raw).long_overlap_label = create_long_overlay_window(
+            &hud_class_name,
+            hinstance,
+            LONG_OVERLAP_LABEL_ALPHA,
+            true,
+        )
+        .unwrap_or_default();
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -4085,14 +5682,253 @@ mod tests {
     }
 
     #[test]
+    fn small_selection_keeps_toolbar_outside_below_near_release_point() {
+        let sel = Rect { x: 100, y: 100, w: 400, h: 300 };
+        let anchor = (500, 400);
+        let tb = toolbar_layout_rect(sel, anchor, 260, 32, 1920, 1080, 1.0);
+        assert_eq!(tb.y, sel.y + sel.h + 6);
+        // 水平方向以释放点为中心（不被选区左右边界拉走）。
+        assert_eq!(tb.x + tb.w / 2, anchor.0);
+    }
+
+    #[test]
+    fn release_in_upper_half_places_toolbar_above_selection() {
+        let sel = Rect { x: 100, y: 100, w: 400, h: 300 };
+        let tb = toolbar_layout_rect(sel, (100, 100), 260, 32, 1920, 1080, 1.0);
+        assert_eq!(tb.y, sel.y - 6 - 32);
+        assert!(tb.y + tb.h <= sel.y);
+        // 靠近左边界时钳制到屏幕边距，仍贴近释放点。
+        assert_eq!(tb.x, 4);
+    }
+
+    #[test]
+    fn selection_at_bottom_edge_flips_toolbar_above() {
+        let sel = Rect { x: 100, y: 700, w: 400, h: 360 };
+        let tb = toolbar_layout_rect(sel, (500, 1060), 260, 32, 1920, 1080, 1.0);
+        assert_eq!(tb.y, 700 - 6 - 32);
+        assert!(tb.y + tb.h <= sel.y);
+    }
+
+    #[test]
+    fn large_selection_places_toolbar_inside_near_bottom_right_release() {
+        let sel = Rect { x: 40, y: 40, w: 1800, h: 1000 };
+        let tb = toolbar_layout_rect(sel, (1840, 1040), 900, 32, 1920, 1080, 1.0);
+        assert!(tb.x >= sel.x && tb.y >= sel.y);
+        assert!(tb.x + tb.w <= sel.x + sel.w && tb.y + tb.h <= sel.y + sel.h);
+        // 右下角内缩 8px，贴近右下角释放点。
+        assert_eq!(tb.x + tb.w, sel.x + sel.w - 8);
+        assert_eq!(tb.y + tb.h, sel.y + sel.h - 8);
+    }
+
+    #[test]
+    fn large_selection_places_toolbar_inside_near_top_left_release() {
+        let sel = Rect { x: 40, y: 40, w: 1800, h: 1000 };
+        let tb = toolbar_layout_rect(sel, (40, 40), 900, 32, 1920, 1080, 1.0);
+        assert!(tb.x >= sel.x && tb.y >= sel.y);
+        assert!(tb.x + tb.w <= sel.x + sel.w && tb.y + tb.h <= sel.y + sel.h);
+        // 从左上向右下反向框选时，工具条出现在左上角附近而不是固定在右下角。
+        assert_eq!(tb.x, sel.x + 8);
+        assert_eq!(tb.y, sel.y + 8);
+    }
+
+    #[test]
+    fn fullscreen_selection_keeps_toolbar_inside_and_on_screen() {
+        let sel = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+        let tb = toolbar_layout_rect(sel, (960, 540), 1000, 64, 1920, 1080, 1.5);
+        assert!(tb.x >= 4 && tb.y >= 4);
+        assert!(tb.x + tb.w <= 1916 && tb.y + tb.h <= 1076);
+        assert!(tb.x >= sel.x && tb.y >= sel.y);
+        assert!(tb.x + tb.w <= sel.x + sel.w && tb.y + tb.h <= sel.y + sel.h);
+        // 工具条靠近释放点而不是贴在屏幕角落。
+        assert!(tb.x <= 960 && 960 <= tb.x + tb.w);
+        assert!(tb.y - 540 <= 16);
+    }
+
+    #[test]
     fn long_hud_layout_keeps_status_and_buttons_inside_card_without_overlap() {
         let layout = long_hud_layout(1.0);
         let inside = |r: Rect| {
             r.x >= 0 && r.y >= 0 && r.x + r.w <= layout.width && r.y + r.h <= layout.height
         };
-        assert!(inside(layout.status) && inside(layout.finish) && inside(layout.cancel));
-        assert!(layout.status.x + layout.status.w <= layout.finish.x);
+        assert!(
+            inside(layout.status)
+                && inside(layout.auto_scroll)
+                && inside(layout.finish)
+                && inside(layout.cancel)
+        );
+        assert!(layout.status.x + layout.status.w <= layout.auto_scroll.x);
+        assert!(layout.auto_scroll.x + layout.auto_scroll.w <= layout.finish.x);
         assert!(layout.finish.x + layout.finish.w <= layout.cancel.x);
+        assert_eq!(layout.auto_scroll.h, layout.finish.h);
         assert_eq!(layout.finish.h, layout.cancel.h);
+    }
+
+    #[test]
+    fn auto_scroll_target_shift_is_third_selection_height_to_keep_overlap() {
+        assert_eq!(auto_scroll_target_shift(800), 267);
+        assert_eq!(auto_scroll_target_shift(101), 34);
+        assert_eq!(auto_scroll_target_shift(1), 1);
+        assert_eq!(auto_scroll_target_shift(0), 1);
+    }
+
+    #[test]
+    fn auto_scroll_wheel_units_follow_lines_dpi_and_calibration() {
+        // 未校准：目标 267px、3 行/格，保守按每行 36px（每格 108px）→ 267/108 格 × 120。
+        let initial = auto_scroll_initial_wheel_units(267, 1.0, 800, 3);
+        assert!(
+            (initial - (267.0 / 108.0 * 120.0)).abs() < 0.01,
+            "initial={initial}"
+        );
+        assert!(initial < 360.0, "initial step should be under 3 wheel notches");
+        // 已校准时按“每 wheel 单位像素数”换算，忽略系统行高估算。
+        let calibrated = auto_scroll_wheel_units(267, 1.0, 800, Some(2.0), 3);
+        assert!((calibrated - 133.5).abs() < 0.01, "calibrated={calibrated}");
+        // 整页滚动模式：一格滚轮约 0.9×选区高度。
+        let page = auto_scroll_wheel_units(267, 1.0, 800, None, u32::MAX);
+        assert!(
+            (page - (267.0 / 720.0 * 120.0)).abs() < 0.01,
+            "page={page}"
+        );
+        // 极端估算夹取到上下限，避免无效输入。
+        let min_units = auto_scroll_wheel_units(1, 0.5, 100, None, 1);
+        assert!((min_units - AUTO_SCROLL_MIN_UNITS).abs() < 0.01);
+        let max_units = auto_scroll_wheel_units(10_000, 1.0, 100, Some(0.0011), 3);
+        assert!((max_units - AUTO_SCROLL_MAX_UNITS).abs() < 0.01);
+    }
+
+    #[test]
+    fn overlap_height_animation_follows_target_without_jumping_or_overshooting() {
+        let first = advance_overlap_rows(0.0, 400.0, 0.016);
+        assert!(first > 0.0 && first < 200.0, "first={first}");
+        let mut rows = first;
+        for _ in 0..40 {
+            rows = advance_overlap_rows(rows, 400.0, 0.016);
+            assert!(rows <= 400.0);
+        }
+        assert!((rows - 400.0).abs() <= 0.35, "settled={rows}");
+        // 目标缩小时平滑回退，不越过目标。
+        let shrinking = advance_overlap_rows(400.0, 150.0, 0.016);
+        assert!(shrinking > 150.0 && shrinking < 400.0);
+    }
+
+    #[test]
+    fn auto_scroll_button_labels_reflect_state() {
+        assert_eq!(AutoScrollState::Idle.label(), "自动");
+        assert_eq!(AutoScrollState::Running.label(), "暂停");
+        assert_eq!(AutoScrollState::Paused.label(), "继续");
+        assert_eq!(AutoScrollState::Finished.label(), "已停止");
+    }
+
+    #[test]
+    fn long_corner_markers_paint_l_shapes_outside_selection_corners() {
+        let sel = Rect { x: 100, y: 80, w: 400, h: 300 };
+        let (arm, t) = long_corner_metrics(1.0);
+        let rects = long_corner_rects(sel, 1.0);
+        for (corner, win) in rects {
+            let (h_arm, v_arm) = long_corner_arm_rects(corner, arm, t);
+            // 两条臂都在各自窗口内。
+            for arm_rect in [h_arm, v_arm] {
+                assert!(arm_rect.x >= 0 && arm_rect.y >= 0);
+                assert!(arm_rect.x + arm_rect.w <= win.w);
+                assert!(arm_rect.y + arm_rect.h <= win.h);
+            }
+            // 映射到选区坐标后，每条臂都完全位于选区之外，不会进入抓屏矩形。
+            for arm_rect in [h_arm, v_arm] {
+                let screen = Rect {
+                    x: win.x + arm_rect.x,
+                    y: win.y + arm_rect.y,
+                    w: arm_rect.w,
+                    h: arm_rect.h,
+                };
+                let separate = screen.x + screen.w <= sel.x
+                    || screen.x >= sel.x + sel.w
+                    || screen.y + screen.h <= sel.y
+                    || screen.y >= sel.y + sel.h;
+                assert!(
+                    separate,
+                    "{corner:?} arm {screen:?} overlaps capture region {sel:?}"
+                );
+            }
+            // 两条臂在窗口内只重合成一个厚度×厚度的角，保持 L 形。
+            let overlap_w = (h_arm.x + h_arm.w).min(v_arm.x + v_arm.w) - h_arm.x.max(v_arm.x);
+            let overlap_h = (h_arm.y + h_arm.h).min(v_arm.y + v_arm.h) - h_arm.y.max(v_arm.y);
+            assert_eq!((overlap_w, overlap_h), (t, t), "{corner:?}");
+        }
+    }
+
+    #[test]
+    fn wheel_shift_estimate_uses_lines_dpi_and_page_scroll() {
+        // 一格滚轮（120）× 3 行 × 20px × 1.0 = 60px。
+        assert_eq!(estimate_wheel_shift_from_lines(120, 1.0, 800, 3), 60);
+        assert_eq!(estimate_wheel_shift_from_lines(240, 1.0, 800, 3), 120);
+        // DPI 缩放影响行高，但最低按 0.5 倍估算。
+        assert_eq!(estimate_wheel_shift_from_lines(120, 1.5, 800, 3), 90);
+        assert_eq!(estimate_wheel_shift_from_lines(120, 0.2, 800, 3), 30);
+        // 整页滚动（WHEEL_PAGESCROLL）按选区高度的 90% 估算。
+        assert_eq!(estimate_wheel_shift_from_lines(120, 1.0, 800, u32::MAX), 720);
+        // 不足一格的高精度滚轮增量也至少估算 1px。
+        assert_eq!(estimate_wheel_shift_from_lines(1, 1.0, 800, 3), 15);
+    }
+
+    #[test]
+    fn selection_edges_and_corners_offer_resize_handles() {
+        let sel = Rect { x: 100, y: 100, w: 200, h: 150 };
+        assert_eq!(selection_handle_at(sel, 100, 100, 1.0), Some(SelHandle::Nw));
+        assert_eq!(selection_handle_at(sel, 300, 100, 1.0), Some(SelHandle::Ne));
+        assert_eq!(selection_handle_at(sel, 100, 250, 1.0), Some(SelHandle::Sw));
+        assert_eq!(selection_handle_at(sel, 300, 250, 1.0), Some(SelHandle::Se));
+        assert_eq!(selection_handle_at(sel, 200, 100, 1.0), Some(SelHandle::N));
+        assert_eq!(selection_handle_at(sel, 200, 250, 1.0), Some(SelHandle::S));
+        assert_eq!(selection_handle_at(sel, 100, 175, 1.0), Some(SelHandle::W));
+        assert_eq!(selection_handle_at(sel, 300, 175, 1.0), Some(SelHandle::E));
+        assert_eq!(selection_handle_at(sel, 200, 175, 1.0), None);
+        assert_eq!(selection_handle_at(sel, 50, 50, 1.0), None);
+        // 高 DPI 下角手柄判定范围随缩放放宽。
+        assert_eq!(selection_handle_at(sel, 80, 80, 2.0), Some(SelHandle::Nw));
+    }
+
+    #[test]
+    fn dragging_one_selection_edge_moves_only_that_edge() {
+        let sel = Rect { x: 100, y: 100, w: 200, h: 150 };
+        assert_eq!(
+            resize_selection_rect(sel, SelHandle::N, 200, 80, 500, 400),
+            Rect { x: 100, y: 80, w: 200, h: 170 }
+        );
+        assert_eq!(
+            resize_selection_rect(sel, SelHandle::S, 200, 300, 500, 400),
+            Rect { x: 100, y: 100, w: 200, h: 200 }
+        );
+        assert_eq!(
+            resize_selection_rect(sel, SelHandle::W, 60, 175, 500, 400),
+            Rect { x: 60, y: 100, w: 240, h: 150 }
+        );
+        assert_eq!(
+            resize_selection_rect(sel, SelHandle::E, 350, 175, 500, 400),
+            Rect { x: 100, y: 100, w: 250, h: 150 }
+        );
+    }
+
+    #[test]
+    fn resizing_selection_clamps_to_screen_and_keeps_minimum_size() {
+        let sel = Rect { x: 100, y: 100, w: 200, h: 150 };
+        // 右下角反向拖过左上角：不翻转，保持 4px 最小尺寸。
+        assert_eq!(
+            resize_selection_rect(sel, SelHandle::Se, -50, -50, 500, 400),
+            Rect { x: 100, y: 100, w: 4, h: 4 }
+        );
+        // 左上角反向拖过右下角：同样保持最小尺寸。
+        assert_eq!(
+            resize_selection_rect(sel, SelHandle::Nw, 499, 399, 500, 400),
+            Rect { x: 296, y: 246, w: 4, h: 4 }
+        );
+        // 拖出屏幕边界时限制在屏幕内。
+        assert_eq!(
+            resize_selection_rect(sel, SelHandle::Se, 999, 999, 500, 400),
+            Rect { x: 100, y: 100, w: 400, h: 300 }
+        );
+        assert_eq!(
+            resize_selection_rect(sel, SelHandle::Nw, -20, -20, 500, 400),
+            Rect { x: 0, y: 0, w: 300, h: 250 }
+        );
     }
 }

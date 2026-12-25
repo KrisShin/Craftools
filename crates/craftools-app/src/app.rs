@@ -247,8 +247,16 @@ impl CraftoolsApp {
     }
 
     fn notify_tray(&self, title: &str, text: &str) {
+        self.notify_tray_reveal(title, text, None);
+    }
+
+    /// 系统托盘气泡；携带路径时点击气泡会在资源管理器中定位该文件。
+    pub(crate) fn notify_tray_reveal(&self, title: &str, text: &str, reveal: Option<&std::path::Path>) {
         if let Some(control) = &self.tray_control {
-            control.notify(title, text);
+            match reveal {
+                Some(path) => control.notify_saved(title, text, path),
+                None => control.notify(title, text),
+            }
         }
     }
 
@@ -1006,9 +1014,9 @@ impl CraftoolsApp {
             AppEvent::ToggleRecord => self.toggle_record(),
             AppEvent::CaptureAction(action) => match action {
                 CaptureAction::Record(rect) => self.begin_recording_countdown(rect),
-                CaptureAction::Notice { ok, text } => {
+                CaptureAction::Notice { ok, text, reveal } => {
                     if !self.window_visible {
-                        self.notify_tray("Craftools 截图", &text);
+                        self.notify_tray_reveal("Craftools 截图", &text, reveal.as_deref());
                     }
                     self.set_status(text, ok);
                 }
