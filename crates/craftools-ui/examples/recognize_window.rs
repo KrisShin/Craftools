@@ -98,6 +98,7 @@ fn main() -> Result<()> {
             text,
             palette,
             backdrop: !args.frosted,
+            theme_sync: None,
         };
         let close = Arc::new(AtomicBool::new(false));
         if args.hold > 0.0 {

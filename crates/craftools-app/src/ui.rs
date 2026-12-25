@@ -198,8 +198,7 @@ fn ui_top_bar(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
                             )
                             .clicked()
                             {
-                                let next = app.theme.toggle();
-                                app.set_theme(ctx, next);
+                                app.toggle_theme(ctx);
                             }
                             if app.view == View::Launcher {
                                 let recording = app.recorder.is_some();

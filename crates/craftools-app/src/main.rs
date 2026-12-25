@@ -109,8 +109,10 @@ fn main() -> eframe::Result<()> {
         "Craftools",
         options,
         Box::new(move |cc| {
-            let backdrop_ok =
-                winutil::apply_glass_backdrop(true, config.theme.eq_ignore_ascii_case("dark"));
+            let system_light = craftools_core::system_theme::system_uses_light_theme();
+            let dark = theme::ThemePreference::from_config(&config.theme).resolve(system_light)
+                == theme::ThemeMode::Dark;
+            let backdrop_ok = winutil::apply_glass_backdrop(true, dark);
             let start_in_settings = std::env::args().any(|a| a == "--settings");
             let mut app = app::CraftoolsApp::new(
                 cc,
@@ -129,6 +131,7 @@ fn main() -> eframe::Result<()> {
             );
             app.set_tray_control(handle.control());
             *tray_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+            spawn_system_theme_watcher(app.emitter.clone());
             Ok(Box::new(app))
         }),
     );
@@ -139,4 +142,22 @@ fn main() -> eframe::Result<()> {
     }
     craftools_core::log_info!("Craftools 退出");
     run_result
+}
+
+/// 独立线程每 700ms 读取一次系统应用主题（HKCU Personalize\AppsUseLightTheme），
+/// 仅在变化时通过既有事件通道唤醒主循环；不写注册表，也不随窗口隐藏停止监听。
+fn spawn_system_theme_watcher(emitter: hotkeys::Emitter) {
+    let _ = std::thread::Builder::new()
+        .name("craftools-system-theme".to_string())
+        .spawn(move || {
+            let mut last = craftools_core::system_theme::system_uses_light_theme();
+            loop {
+                std::thread::sleep(Duration::from_millis(700));
+                let now = craftools_core::system_theme::system_uses_light_theme();
+                if now != last {
+                    last = now;
+                    emitter.send(hotkeys::AppEvent::SystemThemeChanged { light: now });
+                }
+            }
+        });
 }

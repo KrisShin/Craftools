@@ -16,7 +16,7 @@ use craftools_icons::Icon;
 #[cfg(test)]
 use crate::glass::{self, tokens, Material};
 use crate::icons::IconCache;
-use crate::theme::{self, Palette, ThemeMode};
+use crate::theme::{self, Palette, ThemeMode, ThemePreference};
 #[cfg(test)]
 use crate::theme::ButtonKind;
 
@@ -752,7 +752,20 @@ fn make_mock_app(
         emitter,
         events_rx,
         view,
+        theme_pref: match mode {
+            ThemeMode::Dark => ThemePreference::Dark,
+            ThemeMode::Light => ThemePreference::Light,
+        },
+        system_light: mode == ThemeMode::Light,
         theme: mode,
+        theme_sync: Arc::new(craftools_ui::ThemeSync::new(
+            match mode {
+                ThemeMode::Dark => craftools_ui::ThemeMode::Dark,
+                ThemeMode::Light => craftools_ui::ThemeMode::Light,
+            },
+            liquid,
+            liquid,
+        )),
         palette,
         query: "2026".to_string(),
         category: crate::launcher::Category::All,

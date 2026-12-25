@@ -34,6 +34,7 @@ pub mod material;
 pub mod palette;
 pub mod recognize;
 pub mod snapshot;
+pub mod theme_sync;
 pub mod tokens;
 pub mod ui;
 pub mod widgets;
@@ -46,6 +47,7 @@ pub use icon::IconCache;
 pub use input::{CursorKind, FrameInput, InputEvent, Modifiers, PointerButton};
 pub use material::{GlassSystem, Material, MaterialSpec, ShadowSpec};
 pub use palette::{Palette, ThemeMode};
+pub use theme_sync::{ThemeSnapshot, ThemeSync};
 pub use recognize::{
     draw_recognize_window, run_window, ExplodeToken, RecognizeConfig, RecognizeKind, RecognizeState,
 };

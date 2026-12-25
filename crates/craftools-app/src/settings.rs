@@ -1,4 +1,4 @@
-//! 设置页：左侧导航 + 右侧分组卡片；索引、启动器/书签、截图录屏、保持唤醒、组件包、快捷键、关于与更新。
+//! 设置页：左侧导航 + 右侧分组卡片；外观、启动器/书签、索引、截图录屏、视频编辑、保持唤醒、组件包、快捷键、关于与更新。
 
 use eframe::egui;
 use std::sync::atomic::Ordering;
@@ -9,12 +9,13 @@ use craftools_packs::InstallStatus;
 use crate::app::{awake_duration_label, CraftoolsApp};
 use crate::glass::{self, tokens, Material};
 use crate::icons;
-use crate::theme::{self, ButtonKind, Palette};
+use crate::theme::{self, ButtonKind, Palette, ThemePreference};
 use crate::util;
 use crate::winutil;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
+    Appearance,
     Launcher,
     Index,
     Capture,
@@ -27,6 +28,7 @@ pub(crate) enum SettingsTab {
 
 impl SettingsTab {
     const ALL: &'static [(Self, &'static str, Icon)] = &[
+        (Self::Appearance, "外观", Icon::Sun),
         (Self::Launcher, "启动器与书签", Icon::Sparkles),
         (Self::Index, "搜索索引", Icon::Database),
         (Self::Capture, "截图与录屏", Icon::Camera),
@@ -256,6 +258,9 @@ impl CraftoolsApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             match self.settings_tab {
+                                SettingsTab::Appearance => {
+                                    ui_appearance_settings(self, ui, &p);
+                                }
                                 SettingsTab::Launcher => {
                                     ui_launcher_settings(
                                         self,
@@ -559,6 +564,59 @@ fn index_metric_tile(ui: &mut egui::Ui, width: f32, label: &str, value: &str, p:
         egui::FontId::proportional(15.5),
         p.text,
     );
+}
+
+fn ui_appearance_settings(app: &mut CraftoolsApp, ui: &mut egui::Ui, p: &Palette) {
+    let ctx = ui.ctx().clone();
+    let mut chosen: Option<ThemePreference> = None;
+    settings_card(ui, p, |ui| {
+        ui.set_width(ui.available_width());
+        card_header(ui, &mut app.icons, Icon::Sun, "主题外观", p);
+        ui.label(
+            egui::RichText::new(
+                "「跟随系统」会读取 Windows 设置 › 个性化 › 颜色 中的应用模式，并在系统切换浅色/深色时实时更新主窗口、设置页以及识别结果等原生窗口；顶栏月亮/太阳按钮会切换为固定的浅色或深色主题。",
+            )
+            .size(11.5)
+            .color(p.text_muted),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            for pref in [
+                ThemePreference::System,
+                ThemePreference::Dark,
+                ThemePreference::Light,
+            ] {
+                let selected = app.theme_pref == pref;
+                if theme::glass_pill(
+                    ui,
+                    Some(&mut app.icons),
+                    Some(pref.icon()),
+                    pref.label(),
+                    selected,
+                    p,
+                    32.0,
+                )
+                .clicked()
+                    && !selected
+                {
+                    chosen = Some(pref);
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "当前系统应用主题：{} · 当前生效主题：{}",
+                if app.system_light { "浅色" } else { "深色" },
+                app.theme.label()
+            ))
+            .size(11.5)
+            .color(p.text_secondary),
+        );
+    });
+    if let Some(pref) = chosen {
+        app.set_theme_preference(&ctx, pref, true);
+    }
 }
 
 fn ui_launcher_settings(

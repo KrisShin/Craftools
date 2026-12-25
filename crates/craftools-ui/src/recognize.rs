@@ -12,6 +12,7 @@
 //!   编辑器焦点，避免刚点完词块仍向文本框输入。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use windows::core::PCWSTR;
@@ -28,6 +29,7 @@ use crate::icon::{icon_def, IconCache, IconSlot};
 use crate::input::{CursorKind, FrameInput, InputEvent, PointerButton};
 use crate::material::Material;
 use crate::palette::Palette;
+use crate::theme_sync::{ThemeSnapshot, ThemeSync};
 use crate::tokens;
 use crate::ui::{Rect, TextAlign, Ui, UiState, WidgetId};
 use crate::widgets::{flow_layout, ButtonStyle};
@@ -506,6 +508,9 @@ pub struct RecognizeConfig {
     pub palette: Palette,
     /// 是否请求 DWM 亚克力背景（仅深色且系统支持时生效）。
     pub backdrop: bool,
+    /// 可选跨线程主题同步槽；设置后窗口会在应用切换主题（含跟随系统）时实时重建调色板
+    /// 并更新 DWM 属性，而不再固定为启动时的 `palette`/`backdrop`。
+    pub theme_sync: Option<Arc<ThemeSync>>,
 }
 
 struct RecognizeHandler {
@@ -513,21 +518,39 @@ struct RecognizeHandler {
     icons: IconCache,
     ui_state: UiState,
     state: RecognizeState,
+    theme_sync: Option<Arc<ThemeSync>>,
+    applied_theme: Option<ThemeSnapshot>,
 }
 
 impl RecognizeHandler {
     fn new(config: RecognizeConfig) -> Self {
+        let applied_theme = config.theme_sync.as_ref().map(|s| s.snapshot());
         Self {
             palette: config.palette,
             icons: IconCache::new(),
             ui_state: UiState::new(),
             state: RecognizeState::new(config.kind, config.engine, config.text),
+            theme_sync: config.theme_sync,
+            applied_theme,
         }
+    }
+
+    fn sync_theme(&mut self) {
+        let Some(sync) = &self.theme_sync else {
+            return;
+        };
+        let snap = sync.snapshot();
+        if self.applied_theme == Some(snap) {
+            return;
+        }
+        self.applied_theme = Some(snap);
+        self.palette = snap.palette();
     }
 }
 
 impl WindowHandler for RecognizeHandler {
     fn paint(&mut self, canvas: &mut Canvas<'_>, input: &FrameInput) {
+        self.sync_theme();
         draw_recognize_window(
             canvas,
             &self.palette,
@@ -564,8 +587,12 @@ where
     F: FnOnce(&WindowHost),
 {
     let title = config.kind.window_title().to_string();
-    let dark = config.palette.is_dark();
-    let backdrop = config.backdrop;
+    let initial_theme = config.theme_sync.as_ref().map(|s| s.snapshot());
+    let dark = initial_theme
+        .map(|t| t.is_dark())
+        .unwrap_or_else(|| config.palette.is_dark());
+    let backdrop = initial_theme.map(|t| t.backdrop).unwrap_or(config.backdrop);
+    let theme_sync = config.theme_sync.clone();
     let gfx = std::rc::Rc::new(GfxDevice::new()?);
     let options = WindowOptions {
         title,
@@ -585,7 +612,16 @@ where
     let handler = Box::new(RecognizeHandler::new(config));
     let host = WindowHost::new(gfx, options, handler)?;
     on_ready(&host);
+    let mut last_theme = initial_theme;
     while host.pump_messages() && !host.should_close() && !close.load(Ordering::Relaxed) {
+        if let Some(sync) = &theme_sync {
+            let snap = sync.snapshot();
+            if last_theme != Some(snap) {
+                last_theme = Some(snap);
+                host.set_dwm(snap.is_dark(), snap.backdrop);
+                host.request_repaint();
+            }
+        }
         std::thread::sleep(Duration::from_millis(8));
     }
     Ok(())

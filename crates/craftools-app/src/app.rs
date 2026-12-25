@@ -21,7 +21,7 @@ use crate::ocr_result::{RecognizeKind, RecognizeWindowHandle};
 use crate::preview::{PreviewState, PreviewWindowState};
 use crate::record_ui::{self, RecordingUi};
 use crate::settings::{SettingsState, SettingsTab, UpdateUi};
-use crate::theme::{Palette, ThemeMode};
+use crate::theme::{Palette, ThemeMode, ThemePreference};
 use crate::winutil;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,7 +46,14 @@ pub struct CraftoolsApp {
     pub(crate) events_rx: Receiver<AppEvent>,
 
     pub(crate) view: View,
+    /// 用户保存的主题偏好（config.theme）。
+    pub(crate) theme_pref: ThemePreference,
+    /// 系统当前是否处于浅色应用主题；仅作为 `System` 偏好的解析输入。
+    pub(crate) system_light: bool,
+    /// 解析后的实际渲染主题。
     pub(crate) theme: ThemeMode,
+    /// 跨线程主题同步槽：原生窗口（OCR/启动器）实时跟随主题变化。
+    pub(crate) theme_sync: Arc<craftools_ui::ThemeSync>,
     pub(crate) palette: Palette,
     pub(crate) query: String,
     pub(crate) category: Category,
@@ -132,9 +139,16 @@ impl CraftoolsApp {
     ) -> Self {
         setup_fonts(&cc.egui_ctx);
 
-        let theme = ThemeMode::from_str(&config.theme);
+        let system_light = craftools_core::system_theme::system_uses_light_theme();
+        let theme_pref = ThemePreference::from_config(&config.theme);
+        let theme = theme_pref.resolve(system_light);
         let palette = Palette::for_mode(theme).with_liquid(glass_supported);
         crate::theme::apply(&cc.egui_ctx, &palette);
+        let theme_sync = Arc::new(craftools_ui::ThemeSync::new(
+            ui_theme_mode(theme),
+            glass_supported,
+            glass_supported,
+        ));
 
         let (emitter, events_rx) = Emitter::new(cc.egui_ctx.clone());
 
@@ -161,7 +175,10 @@ impl CraftoolsApp {
             emitter,
             events_rx,
             view: View::Launcher,
+            theme_pref,
+            system_light,
             theme,
+            theme_sync,
             palette,
             query: String::new(),
             category: Category::All,
@@ -407,16 +424,65 @@ impl CraftoolsApp {
         }
     }
 
-    pub(crate) fn set_theme(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+    /// 只应用视觉结果（调色板、DWM 背景与跨线程同步），不写配置、不改偏好。
+    fn apply_theme_visual(&mut self, ctx: &egui::Context, mode: ThemeMode) {
         self.theme = mode;
-        self.config.theme = mode.as_str().to_string();
         self.glass_supported =
             winutil::apply_glass_backdrop(true, mode == ThemeMode::Dark);
         self.palette = Palette::for_mode(mode).with_liquid(self.glass_supported);
         crate::theme::apply(ctx, &self.palette);
-        let _ = self.persist_config();
-        self.set_status(format!("已切换为{}主题", mode.label()), true);
+        self.theme_sync
+            .set(ui_theme_mode(mode), self.glass_supported, self.glass_supported);
+        ctx.request_repaint();
+    }
+
+    /// 切换主题偏好并立即生效；`persist` 为 false 用于系统主题变化触发的自动跟随，
+    /// 此时保留配置中的 `system` 不变，也不覆盖状态栏提示。
+    pub(crate) fn set_theme_preference(
+        &mut self,
+        ctx: &egui::Context,
+        pref: ThemePreference,
+        persist: bool,
+    ) {
+        self.theme_pref = pref;
+        let mode = pref.resolve(self.system_light);
+        self.apply_theme_visual(ctx, mode);
+        if persist {
+            self.config.theme = pref.as_str().to_string();
+            let _ = self.persist_config();
+            let text = match pref {
+                ThemePreference::System => {
+                    format!("已切换为跟随系统主题（当前{}）", mode.label())
+                }
+                _ => format!("已切换为{}主题", mode.label()),
+            };
+            self.set_status(text, true);
+        }
         self.run_search();
+    }
+
+    /// 顶栏/托盘/热键切换主题：以当前解析后的主题为准切到相反的固定主题，
+    /// 避免跟随系统模式下点击后立即又被系统主题“拉回去”。
+    pub(crate) fn toggle_theme(&mut self, ctx: &egui::Context) {
+        let pref = match self.theme.toggle() {
+            ThemeMode::Dark => ThemePreference::Dark,
+            ThemeMode::Light => ThemePreference::Light,
+        };
+        self.set_theme_preference(ctx, pref, true);
+    }
+
+    /// 接收系统主题变化通知：仅在偏好为“跟随系统”时自动切换，其他偏好只记录状态。
+    pub(crate) fn apply_system_theme(&mut self, ctx: &egui::Context, system_light: bool) {
+        if self.system_light == system_light {
+            return;
+        }
+        self.system_light = system_light;
+        if self.theme_pref == ThemePreference::System {
+            let mode = self.theme_pref.resolve(self.system_light);
+            self.apply_theme_visual(ctx, mode);
+            self.run_search();
+            self.set_status(format!("已跟随系统主题切换为{}主题", mode.label()), true);
+        }
     }
 
     /// 打开识别结果窗口（文字识别的“大爆炸”文本域 / 二维码内容）。
@@ -431,16 +497,14 @@ impl CraftoolsApp {
         if let Some(mut old) = self.recognize_window.take() {
             old.close();
         }
-        let ui_theme = match self.theme {
-            ThemeMode::Dark => craftools_ui::ThemeMode::Dark,
-            ThemeMode::Light => craftools_ui::ThemeMode::Light,
-        };
         let config = craftools_ui::recognize::RecognizeConfig {
             kind,
             engine,
             text,
-            palette: craftools_ui::Palette::for_mode(ui_theme).with_liquid(self.glass_supported),
+            palette: craftools_ui::Palette::for_mode(ui_theme_mode(self.theme))
+                .with_liquid(self.glass_supported),
             backdrop: self.glass_supported,
+            theme_sync: Some(Arc::clone(&self.theme_sync)),
         };
         self.recognize_window = Some(RecognizeWindowHandle::spawn(config));
     }
@@ -954,10 +1018,7 @@ impl CraftoolsApp {
             CommandId::Record => self.handle_event(ctx, AppEvent::ToggleRecord),
             CommandId::Awake => self.handle_event(ctx, AppEvent::ToggleAwake),
             CommandId::Settings => self.handle_event(ctx, AppEvent::OpenSettings),
-            CommandId::Theme => {
-                let next = self.theme.toggle();
-                self.set_theme(ctx, next);
-            }
+            CommandId::Theme => self.toggle_theme(ctx),
             CommandId::Rebuild => self.rebuild_index(),
             CommandId::Update => self.start_update_check(),
             CommandId::Quit => self.handle_event(ctx, AppEvent::Quit),
@@ -1090,10 +1151,8 @@ impl CraftoolsApp {
             },
             AppEvent::ToggleAwake => self.toggle_awake(),
             AppEvent::SetAwake { minutes } => self.set_awake_duration(minutes),
-            AppEvent::ToggleTheme => {
-                let next = self.theme.toggle();
-                self.set_theme(ctx, next);
-            }
+            AppEvent::ToggleTheme => self.toggle_theme(ctx),
+            AppEvent::SystemThemeChanged { light } => self.apply_system_theme(ctx, light),
             AppEvent::RebuildIndex => self.rebuild_index(),
             AppEvent::CheckUpdate => self.start_update_check(),
             AppEvent::Quit => {
@@ -1753,6 +1812,13 @@ impl eframe::App for CraftoolsApp {
             engine.shutdown_fast();
         }
         self.awake.shutdown();
+    }
+}
+
+fn ui_theme_mode(mode: ThemeMode) -> craftools_ui::ThemeMode {
+    match mode {
+        ThemeMode::Dark => craftools_ui::ThemeMode::Dark,
+        ThemeMode::Light => craftools_ui::ThemeMode::Light,
     }
 }
 

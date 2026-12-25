@@ -63,7 +63,7 @@ pub struct AppConfig {
     /// 预留：可选组件包远程清单地址（当前版本尚未读取，默认使用内置清单）
     #[serde(default)]
     pub pack_manifest_url: Option<String>,
-    /// 界面主题：`dark` 或 `light`
+    /// 界面主题偏好：`system`（跟随系统）/ `dark` / `light`；未知值按 `dark` 处理
     #[serde(default = "default_theme")]
     pub theme: String,
     /// 液态玻璃效果开关（关闭为普通亚克力毛玻璃）
