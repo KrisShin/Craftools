@@ -30,7 +30,7 @@
 
 | 线程/执行体 | 归属 | 职责 |
 | :--- | :--- | :--- |
-| 主线程 | `craftools-app` (eframe/egui) | 窗口渲染、启动器搜索框/结果列表、设置页、预览面板 |
+| 主线程 | `craftools-app` (eframe/egui) | 窗口渲染、启动器搜索框/结果列表、设置页、独立预览窗口 |
 | 热键/托盘线程 | `craftools-app` | 创建 message-only 窗口，按 `HOTKEY_ACTIONS` 顺序 `RegisterHotKey` 注册非空绑定（ID 1..=10），`Shell_NotifyIconW` 托盘图标/菜单与隐藏态气泡提示（`NIM_MODIFY` + `NIF_INFO`，保存类通知记录待定位文件路径，点击气泡 `NIN_BALLOONUSERCLICK` 时在后台线程用 `explorer /select,` 定位文件）；收到事件通过 `std::sync::mpsc` 发给 UI、调用 `egui::Context::request_repaint()` 并向隐藏主窗口投递 `WM_PAINT` |
 | 索引构建线程池 | `craftools-index` | 多线程目录枚举、写分块快照（rayon 线程池） |
 | 变更监听线程 | `craftools-index` | 每根目录一个 `ReadDirectoryChangesW` 监听，脏目录防抖后重枚举更新内存 delta |
@@ -280,4 +280,4 @@ pub fn rasterize_with_stroke_width(icon: Icon, size: u32, stroke_width: f32) -> 
 - 发布资产命名约定：`Craftools-v<version>-win-x64.zip`（内含 `Craftools.exe`、`LICENSE`、`README.md`）与 `SHA256SUMS.txt`（`"hash  zipName"` ASCII 行，供更新器按 zip 资产名强制校验，缺失即拒绝更新）。
 - 单用户 NSIS 安装包：`Craftools-v<version>-win-x64-setup.exe`（`scripts/build-installer.ps1` + `scripts/installer.nsi`，默认 `%LOCALAPPDATA%\Programs\Craftools`，HKCU 卸载项，卸载确认只清理索引/组件包/日志/更新缓存，始终保留 `config` 与 `notes.json`；覆盖安装不删除用户配置）。
 - Microsoft Store（MSIX）安装包：`Craftools-v<version>-win-x64.msix`（`scripts/build-msix.ps1` 用 Windows SDK `MakeAppx.exe` 打包 `target\release\Craftools.exe` + `LICENSE` + 由 `assets/icons/craftools-1024.png` 生成的 `Assets\` 徽标；清单声明 `rescap:runFullTrust`、`Windows.Desktop` MinVersion 10.0.17763.0 与 `uap5:Extension Category="windows.startupTask"`（`TaskId=CraftoolsStartup`、`Enabled="false"`）；`Identity Name`/`Publisher` 通过参数传入，须与微软合作伙伴中心预占一致，商店上架由商店签名）。本地侧载用 `scripts/install-msix-local.ps1`（自签名证书或 `-DeveloperMode`，`-Uninstall` 卸载）。打包副本文档里的数据路径仍显示 `%LOCALAPPDATA%\Craftools`，实际写入由系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。
-- GitHub Actions（`.github/workflows/release.yml`）：`push` main / `pull_request` 在 `windows-latest` 运行 `cargo test --workspace --locked`；`release: published` 校验 tag `vX.Y.Z` 与 `Cargo.toml` 版本一致后依次调用 `scripts/package-release.ps1`、`scripts/build-installer.ps1 -SkipBuild`、`scripts/build-msix.ps1 -SkipBuild` 生成 zip / NSIS 安装包 / MSIX，补全并校验 `SHA256SUMS.txt`（含三个资产）后上传到同一 Release；`workflow_dispatch` 仅手动构建并保留 workflow artifact。MSIX 包标识可用仓库 Variables `CRAFTOOLS_MSIX_IDENTITY` / `CRAFTOOLS_MSIX_PUBLISHER` 覆盖占位默认值。
+- GitHub Actions（`.github/workflows/release.yml`）：仅在发布 GitHub Release 新 tag（`release: published`）时触发；先校验 tag `vX.Y.Z` 与 `Cargo.toml` 版本一致并运行 `cargo test --workspace --locked`，再依次调用 `scripts/package-release.ps1`、`scripts/build-installer.ps1 -SkipBuild`、`scripts/build-msix.ps1 -SkipBuild` 生成 zip / NSIS 安装包 / MSIX，补全并校验 `SHA256SUMS.txt`（含三个资产）后上传到同一 Release。MSIX 包标识可用仓库 Variables `CRAFTOOLS_MSIX_IDENTITY` / `CRAFTOOLS_MSIX_PUBLISHER` 覆盖占位默认值。

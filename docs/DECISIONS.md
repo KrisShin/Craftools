@@ -267,7 +267,7 @@
 ## ADR-040 低风险内存优化第一版（预览纹理上限、截图双缓冲、缓存上限、旧索引清理）
 
 - **背景**：在 129.4 MB 专用工作集基准下，先把不影响主体架构与观感的低风险项落地，压低使用时峰值与长期会话的缓存增长，为后续评估字体与渲染后端争取观察数据。
-- **预览纹理上限 2048 → 1024**：`preview::MAX_TEX_DIM` 改为 1024（`fit_dimensions`/`load_image`/BGRA 帧/PDF/Shell 缩略图统一受益），预览面板宽度通常不超过约 500 逻辑像素，1024 在 2× 缩放下仍足够清晰，同时把纹理与 `ColorImage` 峰值从约 16.8 MB 降到 4.2 MB 级别；未改变 `image::open` 完整解码路径，超大原图解码阶段的瞬时内存仍存在。
+- **预览纹理上限 2048 → 1024**：`preview::MAX_TEX_DIM` 改为 1024（`fit_dimensions`/`load_image`/BGRA 帧/PDF/Shell 缩略图统一受益），预览窗口宽度通常不超过约 820 逻辑像素，1024 在 1.0×/1.25× 缩放下接近点对点、1.5× 下仅轻微放大，同时把纹理与 `ColorImage` 峰值从约 16.8 MB 降到 4.2 MB 级别；未改变 `image::open` 完整解码路径，超大原图解码阶段的瞬时内存仍存在。
 - **截图浮层由 3 份全屏缓冲减为 2 份**：删除 `Overlay.dark`，不再预存压暗版整屏；`compose_back` 每帧用 `dim_screen_into` 从 `screen` 直接写入后台 DIB 并压暗，再覆盖选区亮图。2560×1440 下减少约 14.1 MB、4K 下约 33.2 MB；代价是每帧多一次全屏乘算，换取内存明显下降（单测覆盖系数与 alpha）。
 - **缓存上限**：`IconCache.shell` 增加最近使用队列（`lru_touch`），最多 256 个 Shell 图标纹理（约 4 KB/个）按 LRU 淘汰；视频编辑 `filmstrips` 增加 `filmstrip_order`，最多 32 个源视频（每源 10 张 160×90 纹理约 0.56 MB），在 `start_filmstrip` 清理不在时间轴上的源、加载新源时淘汰最久未用源。
 - **旧索引清理**：`craftools-index::engine::cleanup_chunks_dir` 除 `.craftoolsc` 与 `.tmp` 外也清理未被新 manifest 引用的旧 `.t10c` 文件（当前安装目录遗留约 33 MB 磁盘空间）；不会删除 manifest 引用的 chunk 或无关文件。
