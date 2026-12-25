@@ -30,6 +30,7 @@ pub mod gfx;
 pub mod glass;
 pub mod icon;
 pub mod input;
+pub mod launcher;
 pub mod material;
 pub mod palette;
 pub mod recognize;
@@ -45,6 +46,10 @@ pub use editor::{EditorOptions, TextEditor};
 pub use gfx::{Canvas, GfxDevice, Offscreen};
 pub use icon::IconCache;
 pub use input::{CursorKind, FrameInput, InputEvent, Modifiers, PointerButton};
+pub use launcher::{
+    draw_launcher_window, run_launcher_window, LauncherBridge, LauncherCategory, LauncherCommand,
+    LauncherGlyph, LauncherModel, LauncherRow, LauncherState, RowAction, RowKind, QuickAction, TopAction,
+};
 pub use material::{GlassSystem, Material, MaterialSpec, ShadowSpec};
 pub use palette::{Palette, ThemeMode};
 pub use theme_sync::{ThemeSnapshot, ThemeSync};

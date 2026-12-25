@@ -29,7 +29,7 @@ use windows::Win32::System::ProcessStatus::{
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallWindowProcW, DefWindowProcW, FindWindowW, GetCursorPos,
+    BringWindowToTop, CallWindowProcW, DefWindowProcW, FindWindowW, GetCursorPos, IsWindowVisible,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
     PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
     GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED,
@@ -333,6 +333,17 @@ pub fn hide_main_window() {
 /// 独立搜索预览窗口的标题（与 `ui::preview_window_builder` 设置的标题一致）。
 pub const PREVIEW_WINDOW_TITLE: &str = "Craftools · 预览";
 
+/// 当前可见的启动器/设置主窗口句柄：优先原生启动器（启动器视图），否则 eframe 设置窗口。
+fn active_main_hwnd() -> HWND {
+    unsafe {
+        let launcher = FindWindowW(PCWSTR::null(), w!("Craftools · 启动器")).unwrap_or_default();
+        if !launcher.0.is_null() && IsWindowVisible(launcher).as_bool() {
+            return launcher;
+        }
+        FindWindowW(PCWSTR::null(), w!("Craftools · TopUtils")).unwrap_or_default()
+    }
+}
+
 /// 物理像素矩形（left, top, right, bottom）。
 pub type PxRect = (i32, i32, i32, i32);
 
@@ -340,7 +351,7 @@ pub type PxRect = (i32, i32, i32, i32);
 /// 供 `ui` 计算预览窗口的初始尺寸与摆放位置，避免在无 Win32 依赖的纯几何函数里读系统状态。
 pub fn main_and_work_area_rects() -> Option<(PxRect, PxRect)> {
     unsafe {
-        let hwnd = FindWindowW(PCWSTR::null(), w!("Craftools · TopUtils")).unwrap_or_default();
+        let hwnd = active_main_hwnd();
         if hwnd.0.is_null() {
             return None;
         }
@@ -650,6 +661,10 @@ pub fn main_window_is_foreground() -> bool {
         if !main.0.is_null() && fg == main {
             return true;
         }
+        let launcher = FindWindowW(PCWSTR::null(), w!("Craftools · 启动器")).unwrap_or_default();
+        if !launcher.0.is_null() && fg == launcher {
+            return true;
+        }
         let preview = FindWindowW(PCWSTR::null(), w!("Craftools · 预览")).unwrap_or_default();
         !preview.0.is_null() && fg == preview
     }
@@ -670,7 +685,7 @@ pub fn preview_window_is_foreground() -> bool {
 /// 把键盘焦点交还启动器主窗口（不改变窗口位置与可见性）。
 pub fn focus_main_window() {
     unsafe {
-        let main = FindWindowW(PCWSTR::null(), w!("Craftools · TopUtils")).unwrap_or_default();
+        let main = active_main_hwnd();
         if !main.0.is_null() {
             let _ = SetForegroundWindow(main);
         }

@@ -39,10 +39,21 @@ pub enum IconTone {
     Accent,
     /// 成功状态（Toast 勾选等）。
     Success,
-    /// 文件类型着色：文档、图片、视频。
+    /// 文件类型与启动器条目着色。
     Doc,
     Image,
     Video,
+    Folder,
+    Code,
+    Archive,
+    File,
+    App,
+    Command,
+    Bookmark,
+    Note,
+    Calculator,
+    /// 错误/危险状态。
+    Danger,
 }
 
 impl IconTone {
@@ -56,6 +67,16 @@ impl IconTone {
             IconTone::Doc => p.icon_doc,
             IconTone::Image => p.icon_image,
             IconTone::Video => p.icon_video,
+            IconTone::Folder => p.icon_folder,
+            IconTone::Code => p.icon_code,
+            IconTone::Archive => p.icon_archive,
+            IconTone::File => p.icon_file,
+            IconTone::App => p.icon_app,
+            IconTone::Command => p.text_secondary,
+            IconTone::Bookmark => p.warning,
+            IconTone::Note => p.warning,
+            IconTone::Calculator => p.accent,
+            IconTone::Danger => p.danger,
         }
     }
 }
@@ -72,6 +93,10 @@ pub enum IconSlot {
     TopSettings,
     TopClose,
     TopLiquid,
+    TopPin,
+    TopRecord,
+    TopStop,
+    TopAwake,
     /// 搜索框内左侧搜索图标。
     SearchChip,
     /// 搜索框内清空按钮。
@@ -83,6 +108,8 @@ pub enum IconSlot {
     PillApp,
     PillCommand,
     PillBookmark,
+    PillNotes,
+    PillNotesActive,
     /// 按钮内图标。
     ButtonSettings,
     ButtonOpen,
@@ -96,6 +123,21 @@ pub enum IconSlot {
     ButtonRedo,
     ButtonSave,
     ButtonRefresh,
+    ButtonScreenshotBrand,
+    ButtonPinBrand,
+    ButtonPinText,
+    ButtonRecordBrand,
+    ButtonRecordText,
+    ButtonAwakeBrand,
+    ButtonAwakeText,
+    ButtonSettingsText,
+    /// 启动器结果行操作按钮。
+    RowActionOpen,
+    RowActionReveal,
+    RowActionCopy,
+    RowActionEdit,
+    RowActionPin,
+    RowActionDelete,
     /// 识别结果窗口标题图标（强调玻璃底上的前景色）。
     RecognizeText,
     RecognizeQr,
@@ -103,6 +145,15 @@ pub enum IconSlot {
     RowDoc,
     RowImage,
     RowVideo,
+    RowFolder,
+    RowFile,
+    RowCode,
+    RowArchive,
+    RowApp,
+    RowCommand,
+    RowBookmark,
+    RowNote,
+    RowCalculator,
     /// 预览面板标题与关闭按钮。
     PreviewDoc,
     PreviewClose,
@@ -110,8 +161,9 @@ pub enum IconSlot {
     ControlsSection,
     /// 复选框勾选。
     CheckboxCheck,
-    /// Toast 成功勾选。
+    /// Toast 成功勾选 / 错误信息图标。
     ToastCheck,
+    ToastError,
 }
 
 /// 单个图标位置的全部样式定义：字形、着色语义、逻辑尺寸（DIP）与缩放倍数。
@@ -151,6 +203,10 @@ pub fn icon_def(slot: IconSlot) -> IconDef {
         IconSlot::TopSettings => def(Icon::Settings, IconTone::Secondary, 15.0),
         IconSlot::TopClose => def(Icon::Close, IconTone::Secondary, 15.0),
         IconSlot::TopLiquid => def(Icon::Sparkles, IconTone::Secondary, 15.0),
+        IconSlot::TopPin => def(Icon::Pin, IconTone::Secondary, 15.0),
+        IconSlot::TopRecord => def(Icon::Video, IconTone::Secondary, 15.0),
+        IconSlot::TopStop => def(Icon::Stop, IconTone::Danger, 15.0),
+        IconSlot::TopAwake => def(Icon::Coffee, IconTone::Secondary, 15.0),
         IconSlot::SearchChip => def(Icon::Search, IconTone::Accent, 16.0),
         IconSlot::SearchClear => def(Icon::Close, IconTone::Secondary, 12.0),
         IconSlot::PillAllActive => def(Icon::Sparkles, IconTone::Brand, 14.0),
@@ -159,6 +215,8 @@ pub fn icon_def(slot: IconSlot) -> IconDef {
         IconSlot::PillApp => def(Icon::App, IconTone::Secondary, 14.0),
         IconSlot::PillCommand => def(Icon::Command, IconTone::Secondary, 14.0),
         IconSlot::PillBookmark => def(Icon::Bookmark, IconTone::Secondary, 14.0),
+        IconSlot::PillNotes => def(Icon::Doc, IconTone::Secondary, 14.0),
+        IconSlot::PillNotesActive => def(Icon::Doc, IconTone::Brand, 14.0),
         IconSlot::ButtonSettings => def(Icon::Settings, IconTone::Brand, 15.0),
         IconSlot::ButtonOpen => def(Icon::ExternalLink, IconTone::Brand, 15.0),
         IconSlot::ButtonOpenText => def(Icon::ExternalLink, IconTone::Text, 15.0),
@@ -169,16 +227,40 @@ pub fn icon_def(slot: IconSlot) -> IconDef {
         IconSlot::ButtonRedo => def(Icon::Redo, IconTone::Text, 15.0),
         IconSlot::ButtonSave => def(Icon::Save, IconTone::Brand, 15.0),
         IconSlot::ButtonRefresh => def(Icon::Refresh, IconTone::Text, 15.0),
+        IconSlot::ButtonScreenshotBrand => def(Icon::Camera, IconTone::Brand, 15.0),
+        IconSlot::ButtonPinBrand => def(Icon::Pin, IconTone::Brand, 15.0),
+        IconSlot::ButtonPinText => def(Icon::Pin, IconTone::Text, 15.0),
+        IconSlot::ButtonRecordBrand => def(Icon::Video, IconTone::Brand, 15.0),
+        IconSlot::ButtonRecordText => def(Icon::Video, IconTone::Text, 15.0),
+        IconSlot::ButtonAwakeBrand => def(Icon::Coffee, IconTone::Brand, 15.0),
+        IconSlot::ButtonAwakeText => def(Icon::Coffee, IconTone::Text, 15.0),
+        IconSlot::ButtonSettingsText => def(Icon::Settings, IconTone::Text, 15.0),
+        IconSlot::RowActionOpen => def(Icon::ExternalLink, IconTone::Secondary, 13.5),
+        IconSlot::RowActionReveal => def(Icon::Folder, IconTone::Secondary, 13.5),
+        IconSlot::RowActionCopy => def(Icon::Copy, IconTone::Secondary, 13.5),
+        IconSlot::RowActionEdit => def(Icon::Text, IconTone::Secondary, 13.5),
+        IconSlot::RowActionPin => def(Icon::Pin, IconTone::Accent, 13.5),
+        IconSlot::RowActionDelete => def(Icon::Trash, IconTone::Danger, 13.5),
         IconSlot::RecognizeText => def(Icon::Scan, IconTone::Brand, 18.0),
         IconSlot::RecognizeQr => def(Icon::QrCode, IconTone::Brand, 18.0),
         IconSlot::RowDoc => def(Icon::Doc, IconTone::Doc, 16.0),
         IconSlot::RowImage => def(Icon::Image, IconTone::Image, 16.0),
         IconSlot::RowVideo => def(Icon::Video, IconTone::Video, 16.0),
+        IconSlot::RowFolder => def(Icon::Folder, IconTone::Folder, 16.0),
+        IconSlot::RowFile => def(Icon::File, IconTone::File, 16.0),
+        IconSlot::RowCode => def(Icon::Code, IconTone::Code, 16.0),
+        IconSlot::RowArchive => def(Icon::Archive, IconTone::Archive, 16.0),
+        IconSlot::RowApp => def(Icon::App, IconTone::App, 16.0),
+        IconSlot::RowCommand => def(Icon::Command, IconTone::Command, 16.0),
+        IconSlot::RowBookmark => def(Icon::Bookmark, IconTone::Bookmark, 16.0),
+        IconSlot::RowNote => def(Icon::Doc, IconTone::Note, 16.0),
+        IconSlot::RowCalculator => def(Icon::Sparkles, IconTone::Calculator, 16.0),
         IconSlot::PreviewDoc => def(Icon::Doc, IconTone::Doc, 14.0),
         IconSlot::PreviewClose => def(Icon::Close, IconTone::Secondary, 12.0),
         IconSlot::ControlsSection => def(Icon::Sparkles, IconTone::Accent, 15.0),
         IconSlot::CheckboxCheck => def(Icon::Check, IconTone::Brand, 11.0),
         IconSlot::ToastCheck => def(Icon::Check, IconTone::Success, 14.0),
+        IconSlot::ToastError => def(Icon::Info, IconTone::Danger, 14.0),
     }
 }
 

@@ -16,6 +16,7 @@ use craftools_record::{RecordOptions, Recorder};
 use crate::hotkeys::{AppEvent, Emitter, TrayAwakeState, TrayControl};
 use crate::icons::IconCache;
 use crate::launcher::{self, AppEntry, Category, CommandId, LauncherItem, NoteAction};
+use crate::launcher_window::LauncherWindowHandle;
 use crate::notes::{self, Note};
 use crate::ocr_result::{RecognizeKind, RecognizeWindowHandle};
 use crate::preview::{PreviewState, PreviewWindowState};
@@ -76,6 +77,14 @@ pub struct CraftoolsApp {
     pub(crate) preview_window_pos: Option<egui::Pos2>,
     /// 截图 OCR / 二维码识别的独立原生结果窗口句柄（None 表示当前未打开）。
     pub(crate) recognize_window: Option<RecognizeWindowHandle>,
+    /// 原生启动器窗口（独立 UI 线程）；None 仅出现在离屏出图/测试的示例应用里。
+    pub(crate) launcher_window: Option<LauncherWindowHandle>,
+    /// 每次要求聚焦原生启动器搜索框时递增。
+    pub(crate) launcher_focus_nonce: u64,
+    /// 启动器视图快照有变更，等待同步到原生窗口。
+    pub(crate) launcher_dirty: bool,
+    /// 上一次同步原生启动器快照的时间（用于定期刷新索引/内存徽章）。
+    pub(crate) last_launcher_sync: Instant,
 
     pub(crate) status_msg: Option<StatusMsg>,
 
@@ -149,6 +158,17 @@ impl CraftoolsApp {
             glass_supported,
             glass_supported,
         ));
+        let launcher_window = {
+            let wake_ctx = cc.egui_ctx.clone();
+            LauncherWindowHandle::spawn(
+                craftools_ui::LauncherModel::default(),
+                Arc::clone(&theme_sync),
+                move || {
+                    wake_ctx.request_repaint();
+                    winutil::wake_main_window();
+                },
+            )
+        };
 
         let (emitter, events_rx) = Emitter::new(cc.egui_ctx.clone());
 
@@ -196,6 +216,10 @@ impl CraftoolsApp {
             preview_window_visible: false,
             preview_window_pos: None,
             recognize_window: None,
+            launcher_window: Some(launcher_window),
+            launcher_focus_nonce: 0,
+            launcher_dirty: true,
+            last_launcher_sync: Instant::now(),
             status_msg: None,
             window_visible: start_in_settings,
             window_focused: false,
@@ -229,7 +253,337 @@ impl CraftoolsApp {
         if let Some(err) = app.engine_error.clone() {
             app.set_status(format!("索引引擎初始化失败: {err}"), false);
         }
+        app.sync_launcher_model();
+        app.launcher_dirty = false;
         app
+    }
+
+    /// 当前是否由原生启动器窗口承载启动器视图（离屏示例应用没有窗口线程）。
+    pub(crate) fn using_native_launcher(&self) -> bool {
+        self.launcher_window.is_some()
+    }
+
+    /// 把当前应用状态映射成原生启动器视图快照并推送给窗口线程。
+    pub(crate) fn sync_launcher_model(&mut self) {
+        let Some(bridge) = self.launcher_window.as_ref().map(|h| Arc::clone(&h.bridge)) else {
+            return;
+        };
+        if self.focus_search && self.window_visible && self.view == View::Launcher {
+            self.focus_search = false;
+            self.launcher_focus_nonce = self.launcher_focus_nonce.wrapping_add(1);
+        }
+        let category = match self.category {
+            Category::All => craftools_ui::LauncherCategory::All,
+            Category::Files => craftools_ui::LauncherCategory::Files,
+            Category::Apps => craftools_ui::LauncherCategory::Apps,
+            Category::Commands => craftools_ui::LauncherCategory::Commands,
+            Category::Bookmarks => craftools_ui::LauncherCategory::Bookmarks,
+            Category::Notes => craftools_ui::LauncherCategory::Notes,
+        };
+        let items: Vec<craftools_ui::LauncherRow> = self
+            .items
+            .iter()
+            .map(|item| {
+                let (kind, glyph) = launcher_row_kind_glyph(item);
+                craftools_ui::LauncherRow {
+                    kind,
+                    glyph,
+                    name: item.name.clone(),
+                    detail: item.detail.clone(),
+                    size: item.size_label(),
+                    time: item.time_label(),
+                    previewable: item.previewable,
+                    pinned: item.pinned,
+                }
+            })
+            .collect();
+        let pinned_notes = self
+            .notes
+            .iter()
+            .filter(|n| n.pinned)
+            .map(|n| craftools_ui::launcher::PinnedNoteView {
+                id: n.id,
+                summary: crate::notes::note_summary(n, 24),
+            })
+            .collect();
+        let mut status_badges: Vec<craftools_ui::launcher::StatusBadge> = Vec::new();
+        let memory_bytes = self.memory_bytes();
+        let stats_opt = self.status_stats();
+        let mut scanning = false;
+        let mut scan_progress = 0.0f32;
+        if let Some(stats) = stats_opt {
+            status_badges.push(craftools_ui::launcher::StatusBadge {
+                text: format!("{} 条目", stats.entries),
+                tone: craftools_ui::BadgeTone::Neutral,
+            });
+            status_badges.push(craftools_ui::launcher::StatusBadge {
+                text: format!("缓存 {}", crate::util::format_mb(stats.cache_bytes)),
+                tone: craftools_ui::BadgeTone::Muted,
+            });
+            if memory_bytes > 0 {
+                status_badges.push(craftools_ui::launcher::StatusBadge {
+                    text: format!("内存 {}", crate::util::format_mb(memory_bytes)),
+                    tone: craftools_ui::BadgeTone::Muted,
+                });
+            }
+            if stats.excluded_entries > 0 {
+                status_badges.push(craftools_ui::launcher::StatusBadge {
+                    text: format!("已排除 {}", stats.excluded_entries),
+                    tone: craftools_ui::BadgeTone::Muted,
+                });
+            }
+            if stats.scanning {
+                scanning = true;
+                let text = if stats.progress_total > 0 {
+                    scan_progress = (stats.progress_scanned as f32
+                        / stats.progress_total as f32)
+                        .clamp(0.0, 1.0);
+                    format!("扫描中 {}/{}", stats.progress_scanned, stats.progress_total)
+                } else {
+                    "索引中…".to_string()
+                };
+                status_badges.push(craftools_ui::launcher::StatusBadge {
+                    text,
+                    tone: craftools_ui::BadgeTone::Warning,
+                });
+            } else if !stats.ready {
+                status_badges.push(craftools_ui::launcher::StatusBadge {
+                    text: "加载中…".to_string(),
+                    tone: craftools_ui::BadgeTone::Warning,
+                });
+            } else {
+                status_badges.push(craftools_ui::launcher::StatusBadge {
+                    text: "索引就绪".to_string(),
+                    tone: craftools_ui::BadgeTone::Success,
+                });
+            }
+        } else {
+            status_badges.push(craftools_ui::launcher::StatusBadge {
+                text: "索引不可用".to_string(),
+                tone: craftools_ui::BadgeTone::Danger,
+            });
+        }
+        if self.recorder.is_some() {
+            status_badges.push(craftools_ui::launcher::StatusBadge {
+                text: "● 录屏中".to_string(),
+                tone: craftools_ui::BadgeTone::Danger,
+            });
+        }
+        if self.awake.status().is_on() {
+            status_badges.push(craftools_ui::launcher::StatusBadge {
+                text: "保持唤醒".to_string(),
+                tone: craftools_ui::BadgeTone::Success,
+            });
+        }
+        let status = self.status_msg.as_ref().and_then(|m| {
+            (m.at.elapsed() < Duration::from_millis(5400)).then(|| craftools_ui::launcher::StatusLine {
+                text: m.text.clone(),
+                ok: m.ok,
+            })
+        });
+        let note_editor = self.note_inline_editor.as_ref().map(|ed| {
+            let pinned = self
+                .notes
+                .iter()
+                .find(|n| n.id == ed.id)
+                .map(|n| n.pinned)
+                .unwrap_or(false);
+            craftools_ui::launcher::NoteEditorView {
+                id: ed.id,
+                text: ed.text.clone(),
+                description: ed.description.clone(),
+                pinned,
+            }
+        });
+        let model = craftools_ui::LauncherModel {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            query: self.query.clone(),
+            category,
+            items,
+            selected: self.selected.min(self.items.len().saturating_sub(1)),
+            focus_search_nonce: self.launcher_focus_nonce,
+            last_search_us: self.last_search_us,
+            engine_error: self.engine_error.clone(),
+            notes_listing: self.category == Category::Notes && self.query.trim().is_empty(),
+            pinned_notes,
+            recording: self.recorder.is_some(),
+            awake: self.awake.status().is_on(),
+            status_badges,
+            scanning,
+            scan_progress,
+            status,
+            note_editor,
+        };
+        bridge.set_model(model);
+    }
+
+    pub(crate) fn handle_launcher_command(
+        &mut self,
+        ctx: &egui::Context,
+        cmd: craftools_ui::LauncherCommand,
+    ) {
+        use craftools_ui::{LauncherCommand as Cmd, QuickAction, RowAction as Act, TopAction};
+        self.launcher_dirty = true;
+        match cmd {
+            Cmd::QueryChanged(q) => {
+                self.query = q;
+                self.run_search();
+            }
+            Cmd::CategorySelected(cat) => {
+                let cat = match cat {
+                    craftools_ui::LauncherCategory::All => Category::All,
+                    craftools_ui::LauncherCategory::Files => Category::Files,
+                    craftools_ui::LauncherCategory::Apps => Category::Apps,
+                    craftools_ui::LauncherCategory::Commands => Category::Commands,
+                    craftools_ui::LauncherCategory::Bookmarks => Category::Bookmarks,
+                    craftools_ui::LauncherCategory::Notes => Category::Notes,
+                };
+                self.set_category(cat);
+            }
+            Cmd::FillQuery(q) => {
+                self.query = q;
+                self.run_search();
+            }
+            Cmd::SelectItem(idx) => {
+                if !self.items.is_empty() {
+                    self.selected = idx.min(self.items.len() - 1);
+                    self.list_mode = true;
+                }
+            }
+            Cmd::ActivateItem(idx) => {
+                if idx < self.items.len() {
+                    self.selected = idx;
+                    self.execute_item(ctx, idx);
+                }
+            }
+            Cmd::RevealItem(idx) => {
+                if idx < self.items.len() {
+                    self.selected = idx;
+                    self.reveal_item(ctx, idx);
+                }
+            }
+            Cmd::RowAction { index, action } => {
+                if index >= self.items.len() {
+                    return;
+                }
+                self.selected = index;
+                let Some(item) = self.items.get(index).cloned() else {
+                    return;
+                };
+                match action {
+                    Act::Open => self.execute_item(ctx, index),
+                    Act::Reveal => self.reveal_item(ctx, index),
+                    Act::Copy => {
+                        if let Some(text) = item.clipboard_text.clone() {
+                            let what = if item.kind == launcher::ItemKind::Note {
+                                "已复制笔记"
+                            } else {
+                                "已复制计算结果"
+                            };
+                            self.copy_text_value(&text, what);
+                        } else if let Some(NoteAction::Copy(id)) = item.note_action {
+                            if let Some(text) = self
+                                .notes
+                                .iter()
+                                .find(|n| n.id == id)
+                                .map(|n| n.text.clone())
+                            {
+                                self.copy_text_value(&text, "已复制笔记");
+                            }
+                        } else if item.kind == launcher::ItemKind::File {
+                            self.copy_path(&item.path);
+                        }
+                    }
+                    Act::Pin => {
+                        if let Some(NoteAction::Copy(id)) = item.note_action {
+                            self.toggle_note_pin(id);
+                        }
+                    }
+                    Act::Edit => {
+                        if let Some(NoteAction::Copy(id)) = item.note_action {
+                            self.open_note_editor(id);
+                        }
+                    }
+                    Act::Delete => {
+                        if let Some(NoteAction::Copy(id)) = item.note_action {
+                            self.delete_quick_note(id);
+                        }
+                    }
+                }
+            }
+            Cmd::CopySelectedPath => {
+                if let Some(item) = self.items.get(self.selected).cloned() {
+                    if item.kind == launcher::ItemKind::File {
+                        self.copy_path(&item.path);
+                    }
+                }
+            }
+            Cmd::TogglePreview => {
+                self.preview_open = !self.preview_open;
+                ctx.request_repaint();
+            }
+            Cmd::SaveQueryAsNote => self.save_query_as_note(),
+            Cmd::SaveQueryAsPinnedNote => self.save_query_as_pinned_note(),
+            Cmd::ClearQuery => {
+                self.query.clear();
+                self.run_search();
+            }
+            Cmd::UnpinNote(id) => {
+                self.toggle_note_pin(id);
+            }
+            Cmd::QuickAction(action) => match action {
+                QuickAction::Screenshot => self.handle_event(ctx, AppEvent::Screenshot),
+                QuickAction::Pin => self.handle_event(ctx, AppEvent::PinClipboard),
+                QuickAction::Record => self.handle_event(ctx, AppEvent::ToggleRecord),
+                QuickAction::Awake => self.handle_event(ctx, AppEvent::ToggleAwake),
+                QuickAction::Settings => {
+                    self.open_settings();
+                    self.show_window(ctx);
+                }
+            },
+            Cmd::TopAction(action) => match action {
+                TopAction::Close => self.hide_window(ctx),
+                TopAction::Settings => {
+                    self.open_settings();
+                    self.show_window(ctx);
+                }
+                TopAction::Theme => self.toggle_theme(ctx),
+                TopAction::Record => self.handle_event(ctx, AppEvent::ToggleRecord),
+                TopAction::Pin => self.handle_event(ctx, AppEvent::PinClipboard),
+                TopAction::Screenshot => self.handle_event(ctx, AppEvent::Screenshot),
+                TopAction::Awake => self.handle_event(ctx, AppEvent::ToggleAwake),
+            },
+            Cmd::RequestHide => {
+                if self.view == View::Launcher && self.window_visible {
+                    if winutil::preview_window_is_foreground() {
+                        // 点击独立预览窗口导致的瞬时失焦不应收起启动器。
+                        winutil::focus_main_window();
+                    } else {
+                        self.hide_window(ctx);
+                    }
+                }
+            }
+            Cmd::NoteEditorText(text) => {
+                if let Some(ed) = &mut self.note_inline_editor {
+                    ed.text = text;
+                }
+            }
+            Cmd::NoteEditorDescription(desc) => {
+                if let Some(ed) = &mut self.note_inline_editor {
+                    ed.description = desc;
+                }
+            }
+            Cmd::NoteEditorSave => {
+                let _ = self.commit_inline_note_editor();
+                self.sync_launcher_model();
+                self.launcher_dirty = false;
+            }
+            Cmd::NoteEditorCancel => {
+                self.cancel_note_editor();
+                self.sync_launcher_model();
+                self.launcher_dirty = false;
+            }
+        }
     }
 
     /// 启动时恢复上次保持唤醒状态：升级/重装会重启进程，若配置记录着开启意图，
@@ -433,6 +787,7 @@ impl CraftoolsApp {
         crate::theme::apply(ctx, &self.palette);
         self.theme_sync
             .set(ui_theme_mode(mode), self.glass_supported, self.glass_supported);
+        self.launcher_dirty = true;
         ctx.request_repaint();
     }
 
@@ -520,6 +875,7 @@ impl CraftoolsApp {
             ok,
             at: Instant::now(),
         });
+        self.launcher_dirty = true;
     }
 
     pub(crate) fn persist_config(&mut self) -> bool {
@@ -583,8 +939,13 @@ impl CraftoolsApp {
         // 预览是启动器的独立窗口，进入设置页时收起，避免切回时意外重新弹出。
         self.preview_open = false;
         self.preview.clear();
+        // 原生启动器隐藏，启动器剩余状态同步给隐藏快照，避免切回时闪现旧界面。
+        if let Some(handle) = &self.launcher_window {
+            handle.bridge.request_hide();
+        }
         self.view = View::Settings;
         self.sync_settings_buffers();
+        self.launcher_dirty = true;
     }
 
     pub(crate) fn start_in_settings(&mut self, ctx: &egui::Context) {
@@ -592,10 +953,24 @@ impl CraftoolsApp {
         self.show_window(ctx);
     }
 
-    pub(crate) fn go_launcher(&mut self) {
+    /// 从设置页返回启动器：隐藏设置窗口并重新显示原生启动器。
+    pub(crate) fn go_launcher(&mut self, ctx: &egui::Context) {
         self.view = View::Launcher;
         self.focus_search = true;
         self.list_mode = false;
+        self.window_visible = true;
+        self.hide_pending = None;
+        // 等下一帧实际观测到前台窗口后再允许失焦自动隐藏，避免窗口尚未完成置前时误收起。
+        self.window_focused = false;
+        self.window_alpha = 1.0;
+        winutil::hide_main_window();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.sync_launcher_model();
+        self.launcher_dirty = false;
+        if let Some(handle) = &self.launcher_window {
+            handle.bridge.request_show(true);
+        }
+        ctx.request_repaint();
     }
 
     /// 重新唤起启动器：清空上一次查询/结果并聚焦输入框，避免新输入追加在旧查询后。
@@ -624,8 +999,18 @@ impl CraftoolsApp {
         // 可见：首帧会重新显示空白灰窗，隐藏后热键/托盘事件也难以及时驱动重绘与退出。
         self.window_alpha = 0.0;
         self.hide_pending = None;
-        winutil::hide_main_window();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        match self.view {
+            View::Launcher => {
+                if let Some(handle) = &self.launcher_window {
+                    handle.bridge.request_hide();
+                }
+            }
+            View::Settings => {
+                winutil::hide_main_window();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+        self.launcher_dirty = true;
     }
 
     /// 清空上一次的查询与结果（关闭“保留上一次搜索结果”时在隐藏窗口时调用）。
@@ -650,15 +1035,36 @@ impl CraftoolsApp {
     pub(crate) fn show_window(&mut self, ctx: &egui::Context) {
         self.window_visible = true;
         self.hide_pending = None;
-        winutil::show_main_window();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // 新视图刚显示、尚未获得前台焦点时不触发失焦自动隐藏。
+        self.window_focused = false;
+        match self.view {
+            View::Launcher => {
+                // 启动器由独立原生窗口承载：eframe 窗口保持隐藏，并同步最新快照后显示原生窗口。
+                self.window_alpha = 1.0;
+                winutil::hide_main_window();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.sync_launcher_model();
+                self.launcher_dirty = false;
+                if let Some(handle) = &self.launcher_window {
+                    handle.bridge.request_show(true);
+                }
+            }
+            View::Settings => {
+                if let Some(handle) = &self.launcher_window {
+                    handle.bridge.request_hide();
+                }
+                winutil::show_main_window();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         ctx.request_repaint();
     }
 
     pub(crate) fn run_search(&mut self) {
         // 新的搜索/分类切换会关闭内嵌笔记编辑器，回到结果列表。
         self.note_inline_editor = None;
+        self.launcher_dirty = true;
         let q = self.query.trim().to_string();
         self.selected = 0;
         self.list_mode = false;
@@ -690,6 +1096,7 @@ impl CraftoolsApp {
             self.category = cat;
             self.run_search();
         }
+        self.launcher_dirty = true;
     }
 
     pub(crate) fn rebuild_index(&mut self) {
@@ -1158,6 +1565,9 @@ impl CraftoolsApp {
             AppEvent::Quit => {
                 self.closing = true;
                 if let Some(mut w) = self.recognize_window.take() {
+                    w.close();
+                }
+                if let Some(mut w) = self.launcher_window.take() {
                     w.close();
                 }
                 self.awake.set(AwakeMode::Off, None);
@@ -1648,8 +2058,24 @@ impl eframe::App for CraftoolsApp {
             winutil::hide_main_window();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        let mut had_event = false;
         while let Ok(ev) = self.events_rx.try_recv() {
+            had_event = true;
             self.handle_event(ctx, ev);
+        }
+        if had_event {
+            self.launcher_dirty = true;
+        }
+        let launcher_cmds = self
+            .launcher_window
+            .as_ref()
+            .map(|h| h.bridge.take_commands())
+            .unwrap_or_default();
+        if !launcher_cmds.is_empty() {
+            self.launcher_dirty = true;
+            for cmd in launcher_cmds {
+                self.handle_launcher_command(ctx, cmd);
+            }
         }
 
         // 自定义拖动：每帧按鼠标位移移动窗口，避免系统模态移动循环阻塞重绘导致卡顿。
@@ -1683,6 +2109,7 @@ impl eframe::App for CraftoolsApp {
         if let Some(m) = &self.status_msg {
             if m.at.elapsed() > Duration::from_millis(5400) {
                 self.status_msg = None;
+                self.launcher_dirty = true;
             }
         }
 
@@ -1746,7 +2173,8 @@ impl eframe::App for CraftoolsApp {
 
         match self.view {
             View::Launcher => {
-                if !self.closing {
+                // 原生启动器在独立线程处理键盘与 IME；隐藏的 eframe 窗口不再消费启动器按键。
+                if !self.closing && self.launcher_window.is_none() {
                     self.handle_launcher_keys(ctx);
                 }
             }
@@ -1758,7 +2186,7 @@ impl eframe::App for CraftoolsApp {
                         let esc =
                             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                         if esc {
-                            self.go_launcher();
+                            self.go_launcher(ctx);
                         }
                     }
                 }
@@ -1766,6 +2194,17 @@ impl eframe::App for CraftoolsApp {
         }
 
         crate::ui::render(self, ctx, frame);
+
+        if self.window_visible && self.view == View::Launcher && self.launcher_window.is_some() {
+            let now = Instant::now();
+            if self.launcher_dirty
+                || now.duration_since(self.last_launcher_sync) >= Duration::from_millis(400)
+            {
+                self.launcher_dirty = false;
+                self.last_launcher_sync = now;
+                self.sync_launcher_model();
+            }
+        }
 
         let scanning = self.engine.as_ref().map(|e| e.stats().scanning).unwrap_or(false);
         let window_animating =
@@ -1797,6 +2236,12 @@ impl eframe::App for CraftoolsApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(mut w) = self.launcher_window.take() {
+            w.close();
+        }
+        if let Some(mut w) = self.recognize_window.take() {
+            w.close();
+        }
         self.recording_ui.take();
         if let Some(rec) = self.recorder.take() {
             match rec.stop() {
@@ -1812,6 +2257,33 @@ impl eframe::App for CraftoolsApp {
             engine.shutdown_fast();
         }
         self.awake.shutdown();
+    }
+}
+
+fn launcher_row_kind_glyph(
+    item: &LauncherItem,
+) -> (craftools_ui::RowKind, craftools_ui::LauncherGlyph) {
+    use craftools_icons::Icon;
+    use craftools_ui::{LauncherGlyph as G, RowKind as K};
+    match item.kind {
+        launcher::ItemKind::File => {
+            let glyph = match item.icon {
+                Icon::Folder => G::Folder,
+                Icon::Image => G::Image,
+                Icon::Video => G::Video,
+                Icon::Code => G::Code,
+                Icon::Archive => G::Archive,
+                Icon::Doc => G::Doc,
+                Icon::File => G::File,
+                _ => G::File,
+            };
+            (K::File, glyph)
+        }
+        launcher::ItemKind::App => (K::Other, G::App),
+        launcher::ItemKind::Command => (K::Other, G::Command),
+        launcher::ItemKind::Bookmark => (K::Other, G::Bookmark),
+        launcher::ItemKind::Calculator => (K::Calculator, G::Calculator),
+        launcher::ItemKind::Note => (K::Note, G::Note),
     }
 }
 

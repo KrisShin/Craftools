@@ -25,6 +25,12 @@ pub(crate) fn render(app: &mut CraftoolsApp, ctx: &egui::Context, _frame: &mut e
 /// 主界面渲染入口（离屏出图直接复用同一份代码，保证官网截图与当前版本一致）。
 pub(crate) fn render_ui(app: &mut CraftoolsApp, ctx: &egui::Context) {
     let p = app.palette.clone();
+    // 启动器由独立原生窗口承载：隐藏的 eframe 主窗口只继续维护独立预览子视口，
+    // 不再绘制旧 egui 启动器，避免两条渲染路径同时响应同一状态。
+    if app.view == View::Launcher && app.using_native_launcher() {
+        render_preview_window(app, ctx, &p);
+        return;
+    }
     let alpha = app.window_alpha.clamp(0.0, 1.0);
     // 整窗圆角玻璃底板（Liquid Glass / 毛玻璃兜底）绘制在最底层，供所有面板透出。
     theme::paint_window_glass(ctx, &p, alpha);
@@ -185,7 +191,7 @@ fn ui_top_bar(app: &mut CraftoolsApp, ctx: &egui::Context, p: &Palette) {
                                 )
                                 .clicked()
                             {
-                                app.go_launcher();
+                                app.go_launcher(ctx);
                             }
                             if theme::icon_button_sized(
                                 ui,

@@ -20,7 +20,7 @@ use std::sync::Once;
 
 use anyhow::{Context, Result};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, InvalidateRect, ScreenToClient, SetWindowRgn, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -39,8 +40,9 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetSystemMetrics, LoadCursorW, LoadIconW, PeekMessageW, PostQuitMessage,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GetSystemMetrics,
+    LoadCursorW, LoadIconW, PeekMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, DLGC_WANTALLKEYS, DLGC_WANTARROWS,
     DLGC_WANTCHARS, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
@@ -278,6 +280,30 @@ fn register_class() {
     });
 }
 
+/// 从后台线程（热键/托盘/启动器线程）强制把窗口带到前台并取得键盘焦点。
+/// Windows 前台锁会拒绝非前台进程直接调用 `SetForegroundWindow`，此处沿用 winutil 的
+/// 临时挂接当前前台线程输入队列做法，随后立即解除挂接。
+fn force_foreground(hwnd: HWND) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, BOOL(1)).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, BOOL(0));
+        }
+    }
+}
+
 /// 原生窗口宿主；持有窗口句柄、共享设备引用、呈现目标与用户回调。
 pub struct WindowHost {
     inner: *mut WindowInner,
@@ -400,6 +426,12 @@ impl WindowHost {
         unsafe { inner_ref(self.inner) }.hwnd
     }
 
+    /// 当前窗口是否为系统前台窗口（用于独立窗口在失焦时请求隐藏）。
+    pub fn is_foreground(&self) -> bool {
+        let hwnd = unsafe { inner_ref(self.inner) }.hwnd;
+        unsafe { GetForegroundWindow() == hwnd }
+    }
+
     pub fn dpi(&self) -> u32 {
         (unsafe { inner_ref(self.inner) }.scale * 96.0).round() as u32
     }
@@ -436,9 +468,8 @@ impl WindowHost {
         }
         unsafe {
             let _ = ShowWindow(inner.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(inner.hwnd);
-            let _ = SetFocus(inner.hwnd);
         }
+        force_foreground(inner.hwnd);
         self.request_repaint();
     }
 
@@ -468,10 +499,7 @@ impl WindowHost {
         if inner.destroyed {
             return;
         }
-        unsafe {
-            let _ = SetForegroundWindow(inner.hwnd);
-            let _ = SetFocus(inner.hwnd);
-        }
+        force_foreground(inner.hwnd);
     }
 
     /// 切换深色偏好与亚克力请求，立刻重应用 DWM 属性并重绘。
