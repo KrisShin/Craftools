@@ -153,6 +153,12 @@ pub fn preview_dpi_scale() -> f32 {
     1.0
 }
 
+/// 指定窗口当前 DPI（96 = 100% 缩放）；获取失败时回退 96。
+pub(crate) fn dpi_for_window(hwnd: HWND) -> u32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi > 0 { dpi } else { 96 }
+}
+
 /// 原生窗口 DWM 透明/亚克力是否可用；旧版 Windows 上 `WindowHost` 会自动退回逐像素透明玻璃，
 /// 因此这里保持 true，具体的 Acrylic 属性失败在窗口线程内独立降级。
 pub fn backdrop_supported() -> bool {

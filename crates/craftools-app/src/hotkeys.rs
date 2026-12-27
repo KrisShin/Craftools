@@ -5,7 +5,7 @@
 //! - `Shell_NotifyIconW` 添加托盘图标，左键唤起主界面，右键弹出菜单及「保持唤醒」二级菜单；
 //! - 事件通过 `std::sync::mpsc` 发给主循环，并用线程消息唤醒主循环的等待。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -15,11 +15,24 @@ use std::time::Duration;
 
 use craftools_core::hotkeys::{HotkeyConfig, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
+    FillRect, GetDC, GetSysColor, GetTextExtentPoint32W, LineTo, MoveToEx, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, BACKGROUND_MODE, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_GRAYTEXT,
+    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU, COLOR_MENUTEXT, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    FF_DONTCARE, HDC, HGDIOBJ, HFONT, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+};
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_GRAYED, ODS_SELECTED, ODT_MENU,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
@@ -27,17 +40,32 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION,
-    MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_STRING, MSG,
+    DispatchMessageW, GetCursorPos, GetMessageW, HMENU, LoadIconW, NONCLIENTMETRICSW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SystemParametersInfoW,
+    TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MENU_ITEM_FLAGS, MF_CHECKED, MF_OWNERDRAW,
+    MF_POPUP, MSG, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     TRACK_POPUP_MENU_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
 };
+
+#[link(name = "user32")]
+extern "system" {
+    /// Win10 1607+ 按指定 DPI 返回系统度量（含菜单字体），使自绘菜单字体与系统原生菜单一致。
+    fn SystemParametersInfoForDpi(
+        ui_action: u32,
+        ui_param: u32,
+        pv_param: *mut core::ffi::c_void,
+        win_ini: u32,
+        dpi: u32,
+    ) -> i32;
+}
 
 const WM_NULL: u32 = 0x0000;
 const WM_HOTKEY: u32 = 0x0312;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_CONTEXTMENU: u32 = 0x007B;
+const WM_DRAWITEM_MSG: u32 = 0x002B;
+const WM_MEASUREITEM_MSG: u32 = 0x002C;
 const WM_APP: u32 = 0x8000;
 const WM_TRAY_MSG: u32 = WM_APP + 1;
 const WM_TRAY_CLEANUP: u32 = WM_APP + 2;
@@ -296,6 +324,12 @@ thread_local! {
     static AWAKE_STATE: RefCell<Option<Arc<Mutex<TrayAwakeState>>>> = const { RefCell::new(None) };
     static HOTKEY_CFG: RefCell<Option<Arc<Mutex<HotkeyConfig>>>> = const { RefCell::new(None) };
     static BALLOON_REVEAL: RefCell<Option<Arc<Mutex<Option<PathBuf>>>>> = const { RefCell::new(None) };
+    /// 托盘右键菜单使用自绘项以收紧行高与左右留白；菜单项把地址交给 Win32 菜单，
+    /// Vec 增长时 Box 让每个元素地址保持稳定（因此不能直接存成 Vec<TrayMenuDrawItem>）。
+    #[allow(clippy::vec_box)]
+    static TRAY_MENU_ITEMS: RefCell<Vec<Box<TrayMenuDrawItem>>> = const { RefCell::new(Vec::new()) };
+    static TRAY_MENU_FONT: Cell<isize> = const { Cell::new(0) };
+    static TRAY_MENU_DPI: Cell<u32> = const { Cell::new(96) };
 }
 
 /// 处理托盘气泡回调事件：用户点击气泡时取出待定位的文件路径（只消费一次）；
@@ -722,6 +756,322 @@ fn tray_menu_label_with_hotkey(label: &str, binding: &str) -> String {
     }
 }
 
+/// 托盘菜单自绘项：高度与左右内边距按 DIP 自定，比系统默认菜单更紧凑；
+/// 文案、勾选、快捷键列与二级菜单箭头保持原样。
+struct TrayMenuDrawItem {
+    label: String,
+    hotkey: Option<String>,
+    checked: bool,
+    submenu: bool,
+    label_w: i32,
+    hotkey_w: i32,
+}
+
+const TRAY_MENU_ITEM_HEIGHT_DIP: f32 = 24.0;
+const TRAY_MENU_LABEL_INSET_DIP: f32 = 24.0;
+const TRAY_MENU_RIGHT_PAD_DIP: f32 = 10.0;
+const TRAY_MENU_HOTKEY_GAP_DIP: f32 = 16.0;
+const TRAY_MENU_ARROW_GUTTER_DIP: f32 = 16.0;
+const TRAY_MENU_MIN_WIDTH_DIP: f32 = 96.0;
+
+fn scale_dip(value: f32, dpi: u32) -> i32 {
+    (value * dpi.max(96) as f32 / 96.0).round() as i32
+}
+
+/// 托盘菜单单项高度（物理像素）：96 DPI 下 24px，按窗口 DPI 缩放。
+fn tray_menu_item_height(dpi: u32) -> i32 {
+    scale_dip(TRAY_MENU_ITEM_HEIGHT_DIP, dpi).max(18)
+}
+
+/// 把菜单文案拆成左侧名称与右侧快捷键列（沿用现有 tab 分隔约定）。
+fn tray_menu_item_parts(label: &str) -> (&str, Option<&str>) {
+    match label.split_once('\t') {
+        Some((name, binding)) => {
+            let binding = binding.trim();
+            (name, if binding.is_empty() { None } else { Some(binding) })
+        }
+        None => (label, None),
+    }
+}
+
+fn tray_menu_item_width(item: &TrayMenuDrawItem, dpi: u32) -> i32 {
+    let mut width = scale_dip(TRAY_MENU_LABEL_INSET_DIP, dpi)
+        + item.label_w
+        + scale_dip(TRAY_MENU_RIGHT_PAD_DIP, dpi);
+    if item.hotkey.is_some() {
+        width += item.hotkey_w + scale_dip(TRAY_MENU_HOTKEY_GAP_DIP, dpi);
+    }
+    if item.submenu {
+        width += scale_dip(TRAY_MENU_ARROW_GUTTER_DIP, dpi);
+    }
+    width.max(scale_dip(TRAY_MENU_MIN_WIDTH_DIP, dpi))
+}
+
+/// 使用系统原生菜单字体（按窗口 DPI 查询 NONCLIENTMETRICS.lfMenuFont），
+/// 保留系统字体族、字重与 ClearType 渲染，避免自绘菜单出现与系统菜单不同的字形。
+unsafe fn make_tray_menu_font(dpi: u32) -> HFONT {
+    let mut ncm = NONCLIENTMETRICSW {
+        cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+        ..Default::default()
+    };
+    let by_dpi = SystemParametersInfoForDpi(
+        SPI_GETNONCLIENTMETRICS.0,
+        ncm.cbSize,
+        &mut ncm as *mut NONCLIENTMETRICSW as *mut core::ffi::c_void,
+        0,
+        dpi.max(96),
+    ) != 0;
+    let loaded = by_dpi
+        || SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            ncm.cbSize,
+            Some(&mut ncm as *mut NONCLIENTMETRICSW as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok();
+    if loaded {
+        let font = CreateFontIndirectW(&ncm.lfMenuFont);
+        if !font.0.is_null() {
+            return font;
+        }
+    }
+    let px = scale_dip(12.0, dpi).max(10);
+    let face = wide("Microsoft YaHei UI");
+    CreateFontW(
+        -px,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 as u32) | (FF_DONTCARE.0 as u32),
+        PCWSTR(face.as_ptr()),
+    )
+}
+
+unsafe fn measure_tray_menu_text(font: HFONT, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let dc = GetDC(None);
+    if dc.0.is_null() {
+        return text.chars().count() as i32 * 8;
+    }
+    let old_font = if !font.0.is_null() {
+        SelectObject(dc, HGDIOBJ(font.0))
+    } else {
+        HGDIOBJ::default()
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, &units, &mut size);
+    if !font.0.is_null() {
+        SelectObject(dc, old_font);
+    }
+    let _ = ReleaseDC(None, dc);
+    size.cx
+}
+
+unsafe fn store_tray_menu_item(
+    label: &str,
+    checked: bool,
+    submenu: bool,
+    _dpi: u32,
+    font: HFONT,
+) -> usize {
+    let (text, hotkey) = tray_menu_item_parts(label);
+    let label_w = measure_tray_menu_text(font, text);
+    let hotkey_w = hotkey.map(|h| measure_tray_menu_text(font, h)).unwrap_or(0);
+    let item = Box::new(TrayMenuDrawItem {
+        label: text.to_string(),
+        hotkey: hotkey.map(str::to_string),
+        checked,
+        submenu,
+        label_w,
+        hotkey_w,
+    });
+    let ptr = (&*item as *const TrayMenuDrawItem) as usize;
+    TRAY_MENU_ITEMS.with(|cell| cell.borrow_mut().push(item));
+    ptr
+}
+
+unsafe fn append_tray_owner_item(
+    menu: HMENU,
+    id: usize,
+    label: &str,
+    checked: bool,
+    dpi: u32,
+    font: HFONT,
+) {
+    let ptr = store_tray_menu_item(label, checked, false, dpi, font);
+    let flags = MENU_ITEM_FLAGS(MF_OWNERDRAW.0 | if checked { MF_CHECKED.0 } else { 0 });
+    let _ = AppendMenuW(menu, flags, id, PCWSTR(ptr as *const u16));
+}
+
+unsafe fn append_tray_owner_submenu(
+    menu: HMENU,
+    sub: HMENU,
+    label: &str,
+    dpi: u32,
+    font: HFONT,
+) {
+    let ptr = store_tray_menu_item(label, false, true, dpi, font);
+    let flags = MENU_ITEM_FLAGS(MF_OWNERDRAW.0 | MF_POPUP.0);
+    let _ = AppendMenuW(menu, flags, sub.0 as usize, PCWSTR(ptr as *const u16));
+}
+
+unsafe fn draw_tray_menu_stroke(hdc: HDC, color: COLORREF, width: i32, points: &[(i32, i32)]) {
+    if points.len() < 2 {
+        return;
+    }
+    let pen = CreatePen(PS_SOLID, width.max(1), color);
+    if pen.0.is_null() {
+        return;
+    }
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = MoveToEx(hdc, points[0].0, points[0].1, None);
+    for &(x, y) in &points[1..] {
+        let _ = LineTo(hdc, x, y);
+    }
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+unsafe fn draw_tray_menu_text(
+    hdc: HDC,
+    color: COLORREF,
+    mut rc: RECT,
+    text: &str,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let old_color = SetTextColor(hdc, color);
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    let _ = DrawTextW(hdc, &mut units, &mut rc, flags);
+    let _ = SetTextColor(hdc, old_color);
+}
+
+unsafe fn draw_tray_menu_item(ds: &DRAWITEMSTRUCT) {
+    if ds.itemData == 0 {
+        return;
+    }
+    let item = &*(ds.itemData as *const TrayMenuDrawItem);
+    let dpi = TRAY_MENU_DPI.get().max(96);
+    let selected = (ds.itemState.0 & ODS_SELECTED.0) != 0;
+    let disabled = (ds.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0)) != 0;
+    let bg = COLORREF(GetSysColor(if selected { COLOR_HIGHLIGHT } else { COLOR_MENU }));
+    let fg = if disabled {
+        COLORREF(GetSysColor(COLOR_GRAYTEXT))
+    } else if selected {
+        COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT))
+    } else {
+        COLORREF(GetSysColor(COLOR_MENUTEXT))
+    };
+    let hdc = ds.hDC;
+    let brush = CreateSolidBrush(bg);
+    if !brush.0.is_null() {
+        let _ = FillRect(hdc, &ds.rcItem, brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+
+    let font = HFONT(TRAY_MENU_FONT.get() as *mut core::ffi::c_void);
+    let old_font = if !font.0.is_null() {
+        SelectObject(hdc, HGDIOBJ(font.0))
+    } else {
+        HGDIOBJ::default()
+    };
+    let old_mode = SetBkMode(hdc, TRANSPARENT);
+    let old_color = SetTextColor(hdc, fg);
+    let mid_y = (ds.rcItem.top + ds.rcItem.bottom) / 2;
+
+    if item.checked {
+        let check_color = if selected {
+            fg
+        } else {
+            COLORREF(GetSysColor(COLOR_HIGHLIGHT))
+        };
+        let cx = ds.rcItem.left + scale_dip(11.0, dpi);
+        draw_tray_menu_stroke(
+            hdc,
+            check_color,
+            scale_dip(1.6, dpi).max(1),
+            &[
+                (cx - scale_dip(3.0, dpi), mid_y),
+                (cx - scale_dip(1.0, dpi), mid_y + scale_dip(2.5, dpi)),
+                (cx + scale_dip(3.5, dpi), mid_y - scale_dip(2.5, dpi)),
+            ],
+        );
+    }
+
+    let arrow_gutter = if item.submenu {
+        scale_dip(TRAY_MENU_ARROW_GUTTER_DIP, dpi)
+    } else {
+        0
+    };
+    let right = ds.rcItem.right - scale_dip(TRAY_MENU_RIGHT_PAD_DIP, dpi) - arrow_gutter;
+    let mut label_rc = ds.rcItem;
+    label_rc.left = ds.rcItem.left + scale_dip(TRAY_MENU_LABEL_INSET_DIP, dpi);
+    label_rc.right = match &item.hotkey {
+        Some(_) => right - item.hotkey_w - scale_dip(TRAY_MENU_HOTKEY_GAP_DIP, dpi),
+        None => right,
+    };
+    draw_tray_menu_text(
+        hdc,
+        fg,
+        label_rc,
+        &item.label,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    if let Some(hotkey) = &item.hotkey {
+        let mut hot_rc = ds.rcItem;
+        hot_rc.left = right - item.hotkey_w;
+        hot_rc.right = right;
+        draw_tray_menu_text(
+            hdc,
+            fg,
+            hot_rc,
+            hotkey,
+            DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
+        );
+    }
+    if item.submenu {
+        let ax = ds.rcItem.right - scale_dip(12.0, dpi);
+        draw_tray_menu_stroke(
+            hdc,
+            fg,
+            scale_dip(1.4, dpi).max(1),
+            &[
+                (ax - scale_dip(2.0, dpi), mid_y - scale_dip(4.0, dpi)),
+                (ax + scale_dip(2.0, dpi), mid_y),
+                (ax - scale_dip(2.0, dpi), mid_y + scale_dip(4.0, dpi)),
+            ],
+        );
+    }
+
+    if !font.0.is_null() {
+        SelectObject(hdc, old_font);
+    }
+    let _ = SetTextColor(hdc, old_color);
+    let _ = SetBkMode(hdc, BACKGROUND_MODE(old_mode as u32));
+}
+
+unsafe fn cleanup_tray_menu_resources() {
+    TRAY_MENU_ITEMS.with(|cell| cell.borrow_mut().clear());
+    let raw_font = TRAY_MENU_FONT.replace(0);
+    if raw_font != 0 {
+        let _ = DeleteObject(HGDIOBJ(raw_font as *mut core::ffi::c_void));
+    }
+    TRAY_MENU_DPI.set(96);
+}
+
 fn show_tray_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -739,28 +1089,43 @@ fn show_tray_menu(hwnd: HWND) {
                 .map(|h| h.lock().unwrap_or_else(|p| p.into_inner()).clone())
                 .unwrap_or_default()
         });
+        let dpi = crate::winutil::dpi_for_window(hwnd).max(96);
+        TRAY_MENU_DPI.set(dpi);
+        TRAY_MENU_ITEMS.with(|cell| cell.borrow_mut().clear());
+        let font = make_tray_menu_font(dpi);
+        TRAY_MENU_FONT.set(if font.0.is_null() { 0 } else { font.0 as isize });
+
         // 固定项只显示精简名称；搜索与截图附带当前绑定的快捷键列，便于直接查看。
-        let add = |id: usize, label: &str| {
-            let t = wide(label);
-            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(t.as_ptr()));
-        };
-        add(MENU_SEARCH, &tray_menu_label_with_hotkey("搜索", &hotkeys.search));
-        add(
+        append_tray_owner_item(
+            menu,
+            MENU_SEARCH,
+            &tray_menu_label_with_hotkey("搜索", &hotkeys.search),
+            false,
+            dpi,
+            font,
+        );
+        append_tray_owner_item(
+            menu,
             MENU_SCREENSHOT,
             &tray_menu_label_with_hotkey("截图", &hotkeys.screenshot),
+            false,
+            dpi,
+            font,
         );
         for (action, label) in tray_menu_optional_items(&state.menu_items) {
             if let Some(id) = tray_menu_action_id(action) {
                 if action == "drop" {
-                    // LocalSend 项始终显示并勾选当前开启状态，点击直接切换，不要求先打开设置页。
                     let text = tray_menu_label_with_hotkey(label, &hotkeys.drop);
-                    let t = wide(&text);
-                    let flags = MENU_ITEM_FLAGS(
-                        MF_STRING.0 | if state.drop_enabled { MF_CHECKED.0 } else { 0 },
+                    append_tray_owner_item(
+                        menu,
+                        id,
+                        &text,
+                        state.drop_enabled,
+                        dpi,
+                        font,
                     );
-                    let _ = AppendMenuW(menu, flags, id, PCWSTR(t.as_ptr()));
                 } else {
-                    add(id, label);
+                    append_tray_owner_item(menu, id, label, false, dpi, font);
                 }
             }
         }
@@ -775,7 +1140,6 @@ fn show_tray_menu(hwnd: HWND) {
             awake_choices.push((MENU_AWAKE_ALWAYS, Some(0)));
             for &(id, minutes) in &awake_choices {
                 let checked = tray_awake_item_checked(&state, minutes);
-                let flags = MENU_ITEM_FLAGS(MF_STRING.0 | if checked { MF_CHECKED.0 } else { 0 });
                 let label = if id == MENU_AWAKE_OFF {
                     "关闭".to_string()
                 } else if id == MENU_AWAKE_ALWAYS {
@@ -783,22 +1147,15 @@ fn show_tray_menu(hwnd: HWND) {
                 } else {
                     awake_option_label(minutes)
                 };
-                let t = wide(&label);
-                let _ = AppendMenuW(sub, flags, id, PCWSTR(t.as_ptr()));
+                append_tray_owner_item(sub, id, &label, checked, dpi, font);
             }
             // 非关闭状态时在标题中显示当前选项（位于展开箭头之前），关闭时保持精简标题。
-            let label = wide(&tray_awake_menu_label(&state));
-            let _ = AppendMenuW(
-                menu,
-                MENU_ITEM_FLAGS(MF_STRING.0 | MF_POPUP.0),
-                sub.0 as usize,
-                PCWSTR(label.as_ptr()),
-            );
+            append_tray_owner_submenu(menu, sub, &tray_awake_menu_label(&state), dpi, font);
         } else {
-            let _ = AppendMenuW(menu, MF_STRING, MENU_AWAKE_OFF, w!("保持唤醒"));
+            append_tray_owner_item(menu, MENU_AWAKE_OFF, "保持唤醒", false, dpi, font);
         }
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("设置"));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("退出"));
+        append_tray_owner_item(menu, MENU_SETTINGS, "设置", false, dpi, font);
+        append_tray_owner_item(menu, MENU_QUIT, "退出", false, dpi, font);
 
         let _ = SetForegroundWindow(hwnd);
         let mut pt = POINT::default();
@@ -809,6 +1166,7 @@ fn show_tray_menu(hwnd: HWND) {
             let _ = DestroyMenu(sub);
         }
         let _ = DestroyMenu(menu);
+        cleanup_tray_menu_resources();
         let id = cmd.0 as usize;
         let ev = if let Some(&(_, minutes)) =
             awake_choices.iter().find(|(choice_id, _)| *choice_id == id)
@@ -888,6 +1246,31 @@ unsafe extern "system" fn wnd_proc(
         WM_TRAY_CLEANUP => {
             PostQuitMessage(0);
             LRESULT(0)
+        }
+        WM_MEASUREITEM_MSG => {
+            if lparam.0 != 0 {
+                let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+                if mis.CtlType == ODT_MENU {
+                    let dpi = TRAY_MENU_DPI.get().max(96);
+                    mis.itemHeight = tray_menu_item_height(dpi) as u32;
+                    if mis.itemData != 0 {
+                        let item = &*(mis.itemData as *const TrayMenuDrawItem);
+                        mis.itemWidth = mis.itemWidth.max(tray_menu_item_width(item, dpi) as u32);
+                    }
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DRAWITEM_MSG => {
+            if lparam.0 != 0 {
+                let ds = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                if ds.CtlType == ODT_MENU {
+                    draw_tray_menu_item(ds);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -999,9 +1382,70 @@ mod tests {
     }
 
     #[test]
+    fn tray_menu_optional_items_include_localsend_before_other_actions() {
+        let selected = vec!["pin".to_string(), "drop".to_string()];
+        assert_eq!(
+            tray_menu_optional_items(&selected),
+            vec![("drop", "LocalSend"), ("pin", "贴图")]
+        );
+        assert_eq!(tray_menu_action_id("drop"), Some(MENU_LOCALSEND));
+    }
+
+    #[test]
+    fn localsend_global_hotkey_action_dispatches_direct_toggle() {
+        assert_eq!(hotkey_action_label("drop"), "开启/关闭 LocalSend");
+        assert!(matches!(hotkey_event("drop"), Some(AppEvent::ToggleDrop)));
+    }
+
+    #[test]
     fn tray_menu_labels_show_search_and_screenshot_hotkeys() {
         assert_eq!(tray_menu_label_with_hotkey("搜索", "Alt+Space"), "搜索\tAlt+Space");
         assert_eq!(tray_menu_label_with_hotkey("截图", "F1"), "截图\tF1");
         assert_eq!(tray_menu_label_with_hotkey("搜索", "   "), "搜索");
+    }
+
+    #[test]
+    fn tray_menu_item_height_stays_compact_and_scales_with_dpi() {
+        assert_eq!(tray_menu_item_height(96), 24);
+        assert_eq!(tray_menu_item_height(120), 30);
+        assert_eq!(tray_menu_item_height(144), 36);
+    }
+
+    #[test]
+    fn tray_menu_item_parts_splits_hotkey_column_without_changing_labels() {
+        assert_eq!(tray_menu_item_parts("搜索\tAlt+Space"), ("搜索", Some("Alt+Space")));
+        assert_eq!(tray_menu_item_parts("贴图"), ("贴图", None));
+        assert_eq!(tray_menu_item_parts("搜索\t  "), ("搜索", None));
+    }
+
+    #[test]
+    fn tray_menu_item_width_reserves_check_gutter_hotkey_and_submenu_arrow() {
+        let plain = TrayMenuDrawItem {
+            label: "设置".into(),
+            hotkey: None,
+            checked: false,
+            submenu: false,
+            label_w: 80,
+            hotkey_w: 0,
+        };
+        let with_hotkey = TrayMenuDrawItem {
+            label: "搜索".into(),
+            hotkey: Some("Alt+Space".into()),
+            checked: false,
+            submenu: false,
+            label_w: 80,
+            hotkey_w: 56,
+        };
+        let with_submenu = TrayMenuDrawItem {
+            label: "保持唤醒".into(),
+            hotkey: None,
+            checked: false,
+            submenu: true,
+            label_w: 80,
+            hotkey_w: 0,
+        };
+        assert_eq!(tray_menu_item_width(&plain, 96), 114);
+        assert_eq!(tray_menu_item_width(&with_hotkey, 96), 186);
+        assert_eq!(tray_menu_item_width(&with_submenu, 96), 130);
     }
 }
