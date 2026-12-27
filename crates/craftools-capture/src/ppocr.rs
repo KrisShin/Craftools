@@ -2,7 +2,8 @@
 //!
 //! 与系统 `Windows.Media.Ocr` 的取舍：系统 OCR 完全依赖用户安装的 OCR 语言包，中文常按字
 //! 插入空格且低对比度/小字号下漏字明显；组件包内的 PP-OCRv6 模型与 ONNX Runtime 由用户
-//! 按需下载，能提供更稳定的中英文混排效果。未安装组件包（或加载失败）时由上层回退系统 OCR。
+//! 按需下载（MSIX 版随安装包内置到 `Packs/`，优先只读使用），能提供更稳定的中英文混排效果。
+//! 未安装组件包（或加载失败）时由上层回退系统 OCR。
 //!
 //! 预处理与后处理按 PaddleOCR/RapidOCR 的推理约定实现，且刻意保持纯 Rust、可单测：
 //! - 检测前处理：按最长边 960 限制缩放并向上对齐到 32 的倍数，BGR 通道、ImageNet 均值方差；
@@ -109,9 +110,24 @@ fn engine_slot() -> &'static Mutex<Option<Arc<PpOcrEngine>>> {
     ENGINE.get_or_init(|| Mutex::new(None))
 }
 
+/// 按优先级在多个根目录中查找 PP-OCRv6 所需文件：先找 MSIX 内置的 `Packs/`，
+/// 再回退 `%LOCALAPPDATA%\Craftools\packs`（NSIS/MSI/便携版的按需安装目录）。
+pub(crate) fn discover_packs_in_roots(roots: &[PathBuf]) -> Option<PackPaths> {
+    roots.iter().find_map(|root| discover_packs(root))
+}
+
+fn installed_pack_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(bundled) = craftools_core::paths::bundled_packs_dir() {
+        roots.push(bundled);
+    }
+    roots.push(craftools_core::paths::packs_dir());
+    roots
+}
+
 /// 组件包是否完整安装（仅文件检查，不加载 DLL/模型）。
 pub(crate) fn packs_installed() -> bool {
-    discover_packs(&craftools_core::paths::packs_dir()).is_some()
+    discover_packs_in_roots(&installed_pack_roots()).is_some()
 }
 
 /// 获取或按需加载组件包 OCR 引擎；未安装返回 `None`，加载或模型错误会写 WARN 日志。
@@ -120,8 +136,7 @@ pub(crate) fn engine() -> Option<Arc<PpOcrEngine>> {
     if let Some(engine) = slot.as_ref() {
         return Some(Arc::clone(engine));
     }
-    let root = craftools_core::paths::packs_dir();
-    let paths = discover_packs(&root)?;
+    let paths = discover_packs_in_roots(&installed_pack_roots())?;
     match PpOcrEngine::load(&paths) {
         Ok(engine) => {
             craftools_core::log_info!(
@@ -799,6 +814,44 @@ mod tests {
         assert!(paths.dll.ends_with("onnxruntime.dll"));
         assert!(paths.det_model.ends_with("PP-OCRv6_det_small.onnx"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bundled_pack_root_takes_priority_and_missing_bundle_falls_back_to_user_packs() {
+        let base = std::env::temp_dir().join(format!(
+            "craftools_ppocr_roots_{}_{}",
+            std::process::id(),
+            craftools_core::paths::now_unix()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let bundled = base.join("bundled");
+        let user = base.join("user");
+        for (root, marker) in [(&bundled, b"b"), (&user, b"u")] {
+            fs::create_dir_all(root.join("onnxruntime-cpu/1.20.1")).unwrap();
+            fs::create_dir_all(root.join("ppocr-mobile/6.0.0")).unwrap();
+            fs::write(root.join("onnxruntime-cpu/1.20.1/onnxruntime.dll"), marker).unwrap();
+            fs::write(
+                root.join("ppocr-mobile/6.0.0/PP-OCRv6_det_small.onnx"),
+                marker,
+            )
+            .unwrap();
+            fs::write(
+                root.join("ppocr-mobile/6.0.0/PP-OCRv6_rec_small.onnx"),
+                marker,
+            )
+            .unwrap();
+        }
+
+        let from_bundled = discover_packs_in_roots(&[bundled.clone(), user.clone()])
+            .expect("内置目录优先命中");
+        assert!(from_bundled.dll.starts_with(&bundled));
+
+        let from_user = discover_packs_in_roots(&[base.join("missing"), user.clone()])
+            .expect("内置缺失时回退用户目录");
+        assert!(from_user.dll.starts_with(&user));
+        assert!(discover_packs_in_roots(&[base.join("missing")]).is_none());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -540,10 +540,17 @@ impl CraftoolsApp {
             .packs
             .iter()
             .map(|entry| {
+                let bundled = self.packs.is_bundled(&entry.id);
                 let status = match self.packs.status(&entry.id) {
                     InstallStatus::NotInstalled => PackStatusView::NotInstalled,
                     InstallStatus::Downloading { progress } => {
                         PackStatusView::Downloading { progress }
+                    }
+                    InstallStatus::Installed { version, size_bytes, .. } if bundled => {
+                        PackStatusView::Bundled {
+                            version,
+                            size_label: util::format_size(size_bytes),
+                        }
                     }
                     InstallStatus::Installed { version, size_bytes, .. } => {
                         PackStatusView::Installed {

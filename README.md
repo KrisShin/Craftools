@@ -33,14 +33,11 @@ Craftools 是 **TopUtils · 顶尖工具**（[https://toputils.top](https://topu
 
 > 只保留线上最新版与当前待发布版；完整历史见 [docs/release-notes.md](docs/release-notes.md)。
 
-### v0.9.1 (2026-12-27)
+### v0.9.2 (2026-12-28)
 
-- 界面统一为原生窗口渲染：启动器、设置、视频编辑、独立预览与 OCR/二维码结果窗口观感一致；隐藏窗口释放图形设备与位图缓存，预览与图标缓存设有容量上限，长期驻留内存更稳定。
-- 外观支持跟随系统主题与 Windows 系统强调色；新增「背景外观」卡片：背景不透明度与背景模糊两个滑块共同控制窗口最底层背景层，深色底板黑灰、浅色底板灰白，背景模糊实时模糊窗口背后内容并连续显影（0% 关闭，1–100% 平滑增强）。
-- 新增「关闭通知模式」，关闭后所有后台操作不再弹出系统托盘气泡；新增 LocalSend 局域网互传、文字消息预览与「复制文字」；接收确认小窗改为单张填满窗口的卡片，去掉外圈边框容器。
-- 启动器恢复真实品牌 Logo 与系统应用/文件图标，应用固定排在顶部单排格子，快捷方式支持按目标程序名与目录关键词搜索；托盘右键菜单更紧凑并恢复系统原生菜单字体。
-- 截图 OCR 改用独立「文字识别 · 大爆炸」结果窗口（支持词块选择与编辑，优先 PP-OCRv6、回退系统 OCR），新增二维码识别；调整选区大小时工具条保持原位；组件包资产可从公开仓库直接下载安装。
-- 外部程序经短命代理打开，不再把目标应用内存计入 Craftools 进程组；修复长设置页滚动到底部内容被裁剪的问题。
+- 新增单用户 MSI 安装包：默认安装到当前用户目录，无需管理员权限；安装/卸载前自动结束运行中的程序，卸载保留配置、笔记、索引与组件包。
+- 修复开机启动状态对账：启动时只读取 Windows 实际启动状态，不再覆盖用户在系统「启动应用」或任务管理器里的选择。
+- Microsoft Store / MSIX 版将 ONNX Runtime、PP-OCRv6 与 MI-GAN 运行时和模型直接内置到安装包：设置页显示「已内置」，截图 OCR 首次使用即可使用 PP-OCRv6，无需再联网下载组件包；ZIP / NSIS / MSI 仍保留按需下载与本地 zip 导入方式。
 
 ## 目录结构
 
@@ -88,7 +85,7 @@ pwsh -NoProfile -File .\scripts\package-release.ps1
 pwsh -NoProfile -File .\scripts\package-release.ps1 -Mirror
 ```
 
-生成 `Output\Craftools-v0.9.1-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
+生成 `Output\Craftools-v0.9.2-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
 `-Mirror` 只对本次 cargo 命令生效，不写入任何配置文件。
 
 ### NSIS 安装包（单用户，无需管理员权限）
@@ -101,11 +98,29 @@ pwsh -NoProfile -File .\scripts\build-installer.ps1
 pwsh -NoProfile -File .\scripts\build-installer.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.9.1-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
+生成 `Output\Craftools-v0.9.2-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
+
+### MSI 安装包（单用户，无需管理员权限）
+
+前置：WiX 7（脚本会调用 `wix.exe`，默认使用 Util 扩展执行静默 taskkill/卸载清理）：
+
+```powershell
+dotnet tool install --global wix --version 7.0.0
+wix eula accept wix7
+wix extension add --global WixToolset.Util.wixext/7.0.0
+```
+
+```powershell
+pwsh -NoProfile -File .\scripts\build-msi.ps1
+# 已有最新 dist\Craftools.exe / README.md / LICENSE，跳过 cargo 构建：
+pwsh -NoProfile -File .\scripts\build-msi.ps1 -SkipBuild
+```
+
+生成 `Output\Craftools-v0.9.2-win-x64.msi`（并写入 `Output\SHA256SUMS.txt`）：采用 `Scope="perUser"` 的纯当前用户安装，默认目录同为 `%LOCALAPPDATA%\Programs\Craftools`，不请求管理员权限、不写 HKLM、不注册服务；创建开始菜单/桌面快捷方式与当前用户卸载项，安装/卸载前结束运行中的 `Craftools.exe`，安装完成后自动启动（`msiexec /i ... AUTOLAUNCH=0` 可关闭自动启动）。静默安装示例：`msiexec /i Craftools-v0.9.2-win-x64.msi /qn /norestart AUTOLAUNCH=0`。卸载只移除程序、快捷方式、卸载项与 HKCU Run 自启值，始终保留 `%LOCALAPPDATA%\Craftools` 下的配置、笔记、索引与组件包；从旧 NSIS 默认安装覆盖升级时会清理旧版 `Uninstall.exe`、开始菜单旧快捷方式与 HKCU 卸载项（自定义安装目录请先卸载旧版再安装 MSI）。可选参数 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 供 CI 尝试 ARM64 包（本机默认仍为 x64）。
 
 ### MSIX 安装包（Microsoft Store）
 
-前置：Windows SDK（`MakeAppx.exe`），以及合作伙伴中心预占的包标识（`Identity Name` 与 `Publisher`，默认值为占位，提交商店前用参数覆盖；商店上架由商店重新签名）。
+前置：Windows SDK（`MakeAppx.exe`）；包标识默认值已与合作伙伴中心预占一致（Identity `KrisLyu.Craftools`、Publisher `CN=D44F6A28-BCAA-40EF-93B9-FBAE1E05C929`、PublisherDisplayName `Kris Lyu`，PFN `KrisLyu.Craftools_d4vhe0bzxpxjg`，Store ID `9PLV1LQT52HN`），商店上架由商店重新签名。
 
 ```powershell
 pwsh -NoProfile -File .\scripts\build-msix.ps1
@@ -113,39 +128,61 @@ pwsh -NoProfile -File .\scripts\build-msix.ps1
 pwsh -NoProfile -File .\scripts\build-msix.ps1 -IdentityName "<Name>" -Publisher "<CN=...>"
 # 已有最新 target\release\Craftools.exe，跳过 cargo 构建：
 pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild
+# 可选：从本机已解压的组件包目录复制（如 %LOCALAPPDATA%\Craftools\packs），或跳过内置运行时：
+pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild -PacksDir "$env:LOCALAPPDATA\Craftools\packs"
+pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild -SkipRuntime
 ```
 
-生成 `Output\Craftools-v0.9.1-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`）。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。
+生成 `Output\Craftools-v0.9.2-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`；可选 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 仅供 CI 尝试，本机默认仍是 x64）。**x64 MSIX 默认把运行时组件包（ONNX Runtime 1.20.1、PP-OCRv6 模型、MI-GAN 模型）打进包内 `Packs\<id>\<version>\`**：未传 `-PacksDir` 时从魔搭社区 `KrisShin/Craftools-Packs` 下载 3 个 zip 到 `target\packs-cache`，按内嵌 SHA-256 校验后解压，产物体积约 56 MB（解压后约 68 MB）；包内不再需要联网下载可执行 DLL，设置页组件包显示“已内置”且不提供卸载/导入入口，截图 OCR 直接加载包内 `onnxruntime.dll` 与模型。其他安装包（ZIP / NSIS / MSI）保持现有行为（按需安装到 `%LOCALAPPDATA%\Craftools\packs`，或本地 zip 导入）。现有 ONNX Runtime 组件包只有 x64 版本，因此 **ARM64 MSIX 不内置运行时**（加载不可用时回退系统 OCR）。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；启动时只回读系统真实状态，不覆盖用户在系统「启动应用」里的开关；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。商店提交时需在描述开头披露内置的第三方运行时/模型及其许可证（ONNX Runtime MIT + ThirdPartyNotices、RapidOCR Apache-2.0、MI-GAN MIT；许可证文件已随 `Packs\` 内置于包）。
 
-本地侧载测试（自签名证书需管理员写入本机信任存储，或开启开发者模式）：
+本地侧载测试（参照 StatViewer 的 `install-msix-local.ps1`；未签名 MSIX 需管理员 PowerShell 写入本机信任存储，或开启开发者模式；脚本会校验清单 Identity Name/Publisher 是否与预占一致）：
 
 ```powershell
+# 1. 构建当前代码的 MSIX（非管理员 PowerShell）
+pwsh -NoProfile -File .\scripts\build-msix.ps1
+# 2. 签名并安装 Output\ 下最新的 MSIX（建议管理员 PowerShell）
 pwsh -NoProfile -File .\scripts\install-msix-local.ps1
+# 可选：一步构建并安装、安装后启动（AUMID）、开发者模式免签名、卸载：
+pwsh -NoProfile -File .\scripts\install-msix-local.ps1 -Build
+pwsh -NoProfile -File .\scripts\install-msix-local.ps1 -Launch
 pwsh -NoProfile -File .\scripts\install-msix-local.ps1 -DeveloperMode
 pwsh -NoProfile -File .\scripts\install-msix-local.ps1 -Uninstall
 ```
+
+> 测试前请先从托盘退出已运行的 NSIS/便携版 `Craftools.exe`：两者共用单实例互斥量，否则 MSIX 版启动后会静默退出。
 
 ### 一键打包（项目根目录）
 
 ```powershell
 pwsh -NoProfile -File .\build.ps1
-# 可选：跳过测试 / 静默安装并启动 / 使用 rsproxy 镜像
-pwsh -NoProfile -File .\build.ps1 -SkipTests -Install -Mirror
+# 可选：跳过测试 / 跳过 MSI / 跳过 MSIX / 静默安装并启动 / 使用 rsproxy 镜像
+pwsh -NoProfile -File .\build.ps1 -SkipTests -SkipMsi -SkipMsix -Install -Mirror
 ```
 
-依次执行工作区测试、Release 构建与 zip/`SHA256SUMS.txt` 生成、NSIS 安装包生成，全部产物输出到 `Output\`。
+默认依次执行工作区测试、Release 构建与 zip/`SHA256SUMS.txt` 生成、NSIS 安装包、MSI 安装包（需 WiX 7，可 `-SkipMsi` 跳过）与 MSIX 包（需 Windows SDK `MakeAppx.exe`，可 `-SkipMsix` 跳过），即一次产出 x64 的 MSI + MSIX + ZIP + EXE 四种安装/发布产物到 `Output\`。ARM64 不在本机默认打包范围，由 GitHub Actions 尽力尝试。
 
 ### GitHub Actions 发布打包
 
 仓库包含 `.github/workflows/release.yml`（参考 StatViewer 的发布流水线），仅在发布 GitHub Release（新 tag）时触发：
 
 - 校验 Release tag `vX.Y.Z` 与 `Cargo.toml` 版本一致，并运行 `cargo test --workspace --locked`；
-- 在 `windows-latest` 上构建并打包 `Craftools-v<version>-win-x64.zip`、`Craftools-v<version>-win-x64-setup.exe`（NSIS）与 `Craftools-v<version>-win-x64.msix`；
-- 生成并校验 `SHA256SUMS.txt`，将全部资产上传到该 GitHub Release。
+- x64 `package` / `publish`：在 `windows-latest` 上构建并打包 `Craftools-v<version>-win-x64.zip`、`Craftools-v<version>-win-x64-setup.exe`（NSIS）、`Craftools-v<version>-win-x64.msi`（MSI，WiX 7）与 `Craftools-v<version>-win-x64.msix`（Microsoft Store，默认内置运行时与模型，由构建步骤从魔搭下载并校验 SHA-256），生成并校验 `SHA256SUMS.txt`（四个资产）后上传到该 GitHub Release；
+- ARM64 尽力而为：并行任务 `package-arm64` 尝试交叉编译 `aarch64-pc-windows-msvc` 并分别打包 arm64 的 ZIP / NSIS / MSI / MSIX（arm64 MSIX 不内置 x64 运行时）；某个格式或编译失败只写入 `Output/ARM64-REPORT.txt` 并跳过，不中断、不阻塞 x64 打包与发布。有产物时由 `publish-arm64` 上传 `Craftools-v<version>-win-arm64*` 与 `SHA256SUMS-arm64.txt`（仅列实际生成的格式）；没有产物时该任务自动跳过；
+- 邮件报告 `notify-email`：整个流程结束后（无论成功或失败）发送结果摘要，包含 x64 各任务结果、ARM64 是否生成及 Release/运行日志链接；失败时附带失败步骤日志尾部。
 
-push、pull_request 与手动触发均不会运行该工作流。MSIX 默认使用 `scripts/build-msix.ps1` 的占位包标识；可在仓库 Settings → Variables 设置 `CRAFTOOLS_MSIX_IDENTITY` 与 `CRAFTOOLS_MSIX_PUBLISHER` 覆盖为合作伙伴中心预占值。
+push、pull_request 与手动触发均不会运行该工作流。MSIX 默认包标识已与合作伙伴中心预占一致，仍可在仓库 Settings → Variables 设置 `CRAFTOOLS_MSIX_IDENTITY`、`CRAFTOOLS_MSIX_PUBLISHER` 与 `CRAFTOOLS_MSIX_PUBLISHER_DISPLAY_NAME` 覆盖。
 
-## 当前实现与实测（v0.9.1）
+需要在 GitHub 仓库 **Settings → Secrets and variables → Actions** 配置的参数：
+
+| 类型 | 名称 | 是否必需 | 说明 |
+|---|---|---|---|
+| Secret | `ZOHO_MAIL_USER` | 发邮件必需 | Zoho 发信账号（完整邮箱地址），与 StatViewer 相同 |
+| Secret | `ZOHO_MAIL_SECRET` | 发邮件必需 | Zoho 应用专用密码/授权码 |
+| Variable | `CRAFTOOLS_MSIX_IDENTITY` / `CRAFTOOLS_MSIX_PUBLISHER` / `CRAFTOOLS_MSIX_PUBLISHER_DISPLAY_NAME` | 可选 | 覆盖 MSIX 包标识默认值（默认已是预占值） |
+
+`GITHUB_TOKEN` 由 Actions 自动注入，无需手动添加；未配置 `ZOHO_MAIL_USER` / `ZOHO_MAIL_SECRET` 时邮件步骤只给出 warning 并跳过，不影响发布。邮件收件人固定为 `krisshin@qq.com`（脚本为根目录 `send-release-summary.ps1`）。
+
+## 当前实现与实测（v0.9.2）
 
 > 用户可感知的版本变更见「近期更新」与 `docs/release-notes.md`；以下为各模块实现状态与实测数据汇总。
 

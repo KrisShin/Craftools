@@ -873,3 +873,62 @@ fn builtin_manifest_has_expected_entries() {
     assert_eq!(parsed.packs.len(), 3);
     assert_eq!(parsed.find("ppocr-mobile").unwrap().depends_on, vec!["onnxruntime-cpu".to_owned()]);
 }
+
+#[test]
+fn bundled_packs_report_installed_skip_downloads_and_cannot_be_uninstalled() {
+    let tmp = TestDir::new("bundled");
+    let root = tmp.join("packs");
+    let bundled = tmp.join("msix/Packs");
+    let bundled_dir = bundled.join("demo").join("1.0.0");
+    fs::create_dir_all(&bundled_dir).unwrap();
+    fs::write(bundled_dir.join("data.txt"), b"builtin data").unwrap();
+
+    let entry = base_entry(
+        "demo",
+        "1.0.0",
+        vec![tmp.join("would-download.zip").to_string_lossy().into_owned()],
+        &"a".repeat(64),
+    );
+    let mgr = PackManager::new_with_bundled(
+        root.clone(),
+        manifest_of(vec![entry]),
+        Some(bundled.clone()),
+    );
+
+    assert!(mgr.is_bundled("demo"));
+    assert_eq!(
+        mgr.status("demo"),
+        InstallStatus::Installed {
+            version: "1.0.0".to_owned(),
+            path: bundled_dir.clone(),
+            size_bytes: 12,
+        }
+    );
+
+    mgr.install_async("demo").unwrap();
+    assert_eq!(mgr.install_blocking("demo", None).unwrap(), bundled_dir);
+    assert!(!root.join("state.json").exists(), "内置组件不应写入用户 state.json");
+    assert!(!root.join("demo").exists(), "内置组件不应复制到用户目录");
+
+    let err = mgr.uninstall("demo").unwrap_err();
+    assert!(err.to_string().contains("内置"), "卸载内置组件应被拒绝: {err}");
+    assert!(bundled_dir.join("data.txt").is_file(), "卸载不得删除包内文件");
+}
+
+#[test]
+fn bundled_directory_without_matching_manifest_version_is_ignored() {
+    let tmp = TestDir::new("bundledmismatch");
+    let bundled = tmp.join("msix/Packs");
+    let old_dir = bundled.join("demo").join("0.9.0");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::write(old_dir.join("data.txt"), b"old").unwrap();
+
+    let entry = base_entry("demo", "1.0.0", Vec::new(), &"a".repeat(64));
+    let mgr = PackManager::new_with_bundled(
+        tmp.join("packs"),
+        manifest_of(vec![entry]),
+        Some(bundled),
+    );
+    assert!(!mgr.is_bundled("demo"));
+    assert_eq!(mgr.status("demo"), InstallStatus::NotInstalled);
+}
