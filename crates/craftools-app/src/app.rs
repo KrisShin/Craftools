@@ -189,9 +189,10 @@ impl CraftoolsApp {
             }
         };
 
-        let packs = PackManager::new(
+        let packs = PackManager::new_with_bundled(
             craftools_core::paths::packs_dir(),
             PackManager::builtin_manifest(),
+            craftools_core::paths::bundled_packs_dir(),
         );
 
         let apps = launcher::load_app_entries();

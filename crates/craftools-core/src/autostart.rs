@@ -37,7 +37,7 @@ pub fn packaged() -> bool {
     }
 }
 
-fn path_is_packaged(path: &Path) -> bool {
+pub(crate) fn path_is_packaged(path: &Path) -> bool {
     let text = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
     text.contains("\\windowsapps\\")
 }

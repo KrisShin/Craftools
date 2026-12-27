@@ -196,6 +196,8 @@ pub enum PackStatusView {
     NotInstalled,
     Downloading { progress: f32 },
     Installed { version: String, size_label: String },
+    /// 随 MSIX 安装包内置的只读组件包：不提供卸载/重新安装。
+    Bundled { version: String, size_label: String },
     Failed { error: String },
 }
 
@@ -4089,7 +4091,16 @@ fn tab_packs(
 ) -> f32 {
     let inner_w = w - CARD_PAD * 2.0;
     let ix = x + CARD_PAD;
-    let intro = "安装 PP-OCRv6 模型与 ONNX Runtime 后，截图文字识别自动优先使用 PP-OCRv6，未安装或加载失败时回退系统 OCR。组件包按需安装到 %LOCALAPPDATA%\\Craftools\\packs，主源为魔搭社区仓库 KrisShin/Craftools-Packs，也可用本地 zip 导入。";
+    let all_bundled = !model.packs.is_empty()
+        && model
+            .packs
+            .iter()
+            .all(|pk| matches!(pk.status, PackStatusView::Bundled { .. }));
+    let intro = if all_bundled {
+        "运行时与模型已随本安装包内置，无需联网下载；截图文字识别自动优先使用 PP-OCRv6，加载失败时回退系统 OCR。"
+    } else {
+        "安装 PP-OCRv6 模型与 ONNX Runtime 后，截图文字识别自动优先使用 PP-OCRv6，未安装或加载失败时回退系统 OCR。组件包按需安装到 %LOCALAPPDATA%\\Craftools\\packs，主源为魔搭社区仓库 KrisShin/Craftools-Packs，也可用本地 zip 导入。"
+    };
     let intro_h = wrapped_height(ui, intro, inner_w, 11.5, NORMAL);
     let mut list_h = 0.0;
     let mut heights = Vec::new();
@@ -4099,7 +4110,7 @@ fn tab_packs(
         heights.push(ph);
         list_h += ph + 8.0;
     }
-    let import_h = if model.packs.is_empty() {
+    let import_h = if model.packs.is_empty() || all_bundled {
         0.0
     } else {
         10.0 + 1.0 + 10.0 + 20.0 + 6.0 + 28.0 + 8.0 + EDITOR_H
@@ -4151,6 +4162,10 @@ fn tab_packs(
                     state.push(SettingsCommand::PackUninstall(pk.id.clone()));
                 }
             }
+            PackStatusView::Bundled { version, size_label } => {
+                let text = format!("已内置 v{version} · {size_label}");
+                ui.badge_at(px, py + 4.0, 22.0, &text, BadgeTone::Success);
+            }
             PackStatusView::Failed { error } => {
                 let msg = format!("失败: {error}");
                 let tw = ui.measure("重试", 12.5, SEMI) + 16.0 + 6.0 + 15.0 + 26.0;
@@ -4165,7 +4180,7 @@ fn tab_packs(
         }
         cy += ph + 8.0;
     }
-    if !model.packs.is_empty() {
+    if !model.packs.is_empty() && !all_bundled {
         cy += 10.0;
         hairline(ui, p, ix, cy, inner_w);
         cy += 11.0;

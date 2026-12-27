@@ -1,15 +1,29 @@
 param(
     [string]$OutDir = "Output",
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64",
+    [string]$ExePath = "",
     [switch]$SkipBuild,
     [switch]$Mirror,
-    # 微软合作伙伴中心预占的包标识。未预占前为占位值，提交商店前用参数覆盖。
+    # x64 MSIX 默认把内置组件包（ONNX Runtime + PP-OCRv6 + MI-GAN）打包进 Packs\ 目录，
+    # 运行期由应用只读加载，不再联网下载可执行 DLL。仅用于本地调试/特殊构建时可跳过。
+    [switch]$SkipRuntime,
+    # 可选：直接从已解压的组件包目录复制（例如 %LOCALAPPDATA%\Craftools\packs）；
+    # 不传时从魔搭社区下载到缓存目录并按内嵌 SHA-256 校验后解压。
+    [string]$PacksDir = "",
+    [string]$PacksCacheDir = "",
+    # 微软合作伙伴中心预占的包标识（Store ID 9PLV1LQT52HN，PFN KrisLyu.Craftools_d4vhe0bzxpxjg）；
+    # 默认值与预占一致，如未来重新预占可用参数或 CI Variables 覆盖。
     [string]$IdentityName = "KrisLyu.Craftools",
     [string]$Publisher = "CN=D44F6A28-BCAA-40EF-93B9-FBAE1E05C929",
     [string]$PublisherDisplayName = "Kris Lyu",
     [string]$DisplayName = "Craftools",
     [string]$Description = "Windows native efficiency toolkit"
 )
-# 构建 Microsoft Store（MSIX）安装包：Craftools-v<version>-win-x64.msix。
+# 构建 Microsoft Store（MSIX）安装包：Craftools-v<version>-win-<arch>.msix。
+# x64 默认读取 target\release\Craftools.exe，并把运行时组件包打进 Packs/（-SkipRuntime 可跳过）；
+# arm64 仅作 CI 尝试，需 -SkipBuild 并传入 -ExePath；因现有 ONNX Runtime 组件包仅为 x64，
+# arm64 MSIX 不内置运行时（运行时会回退系统 OCR）。
 # 说明：
 #   * 包清单声明 windows.startupTask（TaskId=CraftoolsStartup，与 craftools-core
 #     autostart.rs 的 MSIX_TASK_ID 一致），商店版开机自启只能走系统启动任务。
@@ -18,9 +32,62 @@ param(
 #   * 商店上架由商店重新签名，本脚本不打签名。
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+
+# 与 crates/craftools-packs/src/lib.rs 的 PackManager::builtin_manifest 保持一致（id/version/sha256/url）。
+$script:RuntimePacks = @(
+    @{
+        Id = "onnxruntime-cpu"; Version = "1.20.1"
+        Sha256 = "8e99cc8d1f4be7e8ae9492df370c85cf22688cc872df73edc77ef52ff57342b0"
+        Url = "https://modelscope.cn/models/KrisShin/Craftools-Packs/resolve/master/onnxruntime-cpu-1.20.1.zip"
+        Files = @("onnxruntime.dll")
+    },
+    @{
+        Id = "ppocr-mobile"; Version = "6.0.0"
+        Sha256 = "03f2b2ad1dff36eaa8656967d60ce11421d31e42cfc0f90f07bedae01051b356"
+        Url = "https://modelscope.cn/models/KrisShin/Craftools-Packs/resolve/master/ppocr-mobile-6.0.0.zip"
+        Files = @("PP-OCRv6_det_small.onnx", "PP-OCRv6_rec_small.onnx")
+    },
+    @{
+        Id = "mi-gan-inpaint"; Version = "1.0.0"
+        Sha256 = "f87e4934248e057277a4a548586de6808eaa0101e7b7e3032565b3272879dc86"
+        Url = "https://modelscope.cn/models/KrisShin/Craftools-Packs/resolve/master/mi-gan-inpaint-1.0.0.zip"
+        Files = @("migan_pipeline_v2.onnx")
+    }
+)
+
+function Resolve-PackArchive {
+    param([hashtable]$Pack, [string]$CacheDir)
+    $zipName = "$($Pack.Id)-$($Pack.Version).zip"
+    $cachePath = Join-Path $CacheDir $zipName
+    if (Test-Path -LiteralPath $cachePath) {
+        $cachedHash = (Get-FileHash -LiteralPath $cachePath -Algorithm SHA256).Hash.ToLower()
+        if ($cachedHash -eq $Pack.Sha256.ToLower()) { return $cachePath }
+        Remove-Item -LiteralPath $cachePath -Force
+    }
+    New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
+    $tmp = "$cachePath.download"
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    Write-Host "Downloading component pack $($Pack.Id) $($Pack.Version) ..."
+    $curl = if (Get-Command curl.exe -ErrorAction SilentlyContinue) { "curl.exe" } else { "curl" }
+    & $curl -sS -L --fail --connect-timeout 20 --max-time 600 --retry 2 --retry-delay 2 -o $tmp $Pack.Url
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmp)) {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+        throw "failed to download component pack $($Pack.Id): $($Pack.Url) (curl exit $LASTEXITCODE)"
+    }
+    $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLower()
+    if ($hash -ne $Pack.Sha256.ToLower()) {
+        Remove-Item -LiteralPath $tmp -Force
+        throw "SHA-256 mismatch for component pack $($Pack.Id): expected $($Pack.Sha256), got $hash"
+    }
+    Move-Item -LiteralPath $tmp -Destination $cachePath -Force
+    return $cachePath
+}
 Push-Location $root
 try {
     if (-not $SkipBuild) {
+        if ($Arch -ne "x64") {
+            throw "-SkipBuild is required for $Arch; pass a prebuilt -ExePath"
+        }
         $mirrorArgs = @()
         if ($Mirror) {
             $mirrorArgs = @(
@@ -31,8 +98,13 @@ try {
         & cargo @mirrorArgs build --release -p craftools-app
         if ($LASTEXITCODE -ne 0) { throw "release build failed ($LASTEXITCODE)" }
     }
-    $exe = Join-Path $root "target\release\Craftools.exe"
-    if (-not (Test-Path -LiteralPath $exe)) { throw "Craftools.exe not found: $exe; build first or omit -SkipBuild" }
+    if (-not $ExePath) {
+        $ExePath = Join-Path $root "target\release\Craftools.exe"
+    } elseif (-not [System.IO.Path]::IsPathRooted($ExePath)) {
+        $ExePath = Join-Path $root $ExePath
+    }
+    if (-not (Test-Path -LiteralPath $ExePath)) { throw "Craftools.exe not found: $ExePath; build first or omit -SkipBuild" }
+    $exe = [System.IO.Path]::GetFullPath($ExePath)
 
     $makeappx = $null
     $kits = @(
@@ -67,11 +139,54 @@ try {
     elseif ($parts.Count -eq 4) { $manifestVersion = $version }
     else { throw "unexpected version format: $version" }
 
-    $stage = Join-Path $root "target\msix-stage"
+    $stageName = if ($Arch -eq "x64") { "msix-stage" } else { "msix-stage-$Arch" }
+    $stage = Join-Path $root "target\$stageName"
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item $exe (Join-Path $stage "Craftools.exe") -Force
     Copy-Item (Join-Path $root "LICENSE") (Join-Path $stage "LICENSE") -Force
+
+    # MSIX 内置运行时组件包（Packs/<id>/<version>/...），运行期由 craftools-packs 以只读方式发现。
+    $bundleRuntime = ($Arch -eq "x64") -and (-not $SkipRuntime)
+    if ($Arch -ne "x64" -and -not $SkipRuntime) {
+        Write-Warning "ARM64 MSIX skips bundled runtime packs (the existing ONNX Runtime pack is x64 only)"
+    }
+    if ($SkipRuntime) {
+        Write-Host "Runtime packs: skipped (-SkipRuntime)"
+    } elseif ($bundleRuntime) {
+        $packsStage = Join-Path $stage "Packs"
+        $localPacks = $null
+        $cacheDir = $null
+        if ($PacksDir) {
+            $localPacks = if ([System.IO.Path]::IsPathRooted($PacksDir)) { $PacksDir } else { Join-Path $root $PacksDir }
+            if (-not (Test-Path -LiteralPath $localPacks)) { throw "PacksDir not found: $localPacks" }
+        } else {
+            $cacheDir = if ($PacksCacheDir) {
+                if ([System.IO.Path]::IsPathRooted($PacksCacheDir)) { $PacksCacheDir } else { Join-Path $root $PacksCacheDir }
+            } else {
+                Join-Path $root "target\packs-cache"
+            }
+        }
+        foreach ($pack in $script:RuntimePacks) {
+            $dest = Join-Path $packsStage "$($pack.Id)\$($pack.Version)"
+            if ($localPacks) {
+                $src = Join-Path $localPacks "$($pack.Id)\$($pack.Version)"
+                if (-not (Test-Path -LiteralPath $src -PathType Container)) { throw "component pack directory not found: $src" }
+                New-Item -ItemType Directory -Force -Path $dest | Out-Null
+                Copy-Item -Path (Join-Path $src "*") -Destination $dest -Recurse -Force
+            } else {
+                $archive = Resolve-PackArchive -Pack $pack -CacheDir $cacheDir
+                Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
+            }
+            foreach ($required in $pack.Files) {
+                if (-not (Test-Path -LiteralPath (Join-Path $dest $required))) {
+                    throw "component pack $($pack.Id) is missing required file: $required"
+                }
+            }
+        }
+        $packBytes = (Get-ChildItem -LiteralPath $packsStage -Recurse -File | Measure-Object -Property Length -Sum).Sum
+        Write-Host ("Bundled packs: {0} ({1:N1} MB unpacked)" -f (($script:RuntimePacks | ForEach-Object { $_.Id }) -join ", "), ($packBytes / 1MB))
+    }
 
     $assets = Join-Path $stage "Assets"
     New-Item -ItemType Directory -Path $assets -Force | Out-Null
@@ -102,7 +217,7 @@ try {
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
          IgnorableNamespaces="uap5">
   <Identity Name="$IdentityName" Publisher="$Publisher"
-            Version="$manifestVersion" ProcessorArchitecture="x64" />
+            Version="$manifestVersion" ProcessorArchitecture="$Arch" />
   <Properties>
     <DisplayName>$DisplayName</DisplayName>
     <PublisherDisplayName>$PublisherDisplayName</PublisherDisplayName>
@@ -145,14 +260,15 @@ try {
 
     $out = Join-Path $root $OutDir
     New-Item -ItemType Directory -Force -Path $out | Out-Null
-    $msixName = "Craftools-v$version-win-x64.msix"
+    $msixName = "Craftools-v$version-win-$Arch.msix"
     $msixPath = Join-Path $out $msixName
     if (Test-Path -LiteralPath $msixPath) { Remove-Item -LiteralPath $msixPath -Force }
     & $makeappx pack /d $stage /p $msixPath /o
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $msixPath)) { throw "MakeAppx failed ($LASTEXITCODE)" }
 
     $hash = (Get-FileHash -LiteralPath $msixPath -Algorithm SHA256).Hash.ToLower()
-    $sumsPath = Join-Path $out 'SHA256SUMS.txt'
+    $sumsName = if ($Arch -eq "x64") { 'SHA256SUMS.txt' } else { "SHA256SUMS-$Arch.txt" }
+    $sumsPath = Join-Path $out $sumsName
     $existing = @()
     if (Test-Path -LiteralPath $sumsPath) {
         $existing = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -notmatch [regex]::Escape($msixName) }

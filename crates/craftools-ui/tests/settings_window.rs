@@ -334,6 +334,52 @@ fn all_tabs_render_dark_and_light_with_rich_content() {
 }
 
 #[test]
+fn packs_tab_renders_bundled_packs_without_install_or_uninstall_controls() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let mut model = base_model(SettingsTab::Packs);
+        model.packs = vec![
+            PackView {
+                id: "onnxruntime-cpu".to_string(),
+                name: "ONNX Runtime (CPU)".to_string(),
+                version: "1.20.1".to_string(),
+                kind: "runtime".to_string(),
+                size_label: "11.4 MB".to_string(),
+                description: "随安装包内置的推理运行时。".to_string(),
+                status: PackStatusView::Bundled {
+                    version: "1.20.1".to_string(),
+                    size_label: "11.4 MB".to_string(),
+                },
+            },
+            PackView {
+                id: "ppocr-mobile".to_string(),
+                name: "PP-OCRv6 Mobile 模型".to_string(),
+                version: "6.0.0".to_string(),
+                kind: "ocr-model".to_string(),
+                size_label: "29.7 MB".to_string(),
+                description: "随安装包内置的 OCR 模型。".to_string(),
+                status: PackStatusView::Bundled {
+                    version: "6.0.0".to_string(),
+                    size_label: "29.7 MB".to_string(),
+                },
+            },
+        ];
+        let mut h = Harness::with_theme(model, mode);
+        h.idle();
+        let off = h.render(&FrameInput::default());
+        let rgba = off.read_rgba().expect("读取像素");
+        let mut min_l = 255u8;
+        let mut max_l = 0u8;
+        for px in rgba.as_chunks::<4>().0.iter().step_by(29) {
+            let l = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+            min_l = min_l.min(l);
+            max_l = max_l.max(l);
+        }
+        assert!(max_l.saturating_sub(min_l) > 40, "{mode:?} 内置组件页面层次不足");
+        assert!(h.take_commands().is_empty(), "仅渲染内置组件页不应产生命令");
+    }
+}
+
+#[test]
 fn clicking_navigation_items_switches_tab_and_reports_tab_changed() {
     let mut h = Harness::new(base_model(SettingsTab::Index));
     h.idle();
