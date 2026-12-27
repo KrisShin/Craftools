@@ -9,8 +9,8 @@
 //!   隐藏期间不轮询、不重绘。
 //! - 文本输入复用阶段 2 的 `TextEditor`（单行搜索、多行笔记编辑），IME 组合串在组合期间不触发
 //!   Enter/Space/Tab 等启动器快捷键；Ctrl+Enter 定位文件、Ctrl+Shift+C 复制路径与旧 egui 行为一致。
-//! - 结果行图标使用统一 `IconSlot` 登记表里的文件类型槽位，不使用系统 Shell 图标；这是与
-//!   旧启动器的已知差异（Shell 图标位图加载留待后续阶段接入）。
+//! - 结果行与应用格子优先绘制系统 Shell 图标（文件取默认打开应用图标、应用取快捷方式/自身图标），
+//!   提取失败时回退到统一 `IconSlot` 登记表里的 SVG 字形；品牌 Logo 直接绘制内嵌的多分辨率 PNG。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,7 @@ use crate::editor::{EditorOptions, TextEditor};
 use crate::gallery::draw_wallpaper_bitmap;
 use crate::gfx::Canvas;
 use crate::glass;
-use crate::icon::{IconCache, IconSlot};
+use crate::icon::{IconCache, IconSlot, ShellIconRef};
 use crate::input::{CursorKind, FrameInput, InputEvent};
 use crate::material::Material;
 use crate::palette::Palette;
@@ -157,6 +157,7 @@ pub enum RowKind {
     File,
     Note,
     Calculator,
+    App,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -179,6 +180,8 @@ pub struct LauncherRow {
     pub time: String,
     pub previewable: bool,
     pub pinned: bool,
+    /// 系统 Shell 图标来源；None 或提取失败时回退到 `glyph` 对应的 SVG 图标。
+    pub shell_icon: Option<ShellIconRef>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -307,6 +310,9 @@ fn quick_action_id(action: QuickAction) -> WidgetId {
 pub fn row_id(index: usize) -> WidgetId {
     WidgetId::new(&format!("launcher_row_{index}"))
 }
+pub fn app_tile_id(index: usize) -> WidgetId {
+    WidgetId::new(&format!("launcher_app_tile_{index}"))
+}
 fn row_action_id(index: usize, action: RowAction) -> WidgetId {
     WidgetId::new(&format!("launcher_row_{index}_{action:?}"))
 }
@@ -346,7 +352,11 @@ pub struct LauncherState {
     pub commands: Vec<LauncherCommand>,
     pub last_search_rect: Rect,
     pub last_row_rects: Vec<Rect>,
+    pub last_app_rects: Vec<Rect>,
     pub last_list_viewport: Rect,
+    /// 当前帧可见条目在 `LauncherModel::items` 中的原始下标顺序（应用格子在前，列表在后），
+    /// 键盘上下移动与点击都以该顺序为准，隐藏的超额应用不参与导航。
+    pub visible_items: Vec<usize>,
 }
 
 impl Default for LauncherState {
@@ -372,7 +382,9 @@ impl LauncherState {
             commands: Vec::new(),
             last_search_rect: Rect::default(),
             last_row_rects: Vec::new(),
+            last_app_rects: Vec::new(),
             last_list_viewport: Rect::default(),
+            visible_items: Vec::new(),
         }
     }
 
@@ -533,6 +545,30 @@ fn elide(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max
     out
 }
 
+/// 应用格子每排最大/最小列数：默认窗口宽度下 10 个，最小窗口宽度下自适应为 8 个，
+/// 固定只排一行，超出列数的应用不进入列表、需收窄关键词查看。
+pub fn app_grid_columns(body_w: f32) -> usize {
+    (((body_w + 8.0) / 80.0).floor() as usize).clamp(8, 10)
+}
+
+/// 当前帧可见条目原始下标：最多 `app_cap` 个应用进入顶部格子，其余应用不显示也不参与键盘导航；
+/// 文件、笔记等非应用条目全部保留在下方列表中。
+pub fn visible_item_order(items: &[LauncherRow], app_cap: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut shown_apps = 0usize;
+    for (i, item) in items.iter().enumerate() {
+        if item.kind == RowKind::App {
+            if shown_apps < app_cap {
+                shown_apps += 1;
+                out.push(i);
+            }
+        } else {
+            out.push(i);
+        }
+    }
+    out
+}
+
 fn row_actions_for(kind: RowKind, pinned: bool) -> Vec<(RowAction, IconSlot, bool)> {
     // (action, icon slot, danger)
     match kind {
@@ -552,7 +588,7 @@ fn row_actions_for(kind: RowKind, pinned: bool) -> Vec<(RowAction, IconSlot, boo
             (RowAction::Reveal, IconSlot::RowActionReveal, false),
             (RowAction::Copy, IconSlot::RowActionCopy, false),
         ],
-        RowKind::Other => vec![(RowAction::Open, IconSlot::RowActionOpen, false)],
+        RowKind::Other | RowKind::App => vec![(RowAction::Open, IconSlot::RowActionOpen, false)],
     }
     .into_iter()
     .map(|(a, slot, danger)| {
@@ -647,9 +683,8 @@ pub fn draw_launcher_window(
     let avail_w = (width - PAD * 2.0).max(40.0);
     let top_bar = Rect::new(PAD, 8.0, avail_w, TOP_BAR_H);
     ui.glass(top_bar, 10.0, p.material(Material::Panel));
-    let logo = Rect::new(top_bar.x + 8.0, top_bar.y + 7.0, 26.0, 26.0);
-    ui.glass(logo, 8.0, &p.glass.accent);
-    ui.icon_slot(IconSlot::BrandLogo, logo.x + logo.w * 0.5, logo.y + logo.h * 0.5);
+    let logo = Rect::new(top_bar.x + 8.0, top_bar.y + 8.0, 24.0, 24.0);
+    ui.brand_logo(logo);
     let brand = "Craftools";
     let bw = ui.measure(brand, 12.5, SEMI);
     let mut tx = logo.right() + 7.0;
@@ -865,6 +900,8 @@ pub fn draw_launcher_window(
     }
 
     let body = Rect::new(inner.x, body_y, inner.w, (inner.bottom() - body_y).max(40.0));
+    state.visible_items.clear();
+    state.last_app_rects.clear();
     if let Some(ne) = &model.note_editor {
         // 笔记内嵌编辑面板
         if state.applied_note_id != Some(ne.id) {
@@ -965,8 +1002,7 @@ pub fn draw_launcher_window(
             let center_x = body.x + body.w * 0.5;
             let mut y = body.y + 14.0;
             let tile = Rect::new(center_x - 26.0, y, 52.0, 52.0);
-            ui.glass(tile, 16.0, &p.glass.accent);
-            ui.icon_slot(IconSlot::BrandLogo, tile.x + 26.0, tile.y + 26.0);
+            ui.brand_logo(tile);
             y += 60.0;
             ui.text_row(
                 "秒搜 · 预览 · 截图 · 录屏",
@@ -1101,139 +1137,249 @@ pub fn draw_launcher_window(
             ui.text_row(hint, body.x, y, body.w, 20.0, 12.0, NORMAL, p.text_muted, TextAlign::Center);
         }
     } else {
-        // 列标题
-        let header_h = 24.0;
-        let row_w = (body.w - 6.0).max(80.0);
-        let size_right = body.x + row_w - 8.0 - 104.0 - 104.0 - 26.0 - 8.0;
-        let time_right = size_right + 104.0;
-        ui.text_row(
-            "名称 / 位置",
-            body.x + 10.0 + 26.0 + 10.0,
-            body.y,
-            (size_right - body.x - 60.0).max(40.0),
-            header_h,
-            11.0,
-            NORMAL,
-            p.text_muted,
-            TextAlign::Leading,
-        );
-        ui.text_row("大小", size_right - 80.0, body.y, 80.0, header_h, 11.0, NORMAL, p.text_muted, TextAlign::Trailing);
-        ui.text_row("修改时间", time_right - 90.0, body.y, 90.0, header_h, 11.0, NORMAL, p.text_muted, TextAlign::Trailing);
-        ui.separator(body.x, body.right(), body.y + header_h, p.text_muted);
-
-        let viewport = Rect::new(body.x, body.y + header_h + 2.0, body.w, (body.bottom() - body.y - header_h - 2.0).max(30.0));
-        state.last_list_viewport = viewport;
-        let stride = ROW_H + ROW_GAP;
-        let content_h = n_items as f32 * stride + 2.0;
-        // 键盘选中行滚动到可视区
-        if state.scroll_to_selected {
-            state.scroll_to_selected = false;
-            let max_scroll = (content_h - viewport.h).max(0.0);
-            let offset = ui.state.scroll_offset(results_scroll_id()).clamp(0.0, max_scroll);
-            let sel = state.selected.min(n_items - 1);
-            let top = sel as f32 * stride;
-            let bottom = top + ROW_H;
-            let mut new_offset = offset;
-            if top < offset {
-                new_offset = top;
-            } else if bottom > offset + viewport.h {
-                new_offset = bottom - viewport.h;
-            }
-            ui.state.set_scroll_offset(results_scroll_id(), new_offset.clamp(0.0, max_scroll));
+        // 匹配到的应用固定放在顶部一排格子里（图标在上、名称在下），其余条目走列表；
+        // 同名文件夹因此不会再排在应用前面，应用也不再以列表行重复出现。
+        let cols = app_grid_columns(body.w);
+        let app_indices: Vec<usize> = model
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.kind == RowKind::App)
+            .map(|(i, _)| i)
+            .take(cols)
+            .collect();
+        let list_indices: Vec<usize> = model
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.kind != RowKind::App)
+            .map(|(i, _)| i)
+            .collect();
+        state.visible_items = visible_item_order(&model.items, cols);
+        if !state.visible_items.is_empty() && !state.visible_items.contains(&state.selected) {
+            state.selected = state.visible_items[0];
         }
         let selected_idx = state.selected.min(n_items - 1);
-        let mut row_rects = Vec::with_capacity(n_items);
-        {
-            let state_ref = &mut *state;
-            ui.scroll_area(results_scroll_id(), viewport, content_h, |ui, content| {
-                let row_w = (content.w - 6.0).max(80.0);
-                for (i, item) in model.items.iter().enumerate() {
-                    let y = content.y + i as f32 * stride;
-                    let rect = Rect::new(content.x + 1.0, y, row_w, ROW_H);
-                    row_rects.push(rect);
-                    let it = ui.interact(row_id(i), rect, true);
-                    if it.pressed_this_frame {
-                        ui.state.focus = None;
-                    }
-                    let selected = i == selected_idx;
-                    let hovered = it.hovered;
-                    let active = selected || hovered;
-                    if active {
-                        ui.state.cursor = CursorKind::Hand;
-                        let fill = if selected {
-                            Color::lerp(p.glass.control_active.top, p.accent, 0.20)
-                        } else {
-                            Color::lerp(p.glass.control_hover.top, p.accent, 0.12)
-                        };
-                        let stroke = Color::lerp(p.glass.control_active.rim_b, p.accent, 0.45);
-                        ui.fill_rounded(rect, 10.0, fill);
-                        ui.stroke_rounded(rect, 10.0, stroke, 1.0);
-                        if selected {
-                            ui.fill_rounded(
-                                Rect::new(rect.x + 4.0, rect.y + (ROW_H - 18.0) * 0.5, 3.0, 18.0),
-                                2.0,
-                                p.accent,
-                            );
-                        }
-                    }
-                    let cy = rect.y + ROW_H * 0.5;
-                    let icon_tile = Rect::new(rect.x + 10.0, cy - 13.0, 26.0, 26.0);
-                    let tile_fill = if selected {
-                        p.glass.control_active.bottom
-                    } else if hovered {
-                        p.glass.control_hover.bottom
+        let mut list_top = body.y;
+        state.last_app_rects.clear();
+        if !app_indices.is_empty() {
+            let gap = 8.0;
+            let tile_w = ((body.w - gap * cols.saturating_sub(1) as f32) / cols as f32).max(44.0);
+            let icon_sz = (tile_w * 0.56).clamp(30.0, 42.0);
+            let tile_h = 82.0;
+            let mut app_rects = Vec::with_capacity(app_indices.len());
+            for (k, &item_idx) in app_indices.iter().enumerate() {
+                let item = &model.items[item_idx];
+                let rect = Rect::new(body.x + k as f32 * (tile_w + gap), body.y, tile_w, tile_h);
+                app_rects.push(rect);
+                let it = ui.interact(app_tile_id(item_idx), rect, true);
+                if it.pressed_this_frame {
+                    ui.state.focus = None;
+                }
+                let selected = item_idx == selected_idx;
+                let hovered = it.hovered;
+                if selected || hovered {
+                    ui.state.cursor = CursorKind::Hand;
+                    let fill = if selected {
+                        Color::lerp(p.glass.control_active.top, p.accent, 0.20)
                     } else {
-                        p.glass.control.bottom
+                        Color::lerp(p.glass.control_hover.top, p.accent, 0.12)
                     };
-                    ui.fill_rounded(icon_tile, 8.0, tile_fill);
-                    ui.icon_slot(item.glyph.icon_slot(), icon_tile.x + 13.0, cy);
+                    let stroke = Color::lerp(p.glass.control_active.rim_b, p.accent, 0.45);
+                    ui.fill_rounded(rect, 12.0, fill);
+                    ui.stroke_rounded(rect, 12.0, stroke, 1.0);
+                }
+                let cx = rect.x + tile_w * 0.5;
+                let icon_cy = rect.y + 10.0 + icon_sz * 0.5;
+                let drew = item
+                    .shell_icon
+                    .as_ref()
+                    .map(|icon| ui.shell_icon(icon, cx, icon_cy, icon_sz))
+                    .unwrap_or(false);
+                if !drew {
+                    let d = crate::icon::icon_def(item.glyph.icon_slot());
+                    ui.icon(d.icon, cx, icon_cy, icon_sz * 0.78, d.color(p));
+                }
+                let shown = elide(&ui, &item.name, 12.0, SEMI, (tile_w - 8.0).max(20.0));
+                ui.text_row(
+                    &shown,
+                    rect.x + 2.0,
+                    rect.y + 10.0 + icon_sz + 4.0,
+                    tile_w - 4.0,
+                    18.0,
+                    12.0,
+                    SEMI,
+                    p.text,
+                    TextAlign::Center,
+                );
+                if it.double_clicked {
+                    state.pending_selection = Some(item_idx);
+                    state.selected = item_idx;
+                    state.push(LauncherCommand::SelectItem(item_idx));
+                    state.push(LauncherCommand::ActivateItem(item_idx));
+                } else if it.clicked {
+                    state.selected = item_idx;
+                    state.list_mode = true;
+                    state.pending_selection = Some(item_idx);
+                    state.push(LauncherCommand::SelectItem(item_idx));
+                }
+            }
+            state.last_app_rects = app_rects;
+            list_top = body.y + tile_h + 8.0;
+        }
+        if list_indices.is_empty() {
+            state.last_row_rects.clear();
+            state.last_list_viewport = Rect::new(body.x, list_top, body.w, 0.0);
+            state.scroll_to_selected = false;
+        } else {
+            // 列标题
+            let header_h = 24.0;
+            let row_w = (body.w - 6.0).max(80.0);
+            let size_right = body.x + row_w - 8.0 - 104.0 - 104.0 - 26.0 - 8.0;
+            let time_right = size_right + 104.0;
+            ui.text_row(
+                "名称 / 位置",
+                body.x + 10.0 + 26.0 + 10.0,
+                list_top,
+                (size_right - body.x - 60.0).max(40.0),
+                header_h,
+                11.0,
+                NORMAL,
+                p.text_muted,
+                TextAlign::Leading,
+            );
+            ui.text_row("大小", size_right - 80.0, list_top, 80.0, header_h, 11.0, NORMAL, p.text_muted, TextAlign::Trailing);
+            ui.text_row("修改时间", time_right - 90.0, list_top, 90.0, header_h, 11.0, NORMAL, p.text_muted, TextAlign::Trailing);
+            ui.separator(body.x, body.right(), list_top + header_h, p.text_muted);
 
-                    let actions = row_actions_for(item.kind, item.pinned);
-                    let actions_w = actions.len() as f32 * 26.0;
-                    let actions_right = rect.right() - 8.0;
-                    let actions_left = actions_right - actions_w;
-                    let time_right = actions_left - 12.0;
-                    let size_right = time_right - 104.0;
-                    let text_x = icon_tile.right() + 10.0;
-                    let name_max = (size_right - text_x - 8.0).max(40.0);
-                    let name = elide(ui, &item.name, 13.0, SEMI, name_max);
-                    let detail = elide(ui, &item.detail, 11.0, NORMAL, name_max);
-                    ui.text_row(&name, text_x, cy - 14.0, name_max, 15.0, 13.0, SEMI, p.text, TextAlign::Leading);
-                    ui.text_row(&detail, text_x, cy + 1.0, name_max, 14.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
-                    if !item.size.is_empty() {
-                        let sw = ui.measure(&item.size, 11.0, NORMAL);
-                        ui.text_row(&item.size, size_right - sw - 2.0, cy - 8.0, sw + 4.0, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+            let viewport = Rect::new(
+                body.x,
+                list_top + header_h + 2.0,
+                body.w,
+                (body.bottom() - list_top - header_h - 2.0).max(30.0),
+            );
+            state.last_list_viewport = viewport;
+            let stride = ROW_H + ROW_GAP;
+            let content_h = list_indices.len() as f32 * stride + 2.0;
+            let selected_list_pos = list_indices.iter().position(|&i| i == selected_idx);
+            // 键盘选中行滚动到可视区（应用格子选中时不需要滚动列表）
+            if state.scroll_to_selected {
+                state.scroll_to_selected = false;
+                if let Some(sel) = selected_list_pos {
+                    let max_scroll = (content_h - viewport.h).max(0.0);
+                    let offset = ui.state.scroll_offset(results_scroll_id()).clamp(0.0, max_scroll);
+                    let top = sel as f32 * stride;
+                    let bottom = top + ROW_H;
+                    let mut new_offset = offset;
+                    if top < offset {
+                        new_offset = top;
+                    } else if bottom > offset + viewport.h {
+                        new_offset = bottom - viewport.h;
                     }
-                    if !item.time.is_empty() {
-                        let tw = ui.measure(&item.time, 11.0, NORMAL);
-                        ui.text_row(&item.time, time_right - tw - 2.0, cy - 8.0, tw + 4.0, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
-                    }
-                    if active {
-                        for (ai, (action, slot, _danger)) in actions.iter().enumerate() {
-                            let ar = Rect::new(actions_left + ai as f32 * 26.0, cy - 13.0, 26.0, 26.0);
-                            if ui.icon_button(row_action_id(i, *action), ar, *slot, true).clicked {
-                                state_ref.push(LauncherCommand::RowAction {
-                                    index: i,
-                                    action: *action,
-                                });
+                    ui.state.set_scroll_offset(results_scroll_id(), new_offset.clamp(0.0, max_scroll));
+                }
+            }
+            let mut row_rects = Vec::with_capacity(list_indices.len());
+            {
+                let state_ref = &mut *state;
+                ui.scroll_area(results_scroll_id(), viewport, content_h, |ui, content| {
+                    let row_w = (content.w - 6.0).max(80.0);
+                    for (li, &item_idx) in list_indices.iter().enumerate() {
+                        let item = &model.items[item_idx];
+                        let y = content.y + li as f32 * stride;
+                        let rect = Rect::new(content.x + 1.0, y, row_w, ROW_H);
+                        row_rects.push(rect);
+                        let it = ui.interact(row_id(item_idx), rect, true);
+                        if it.pressed_this_frame {
+                            ui.state.focus = None;
+                        }
+                        let selected = item_idx == selected_idx;
+                        let hovered = it.hovered;
+                        let active = selected || hovered;
+                        if active {
+                            ui.state.cursor = CursorKind::Hand;
+                            let fill = if selected {
+                                Color::lerp(p.glass.control_active.top, p.accent, 0.20)
+                            } else {
+                                Color::lerp(p.glass.control_hover.top, p.accent, 0.12)
+                            };
+                            let stroke = Color::lerp(p.glass.control_active.rim_b, p.accent, 0.45);
+                            ui.fill_rounded(rect, 10.0, fill);
+                            ui.stroke_rounded(rect, 10.0, stroke, 1.0);
+                            if selected {
+                                ui.fill_rounded(
+                                    Rect::new(rect.x + 4.0, rect.y + (ROW_H - 18.0) * 0.5, 3.0, 18.0),
+                                    2.0,
+                                    p.accent,
+                                );
                             }
                         }
+                        let cy = rect.y + ROW_H * 0.5;
+                        let icon_tile = Rect::new(rect.x + 10.0, cy - 13.0, 26.0, 26.0);
+                        let tile_fill = if selected {
+                            p.glass.control_active.bottom
+                        } else if hovered {
+                            p.glass.control_hover.bottom
+                        } else {
+                            p.glass.control.bottom
+                        };
+                        ui.fill_rounded(icon_tile, 8.0, tile_fill);
+                        let drew = item
+                            .shell_icon
+                            .as_ref()
+                            .map(|icon| ui.shell_icon(icon, icon_tile.x + 13.0, cy, 22.0))
+                            .unwrap_or(false);
+                        if !drew {
+                            ui.icon_slot(item.glyph.icon_slot(), icon_tile.x + 13.0, cy);
+                        }
+
+                        let actions = row_actions_for(item.kind, item.pinned);
+                        let actions_w = actions.len() as f32 * 26.0;
+                        let actions_right = rect.right() - 8.0;
+                        let actions_left = actions_right - actions_w;
+                        let time_right = actions_left - 12.0;
+                        let size_right = time_right - 104.0;
+                        let text_x = icon_tile.right() + 10.0;
+                        let name_max = (size_right - text_x - 8.0).max(40.0);
+                        let name = elide(ui, &item.name, 13.0, SEMI, name_max);
+                        let detail = elide(ui, &item.detail, 11.0, NORMAL, name_max);
+                        ui.text_row(&name, text_x, cy - 14.0, name_max, 15.0, 13.0, SEMI, p.text, TextAlign::Leading);
+                        ui.text_row(&detail, text_x, cy + 1.0, name_max, 14.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+                        if !item.size.is_empty() {
+                            let sw = ui.measure(&item.size, 11.0, NORMAL);
+                            ui.text_row(&item.size, size_right - sw - 2.0, cy - 8.0, sw + 4.0, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+                        }
+                        if !item.time.is_empty() {
+                            let tw = ui.measure(&item.time, 11.0, NORMAL);
+                            ui.text_row(&item.time, time_right - tw - 2.0, cy - 8.0, tw + 4.0, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+                        }
+                        if active {
+                            for (ai, (action, slot, _danger)) in actions.iter().enumerate() {
+                                let ar = Rect::new(actions_left + ai as f32 * 26.0, cy - 13.0, 26.0, 26.0);
+                                if ui.icon_button(row_action_id(item_idx, *action), ar, *slot, true).clicked {
+                                    state_ref.push(LauncherCommand::RowAction {
+                                        index: item_idx,
+                                        action: *action,
+                                    });
+                                }
+                            }
+                        }
+                        if it.double_clicked {
+                            state_ref.pending_selection = Some(item_idx);
+                            state_ref.selected = item_idx;
+                            state_ref.push(LauncherCommand::SelectItem(item_idx));
+                            state_ref.push(LauncherCommand::ActivateItem(item_idx));
+                        } else if it.clicked {
+                            state_ref.selected = item_idx;
+                            state_ref.list_mode = true;
+                            state_ref.pending_selection = Some(item_idx);
+                            state_ref.push(LauncherCommand::SelectItem(item_idx));
+                        }
                     }
-                    if it.double_clicked {
-                        state_ref.pending_selection = Some(i);
-                        state_ref.selected = i;
-                        state_ref.push(LauncherCommand::SelectItem(i));
-                        state_ref.push(LauncherCommand::ActivateItem(i));
-                    } else if it.clicked {
-                        state_ref.selected = i;
-                        state_ref.list_mode = true;
-                        state_ref.pending_selection = Some(i);
-                        state_ref.push(LauncherCommand::SelectItem(i));
-                    }
-                }
-            });
+                });
+            }
+            state.last_row_rects = row_rects;
         }
-        state.last_row_rects = row_rects;
     }
 
     // 5) 状态栏
@@ -1393,21 +1539,24 @@ pub fn draw_launcher_window(
     let page = 8usize;
     if down || up || pgdn || pgup {
         state.list_mode = true;
-        if down {
-            state.selected = (state.selected + 1).min(n_items - 1);
+        let vis = state.visible_items.clone();
+        if !vis.is_empty() {
+            let cur = vis.iter().position(|&i| i == state.selected).unwrap_or(0);
+            let last = vis.len() - 1;
+            let next = if down {
+                (cur + 1).min(last)
+            } else if up {
+                cur.saturating_sub(1)
+            } else if pgdn {
+                (cur + page).min(last)
+            } else {
+                cur.saturating_sub(page)
+            };
+            state.selected = vis[next];
+            state.pending_selection = Some(state.selected);
+            state.scroll_to_selected = true;
+            state.push(LauncherCommand::SelectItem(state.selected));
         }
-        if up {
-            state.selected = state.selected.saturating_sub(1);
-        }
-        if pgdn {
-            state.selected = (state.selected + page).min(n_items - 1);
-        }
-        if pgup {
-            state.selected = state.selected.saturating_sub(page);
-        }
-        state.pending_selection = Some(state.selected);
-        state.scroll_to_selected = true;
-        state.push(LauncherCommand::SelectItem(state.selected));
     }
     if tab || space {
         state.push(LauncherCommand::TogglePreview);
@@ -1509,6 +1658,15 @@ impl WindowHandler for LauncherHandler {
 
     fn cursor(&self) -> CursorKind {
         self.ui_state.cursor
+    }
+
+    fn wants_repaint(&self) -> bool {
+        self.icons.has_pending_shell_icons()
+    }
+
+    fn on_hidden(&mut self) {
+        self.icons.clear();
+        self.ui_state.clear_graphics_cache();
     }
 }
 
@@ -1635,6 +1793,7 @@ mod tests {
                     time: "2026-01-01 10:00".to_string(),
                     previewable: true,
                     pinned: false,
+                    shell_icon: None,
                 },
                 LauncherRow {
                     kind: RowKind::Note,
@@ -1645,6 +1804,7 @@ mod tests {
                     time: "2026-01-02 09:00".to_string(),
                     previewable: false,
                     pinned: false,
+                    shell_icon: None,
                 },
             ],
             selected: 0,
@@ -1678,6 +1838,51 @@ mod tests {
         );
         assert_eq!(row_actions_for(RowKind::Calculator, false).len(), 1);
         assert_eq!(row_actions_for(RowKind::Other, false).len(), 1);
+    }
+
+    fn row(kind: RowKind, name: &str) -> LauncherRow {
+        LauncherRow {
+            kind,
+            glyph: match kind {
+                RowKind::App => LauncherGlyph::App,
+                RowKind::File => LauncherGlyph::Doc,
+                _ => LauncherGlyph::Note,
+            },
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn app_grid_columns_stays_in_one_row_of_eight_to_ten() {
+        assert_eq!(app_grid_columns(816.0), 10);
+        assert_eq!(app_grid_columns(700.0), 8);
+        assert_eq!(app_grid_columns(596.0), 8);
+        assert_eq!(app_grid_columns(1200.0), 10);
+    }
+
+    #[test]
+    fn visible_order_shows_capped_apps_then_keeps_all_non_app_items() {
+        let items = vec![
+            row(RowKind::App, "微信"),
+            row(RowKind::File, "Weixin"),
+            row(RowKind::App, "A2"),
+            row(RowKind::App, "A3"),
+            row(RowKind::File, "weixin-auth"),
+        ];
+        let order = visible_item_order(&items, 2);
+        assert_eq!(order, vec![0, 1, 2, 4], "超出单排上限的应用隐藏，文件全部保留");
+        assert_eq!(items[order[0]].name, "微信");
+        assert_eq!(items[order[1]].name, "Weixin");
+    }
+
+    #[test]
+    fn app_row_actions_keep_open_only() {
+        let actions: Vec<RowAction> = row_actions_for(RowKind::App, false)
+            .into_iter()
+            .map(|(a, _, _)| a)
+            .collect();
+        assert_eq!(actions, vec![RowAction::Open]);
     }
 
     #[test]

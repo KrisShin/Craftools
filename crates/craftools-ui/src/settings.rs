@@ -3193,9 +3193,7 @@ fn tab_about(
     card_header(ui, p, SettingsTab::About.icon_slot(), "关于", ix, cy);
     cy += 28.0 + 8.0;
     let logo = Rect::new(ix, cy, 40.0, 40.0);
-    ui.glass(logo, 11.0, &p.glass.accent);
-    let bd = crate::icon::icon_def(IconSlot::BrandLogo);
-    ui.icon(bd.icon, logo.x + 20.0, logo.y + 20.0, bd.draw_size(), p.accent_text);
+    ui.brand_logo(logo);
     let tx = logo.right() + 10.0;
     let tw = (ix + iw - tx).max(60.0);
     ui.text_row(&format!("Craftools v{}", model.version), tx, cy - 1.0, tw, 20.0, 15.0, SEMI, p.text, TextAlign::Leading);
@@ -3351,8 +3349,18 @@ impl WindowHandler for SettingsHandler {
         self.ui_state.ime_caret
     }
 
+    fn wants_repaint(&self) -> bool {
+        self.icons.has_pending_shell_icons()
+    }
+
     fn cursor(&self) -> CursorKind {
         self.ui_state.cursor
+    }
+
+    fn on_hidden(&mut self) {
+        self.icons.clear();
+        self.ui_state.clear_graphics_cache();
+        self.state.release_graphics();
     }
 }
 

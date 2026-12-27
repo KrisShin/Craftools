@@ -23,7 +23,7 @@ use crate::color::Color;
 use crate::draw;
 use crate::gfx::Canvas;
 use crate::glass;
-use crate::icon::{icon_def, IconCache, IconSlot};
+use crate::icon::{icon_def, IconCache, IconSlot, ShellIconRef};
 use crate::input::{CursorKind, FrameInput, InputEvent, PointerButton};
 use crate::material::{Material, MaterialSpec};
 use crate::palette::Palette;
@@ -222,6 +222,7 @@ impl<'a, 'b> Ui<'a, 'b> {
         state.ime_caret = None;
         state.press_occurred = input.left_pressed();
         state.press_handled = false;
+        icons.poll_shell_icons(canvas.rt);
         Self { canvas, palette, icons, input, state, scroll_offset: [0.0, 0.0], clip_screen: None }
     }
 
@@ -464,6 +465,21 @@ impl<'a, 'b> Ui<'a, 'b> {
         let d = icon_def(slot);
         let color = d.color(self.palette);
         self.icon(d.icon, cx, cy, d.draw_size(), color);
+    }
+
+    /// 绘制真实品牌 Logo（多分辨率 PNG 帧），按物理像素选最近帧避免缩放发糊。
+    pub fn brand_logo(&mut self, rect: Rect) {
+        let rt = self.canvas.rt;
+        let dpi = self.canvas.dpi;
+        let size = rect.w.min(rect.h);
+        self.icons.draw_brand_logo(rt, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, size, dpi);
+    }
+
+    /// 绘制系统 Shell 图标（真实应用/文件关联图标）；提取失败返回 false，由调用方回退 SVG 字形。
+    pub fn shell_icon(&mut self, icon: &ShellIconRef, cx: f32, cy: f32, size: f32) -> bool {
+        let rt = self.canvas.rt;
+        let dpi = self.canvas.dpi;
+        self.icons.draw_shell_icon(rt, icon, cx, cy, size, dpi)
     }
 
     // ---------- 滚动区域 ----------

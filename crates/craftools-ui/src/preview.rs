@@ -348,6 +348,16 @@ impl WindowHandler for PreviewHandler {
     fn should_close(&self) -> bool {
         self.bridge.is_shutdown()
     }
+
+    fn wants_repaint(&self) -> bool {
+        self.icons.has_pending_shell_icons()
+    }
+
+    fn on_hidden(&mut self) {
+        self.icons.clear();
+        self.ui_state.clear_graphics_cache();
+        self.state.release_graphics();
+    }
 }
 
 /// 运行原生预览窗口线程循环，直到桥被关闭。

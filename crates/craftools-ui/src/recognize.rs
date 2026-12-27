@@ -573,6 +573,15 @@ impl WindowHandler for RecognizeHandler {
     fn should_close(&self) -> bool {
         self.state.close_requested
     }
+
+    fn wants_repaint(&self) -> bool {
+        self.icons.has_pending_shell_icons()
+    }
+
+    fn on_hidden(&mut self) {
+        self.icons.clear();
+        self.ui_state.clear_graphics_cache();
+    }
 }
 
 /// 在当前线程创建并运行识别结果窗口，直到窗口关闭或 `close` 被置为 true。

@@ -124,6 +124,7 @@ fn base_model() -> LauncherModel {
                 time: "2026-01-01 10:00".to_string(),
                 previewable: true,
                 pinned: false,
+                shell_icon: None,
             },
             LauncherRow {
                 kind: RowKind::Note,
@@ -134,6 +135,7 @@ fn base_model() -> LauncherModel {
                 time: "2026-01-02 09:00".to_string(),
                 previewable: false,
                 pinned: false,
+                shell_icon: None,
             },
             LauncherRow {
                 kind: RowKind::Calculator,
@@ -144,6 +146,7 @@ fn base_model() -> LauncherModel {
                 time: String::new(),
                 previewable: false,
                 pinned: false,
+                shell_icon: None,
             },
         ],
         selected: 0,
@@ -374,6 +377,7 @@ fn long_result_list_scrolls_with_wheel_and_keeps_row_hit_test_aligned() {
             time: "2026-01-01 00:00".to_string(),
             previewable: true,
             pinned: false,
+            shell_icon: None,
         })
         .collect();
     model.pinned_notes.clear();
@@ -428,4 +432,134 @@ fn space_in_list_mode_toggles_preview_without_inserting_space_into_search() {
     ]);
     assert_eq!(h.state.editor.text(), "report");
     assert_eq!(h.take_commands(), vec![LauncherCommand::TogglePreview]);
+}
+
+#[test]
+fn matched_apps_render_in_top_tile_row_and_files_stay_in_list_below() {
+    let mut model = base_model();
+    model.query = "weixin".to_string();
+    model.items = vec![
+        LauncherRow {
+            kind: RowKind::App,
+            glyph: LauncherGlyph::App,
+            name: "微信".to_string(),
+            detail: "应用 · 微信".to_string(),
+            shell_icon: None,
+            ..Default::default()
+        },
+        LauncherRow {
+            kind: RowKind::File,
+            glyph: LauncherGlyph::Folder,
+            name: "Weixin".to_string(),
+            detail: r"C:\Program Files\Tencent".to_string(),
+            shell_icon: None,
+            ..Default::default()
+        },
+    ];
+    model.pinned_notes.clear();
+    model.status = None;
+    let mut h = Harness::new(model);
+    h.idle();
+    assert_eq!(h.state.last_app_rects.len(), 1, "应用应显示为顶部格子");
+    assert_eq!(h.state.last_row_rects.len(), 1, "应用不再以列表行重复显示");
+    assert_eq!(h.state.visible_items, vec![0, 1]);
+    let tile = h.state.last_app_rects[0];
+    let row = h.state.last_row_rects[0];
+    assert!(tile.bottom() <= row.y, "应用格子区域应位于文件列表上方: {tile:?} vs {row:?}");
+    assert!(h.state.last_list_viewport.y >= row.y, "列表视口应在格子区域下方");
+
+    // 初始选中第一个应用；向下键切换到下方文件夹，向上键回到应用。
+    h.keys(vec![key_down(0x28, false, false)]);
+    assert_eq!(h.state.selected, 1);
+    assert_eq!(h.take_commands(), vec![LauncherCommand::SelectItem(1)]);
+    h.keys(vec![key_down(0x26, false, false)]);
+    assert_eq!(h.state.selected, 0);
+    assert_eq!(h.take_commands(), vec![LauncherCommand::SelectItem(0)]);
+
+    // 点击应用格子只选中并发送原始条目下标（0）。
+    h.click(tile.x + tile.w * 0.5, tile.y + tile.h * 0.5);
+    assert_eq!(h.state.selected, 0);
+    assert_eq!(h.take_commands(), vec![LauncherCommand::SelectItem(0)]);
+}
+
+#[test]
+fn app_tile_row_shows_at_most_one_row_of_ten_icons() {
+    let mut model = base_model();
+    model.query = "app".to_string();
+    model.items = (0..14)
+        .map(|i| LauncherRow {
+            kind: RowKind::App,
+            glyph: LauncherGlyph::App,
+            name: format!("App{i}"),
+            shell_icon: None,
+            ..Default::default()
+        })
+        .collect();
+    model.pinned_notes.clear();
+    model.status = None;
+    let mut h = Harness::new(model);
+    h.idle();
+    assert_eq!(h.state.last_app_rects.len(), 10, "默认宽度只排一排 10 个应用");
+    assert!(h.state.last_row_rects.is_empty());
+    assert_eq!(h.state.visible_items.len(), 10, "超额应用不进入列表与键盘导航");
+    let first = h.state.last_app_rects[0];
+    let last = h.state.last_app_rects[9];
+    assert!(last.right() <= W, "第 10 个格子不应超出窗口");
+    assert!(last.y == first.y, "所有应用格子必须在同一行");
+}
+
+#[test]
+fn shell_icon_loading_is_deferred_to_background_and_consumed_next_frames() {
+    let dir = std::env::temp_dir().join(format!(
+        "craftools-async-shell-icon-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("weixin-probe.html");
+    std::fs::write(&file, b"<html></html>").unwrap();
+
+    let mut model = base_model();
+    model.query = "weixin".to_string();
+    model.items = vec![LauncherRow {
+        kind: RowKind::File,
+        glyph: LauncherGlyph::Doc,
+        name: "微信".to_string(),
+        detail: file.display().to_string(),
+        size: "1 KB".to_string(),
+        time: "2026-01-01 10:00".to_string(),
+        previewable: false,
+        pinned: false,
+        shell_icon: Some(craftools_ui::ShellIconRef {
+            path: file.display().to_string(),
+            is_dir: false,
+            is_app: false,
+        }),
+    }];
+    model.pinned_notes.clear();
+    model.status = None;
+
+    let mut h = Harness::new(model);
+    let started = std::time::Instant::now();
+    h.idle();
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(900),
+        "首帧不应同步等待 Shell 图标提取，实际耗时 {:?}",
+        started.elapsed()
+    );
+    assert!(
+        h.icons.has_pending_shell_icons(),
+        "首帧应把 Shell 图标请求投递到后台线程并先显示 SVG 回退图标"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.icons.has_pending_shell_icons() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.idle();
+    }
+    assert!(
+        !h.icons.has_pending_shell_icons(),
+        "后台提取完成后应在后续帧被上传消费，而不是长期挂起"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

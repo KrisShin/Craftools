@@ -291,6 +291,19 @@ impl CraftoolsApp {
             .iter()
             .map(|item| {
                 let (kind, glyph) = launcher_row_kind_glyph(item);
+                let shell_icon = match item.kind {
+                    launcher::ItemKind::File => Some(craftools_ui::ShellIconRef {
+                        path: item.path.to_string_lossy().into_owned(),
+                        is_dir: item.is_dir,
+                        is_app: false,
+                    }),
+                    launcher::ItemKind::App => Some(craftools_ui::ShellIconRef {
+                        path: item.path.to_string_lossy().into_owned(),
+                        is_dir: false,
+                        is_app: true,
+                    }),
+                    _ => None,
+                };
                 craftools_ui::LauncherRow {
                     kind,
                     glyph,
@@ -300,6 +313,7 @@ impl CraftoolsApp {
                     time: item.time_label(),
                     previewable: item.previewable,
                     pinned: item.pinned,
+                    shell_icon,
                 }
             })
             .collect();
@@ -2182,7 +2196,7 @@ fn launcher_row_kind_glyph(
             };
             (K::File, glyph)
         }
-        launcher::ItemKind::App => (K::Other, G::App),
+        launcher::ItemKind::App => (K::App, G::App),
         launcher::ItemKind::Command => (K::Other, G::Command),
         launcher::ItemKind::Bookmark => (K::Other, G::Bookmark),
         launcher::ItemKind::Calculator => (K::Calculator, G::Calculator),

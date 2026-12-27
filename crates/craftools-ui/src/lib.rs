@@ -38,6 +38,7 @@ pub mod palette;
 pub mod preview;
 pub mod recognize;
 pub mod settings;
+pub mod shell_icon;
 pub mod snapshot;
 pub mod theme_sync;
 pub mod tokens;
@@ -48,7 +49,7 @@ pub mod window;
 pub use color::Color;
 pub use editor::{EditorOptions, TextEditor};
 pub use gfx::{Canvas, GfxDevice, Offscreen};
-pub use icon::{IconCache, IconSlot};
+pub use icon::{IconCache, IconSlot, ShellIconRef};
 pub use image::{BgraImage, ImageCache, ImageUv};
 pub use input::{CursorKind, FrameInput, InputEvent, Modifiers, PointerButton};
 pub use launcher::{

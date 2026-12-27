@@ -90,6 +90,7 @@ fn sample_model(empty: bool) -> LauncherModel {
                 time: "2026-01-01 10:00".to_string(),
                 previewable: true,
                 pinned: false,
+                shell_icon: None,
             },
             LauncherRow {
                 kind: RowKind::File,
@@ -100,6 +101,7 @@ fn sample_model(empty: bool) -> LauncherModel {
                 time: "2026-01-02 09:30".to_string(),
                 previewable: true,
                 pinned: false,
+                shell_icon: None,
             },
             LauncherRow {
                 kind: RowKind::Note,
@@ -110,9 +112,10 @@ fn sample_model(empty: bool) -> LauncherModel {
                 time: "2026-01-02 09:00".to_string(),
                 previewable: false,
                 pinned: false,
+                shell_icon: None,
             },
             LauncherRow {
-                kind: RowKind::Other,
+                kind: RowKind::App,
                 glyph: LauncherGlyph::App,
                 name: "记事本".to_string(),
                 detail: "开始菜单应用".to_string(),
@@ -120,6 +123,7 @@ fn sample_model(empty: bool) -> LauncherModel {
                 time: String::new(),
                 previewable: false,
                 pinned: false,
+                shell_icon: None,
             },
             LauncherRow {
                 kind: RowKind::Calculator,
@@ -130,6 +134,7 @@ fn sample_model(empty: bool) -> LauncherModel {
                 time: String::new(),
                 previewable: false,
                 pinned: false,
+                shell_icon: None,
             },
         ]
     };

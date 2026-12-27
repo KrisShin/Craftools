@@ -9,7 +9,8 @@
 //! - 样式语义（`IconTone`）只描述用调色板里的哪一种前景色，具体色值仍由主题调色板决定，
 //!   深色/浅色与液态/毛玻璃主题切换时无需改动调用点。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 
 use craftools_icons::Icon;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -22,9 +23,60 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::color::Color;
 use crate::palette::Palette;
+use crate::shell_icon;
 
 /// 与 egui 图标一致的 SVG 描边宽度（24×24 viewBox）。
 pub const ICON_STROKE_WIDTH: f32 = 2.8;
+
+/// 内嵌的品牌图标多分辨率帧（含 TopUtils 角标，来自 assets/icons/craftools-*.png）。
+const BRAND_FRAMES: &[(u32, &[u8])] = &[
+    (16, include_bytes!("../../../assets/icons/craftools-16.png")),
+    (20, include_bytes!("../../../assets/icons/craftools-20.png")),
+    (24, include_bytes!("../../../assets/icons/craftools-24.png")),
+    (32, include_bytes!("../../../assets/icons/craftools-32.png")),
+    (40, include_bytes!("../../../assets/icons/craftools-40.png")),
+    (48, include_bytes!("../../../assets/icons/craftools-48.png")),
+    (64, include_bytes!("../../../assets/icons/craftools-64.png")),
+    (128, include_bytes!("../../../assets/icons/craftools-128.png")),
+    (256, include_bytes!("../../../assets/icons/craftools-256.png")),
+];
+
+/// 选择与目标物理像素最接近的图标帧，避免把小尺寸 logo 从 64/512 高分辨率硬缩放而发糊。
+pub fn pick_brand_frame_px(target_px: f32) -> u32 {
+    let target = target_px.max(1.0);
+    BRAND_FRAMES
+        .iter()
+        .min_by_key(|(px, _)| ((*px as f32 - target).abs() * 1000.0) as u32)
+        .map(|(px, _)| *px)
+        .unwrap_or(64)
+}
+
+/// Shell 图标缓存上限：每个 48×48 位图约 9 KB，限制条目数避免长时间搜索大量
+/// exe/lnk 文件后纹理与系统图标句柄无限增长。
+const SHELL_ICON_CACHE_MAX: usize = 256;
+/// 内置 SVG 图标位图缓存上限；控件悬停/选中颜色带 alpha 过渡时避免 Key 数量无限增长。
+const ICON_BITMAP_CACHE_MAX: usize = 512;
+
+/// 结果行/应用格子使用的系统 Shell 图标引用（文件取默认打开应用图标，应用取真实图标）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShellIconRef {
+    pub path: String,
+    pub is_dir: bool,
+    pub is_app: bool,
+}
+
+/// 标记一次最近使用并返回因超出上限被淘汰的最久未用键。
+fn lru_touch<K: Eq + Clone>(order: &mut VecDeque<K>, key: K, cap: usize) -> Option<K> {
+    if let Some(pos) = order.iter().position(|k| *k == key) {
+        order.remove(pos);
+    }
+    order.push_back(key);
+    if order.len() > cap {
+        order.pop_front()
+    } else {
+        None
+    }
+}
 
 /// 图标语义着色：引用调色板字段，不直接写死颜色。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -344,6 +396,12 @@ struct Key {
 #[derive(Default)]
 pub struct IconCache {
     bitmaps: HashMap<Key, ID2D1Bitmap>,
+    bitmap_order: VecDeque<Key>,
+    brand: HashMap<u32, ID2D1Bitmap>,
+    shell: HashMap<String, Option<ID2D1Bitmap>>,
+    shell_order: VecDeque<String>,
+    /// 已投递后台线程但尚未上传为 D2D 位图的 Shell 图标键。
+    shell_pending: HashSet<String>,
 }
 
 impl IconCache {
@@ -361,6 +419,64 @@ impl IconCache {
 
     pub fn clear(&mut self) {
         self.bitmaps.clear();
+        self.bitmap_order.clear();
+        self.brand.clear();
+        self.shell.clear();
+        self.shell_order.clear();
+        self.shell_pending.clear();
+    }
+
+    /// 是否仍有 Shell 图标在后台提取，窗口循环据此在等待期间请求重绘。
+    pub fn has_pending_shell_icons(&self) -> bool {
+        !self.shell_pending.is_empty()
+    }
+
+    /// 收集后台线程已完成的 Shell 图标并上传为 D2D 位图；每帧开始时调用，
+    /// 避免上一轮查询遗留的异步结果在模型切换后再也没有绘制调用去消费。
+    pub fn poll_shell_icons(&mut self, rt: &ID2D1RenderTarget) {
+        if self.shell_pending.is_empty() {
+            return;
+        }
+        let pending: Vec<String> = self.shell_pending.iter().cloned().collect();
+        for key in pending {
+            let Some(result) = shell_icon::completed_shell_icon(&key) else {
+                continue;
+            };
+            self.insert_shell_bitmap(rt, key.clone(), result);
+            self.shell_pending.remove(&key);
+        }
+    }
+
+    fn insert_shell_bitmap(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        key: String,
+        img: Option<shell_icon::ShellIcon>,
+    ) {
+        let bitmap = img.and_then(|img| {
+            let bgra = rgba_to_premul_bgra(&img.rgba);
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            unsafe {
+                rt.CreateBitmap(
+                    D2D_SIZE_U { width: img.width, height: img.height },
+                    Some(bgra.as_ptr() as *const core::ffi::c_void),
+                    img.width * 4,
+                    &props,
+                )
+            }
+            .ok()
+        });
+        if let Some(evicted) = lru_touch(&mut self.shell_order, key.clone(), SHELL_ICON_CACHE_MAX) {
+            self.shell.remove(&evicted);
+        }
+        self.shell.insert(key, bitmap);
     }
 
     /// 按物理像素尺寸光栅化并缓存图标位图；`color` 为预乘颜色，图标自身 alpha 再乘以颜色 alpha。
@@ -411,6 +527,9 @@ impl IconCache {
             )
         }
         .ok()?;
+        if let Some(evicted) = lru_touch(&mut self.bitmap_order, key, ICON_BITMAP_CACHE_MAX) {
+            self.bitmaps.remove(&evicted);
+        }
         self.bitmaps.insert(key, bitmap.clone());
         Some(bitmap)
     }
@@ -455,6 +574,105 @@ impl IconCache {
         self.draw(rt, icon, cx - size * 0.5, cy - size * 0.5, size, color, dpi);
     }
 
+    fn brand_bitmap_for(&mut self, rt: &ID2D1RenderTarget, frame_px: u32) -> Option<ID2D1Bitmap> {
+        if let Some(b) = self.brand.get(&frame_px) {
+            return Some(b.clone());
+        }
+        let bytes = BRAND_FRAMES.iter().find(|(px, _)| *px == frame_px)?.1;
+        let (w, h, rgba) = shell_icon::decode_png_rgba(bytes)?;
+        let bgra = rgba_to_premul_bgra(&rgba);
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let bitmap = unsafe {
+            rt.CreateBitmap(
+                D2D_SIZE_U { width: w, height: h },
+                Some(bgra.as_ptr() as *const core::ffi::c_void),
+                w * 4,
+                &props,
+            )
+        }
+        .ok()?;
+        self.brand.insert(frame_px, bitmap.clone());
+        Some(bitmap)
+    }
+
+    /// 绘制真实品牌 Logo（assets/icons/craftools-*.png，含 TopUtils 角标），按物理像素选帧。
+    pub fn draw_brand_logo(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        dpi: f32,
+    ) -> bool {
+        if size <= 0.0 {
+            return false;
+        }
+        let target_px = (size * dpi).round().max(1.0) as u32;
+        let frame_px = pick_brand_frame_px(target_px as f32);
+        let Some(bitmap) = self.brand_bitmap_for(rt, frame_px) else {
+            return false;
+        };
+        let half = size * 0.5;
+        let dst = D2D_RECT_F { left: cx - half, top: cy - half, right: cx + half, bottom: cy + half };
+        unsafe {
+            rt.DrawBitmap(&bitmap, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+        true
+    }
+
+    fn shell_bitmap_for(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        icon: &ShellIconRef,
+    ) -> Option<ID2D1Bitmap> {
+        let key = shell_icon::icon_key(Path::new(&icon.path), icon.is_dir, icon.is_app);
+        if self.shell.contains_key(&key) {
+            let _ = lru_touch(&mut self.shell_order, key.clone(), SHELL_ICON_CACHE_MAX);
+            return self.shell.get(&key).and_then(|b| b.clone());
+        }
+        // 不在 UI 线程同步调用 Shell：先投递到后台工作线程并回退 SVG，等结果就绪后下一帧再上传。
+        if self.shell_pending.insert(key.clone()) {
+            shell_icon::request_shell_icon(&key, Path::new(&icon.path), icon.is_dir, icon.is_app);
+        }
+        self.poll_shell_icons(rt);
+        if self.shell.contains_key(&key) {
+            let _ = lru_touch(&mut self.shell_order, key.clone(), SHELL_ICON_CACHE_MAX);
+        }
+        self.shell.get(&key).and_then(|b| b.clone())
+    }
+
+    /// 绘制系统 Shell 图标；提取失败返回 false，调用方据此回退到内置 SVG 图标。
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_shell_icon(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        icon: &ShellIconRef,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        _dpi: f32,
+    ) -> bool {
+        if size <= 0.0 {
+            return false;
+        }
+        let Some(bitmap) = self.shell_bitmap_for(rt, icon) else {
+            return false;
+        };
+        let half = size * 0.5;
+        let dst = D2D_RECT_F { left: cx - half, top: cy - half, right: cx + half, bottom: cy + half };
+        unsafe {
+            rt.DrawBitmap(&bitmap, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+        true
+    }
+
     /// 按统一图标定义绘制：尺寸、缩放与颜色全部取自 `icon_def(slot)`，调用处只给锚点。
     pub fn draw_slot(
         &mut self,
@@ -470,6 +688,19 @@ impl IconCache {
         let color = d.color(p);
         self.draw_centered(rt, d.icon, cx, cy, size, color, dpi);
     }
+}
+
+/// 直通 RGBA 转 D2D 预乘 BGRA（透明像素 RGB 清零，避免边缘发黑/发白）。
+fn rgba_to_premul_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for p in rgba.chunks_exact(4) {
+        let a = p[3] as u32;
+        let b = (p[2] as u32 * a + 127) / 255;
+        let g = (p[1] as u32 * a + 127) / 255;
+        let r = (p[0] as u32 * a + 127) / 255;
+        out.extend_from_slice(&[b as u8, g as u8, r as u8, p[3]]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -534,6 +765,39 @@ mod tests {
         assert_eq!(icon_def(IconSlot::RowImage).color(&light), light.icon_image);
         assert_eq!(icon_def(IconSlot::RowVideo).color(&dark), dark.icon_video);
         assert_eq!(icon_def(IconSlot::ToastCheck).color(&light), light.success);
+    }
+
+    #[test]
+    fn brand_logo_frames_decode_and_match_their_declared_sizes() {
+        for &(px, bytes) in BRAND_FRAMES {
+            let (w, h, rgba) = shell_icon::decode_png_rgba(bytes)
+                .unwrap_or_else(|| panic!("brand frame {px} should decode"));
+            assert_eq!((w, h), (px, px));
+            assert_eq!(rgba.len(), (px * px * 4) as usize);
+            assert!(rgba.chunks_exact(4).any(|p| p[3] > 0), "brand frame {px} is blank");
+        }
+        assert_eq!(pick_brand_frame_px(17.0), 16);
+        assert_eq!(pick_brand_frame_px(21.0), 20);
+        assert_eq!(pick_brand_frame_px(26.0), 24);
+        assert_eq!(pick_brand_frame_px(40.0), 40);
+        assert_eq!(pick_brand_frame_px(60.0), 64);
+    }
+
+    #[test]
+    fn shell_icon_cache_evicts_least_recently_used_entries_beyond_cap() {
+        let mut order = VecDeque::new();
+        assert_eq!(lru_touch(&mut order, "a".to_string(), 2), None);
+        assert_eq!(lru_touch(&mut order, "b".to_string(), 2), None);
+        assert_eq!(lru_touch(&mut order, "a".to_string(), 2), None);
+        assert_eq!(lru_touch(&mut order, "c".to_string(), 2), Some("b".to_string()));
+        assert_eq!(order.len(), 2);
+    }
+
+    #[test]
+    fn rgba_to_premul_bgra_premultiplies_channels_and_swaps_order() {
+        let out = rgba_to_premul_bgra(&[200, 100, 50, 128, 10, 20, 30, 0]);
+        assert_eq!(&out[0..4], &[25, 50, 100, 128]);
+        assert_eq!(&out[4..8], &[0, 0, 0, 0]);
     }
 
     #[test]

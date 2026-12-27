@@ -52,6 +52,7 @@ fn mock_row(
         time: time.to_string(),
         previewable: true,
         pinned: false,
+        shell_icon: None,
     }
 }
 

@@ -1,5 +1,6 @@
 //! 启动器数据模型与查询：文件、应用、内置命令、书签与全文内容检索。
 
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -7,13 +8,14 @@ use craftools_core::Bookmark;
 use crate::notes::{self, Note};
 use craftools_icons::Icon;
 use craftools_index::{SearchEngine, SearchResult};
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHCreateItemInKnownFolder,
-    KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW, SHCreateItemInKnownFolder,
+    ShellLink, KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SLGP_RAWPATH,
 };
 
 use crate::util;
@@ -540,16 +542,77 @@ fn collect_apps(dir: &Path, group: Option<&str>, out: &mut Vec<AppEntry>, depth:
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if !name.is_empty() {
+                    let keywords = shortcut_search_keywords(&path);
                     out.push(AppEntry {
                         name,
                         path,
                         group: group.unwrap_or("开始菜单").to_string(),
-                        keywords: String::new(),
+                        keywords,
                     });
                 }
             }
         }
     }
+}
+
+/// 解析 .lnk 快捷方式指向的目标路径；只处理扩展名为 lnk 的普通文件。
+fn resolve_lnk_target(path: &Path) -> Option<PathBuf> {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    {
+        return None;
+    }
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = init.is_ok();
+        let result = (|| -> Option<PathBuf> {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let file: IPersistFile = link.cast().ok()?;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+            let mut buf = vec![0u16; 1024];
+            link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            if len == 0 {
+                return None;
+            }
+            Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+/// 从快捷方式目标路径提取搜索别名：目标文件名与父目录名（如微信 -> Weixin.exe 所在
+/// 的 Weixin 目录），让中文显示名的应用也能用英文/拼音目录名搜到。
+fn target_search_keywords(target: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for value in [
+        target.file_stem(),
+        target.parent().and_then(|p| p.file_name()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|s| s.to_str())
+    {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+            continue;
+        }
+        parts.push(trimmed.to_string());
+    }
+    parts.join(" ")
+}
+
+fn shortcut_search_keywords(path: &Path) -> String {
+    resolve_lnk_target(path)
+        .map(|target| target_search_keywords(&target))
+        .unwrap_or_default()
 }
 
 const TEXT_EXT_QUERY: &str = "ext:txt|md|rs|py|js|ts|tsx|jsx|json|toml|yaml|yml|html|css|cpp|c|h|hpp|cs|java|go|sh|ps1|bat|sql|csv|log|ini|cfg";
@@ -861,8 +924,8 @@ pub fn query_items(
             3
         };
         let kind_order = match it.kind {
-            ItemKind::Command => 0,
-            ItemKind::App => 1,
+            ItemKind::App => 0,
+            ItemKind::Command => 1,
             ItemKind::Bookmark => 2,
             ItemKind::Note => 3,
             ItemKind::Calculator => 0,
@@ -935,6 +998,38 @@ mod tests {
         let only_apps = query_items("claude", Category::Apps, None, &apps, &[], &[], 50);
         assert_eq!(only_apps.len(), 1);
         assert_eq!(only_apps[0].name, "Claude Desktop");
+    }
+
+    #[test]
+    fn shortcut_target_folder_and_stem_contribute_ascii_keywords() {
+        let target = Path::new(r"C:\Program Files\Tencent\Weixin\Weixin.exe");
+        let keywords = target_search_keywords(target);
+        assert!(keywords.to_ascii_lowercase().contains("weixin"));
+        let apps = vec![AppEntry {
+            name: "微信".into(),
+            path: PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\微信\微信.lnk"),
+            group: "微信".into(),
+            keywords,
+        }];
+        let items = query_items("weixin", Category::All, None, &apps, &[], &[], 50);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, ItemKind::App);
+        assert_eq!(items[0].name, "微信");
+    }
+
+    #[test]
+    fn real_start_menu_wechat_shortcut_resolves_weixin_keyword_when_present() {
+        let shortcut = PathBuf::from(
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\微信\微信.lnk",
+        );
+        if !shortcut.is_file() {
+            return;
+        }
+        let keywords = shortcut_search_keywords(&shortcut);
+        assert!(
+            keywords.to_ascii_lowercase().contains("weixin"),
+            "微信快捷方式目标应提供 weixin 搜索别名，实际: {keywords:?}"
+        );
     }
 
     #[test]

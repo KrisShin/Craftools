@@ -139,8 +139,7 @@ pub fn draw_widget_gallery(
 
     // 标题区
     let logo = Rect::new(16.0, 14.0, 36.0, 36.0);
-    ui.glass(logo, 10.0, &p.glass.accent);
-    ui.icon_slot(IconSlot::BrandLogo, logo.x + 18.0, logo.y + 18.0);
+    ui.brand_logo(logo);
     ui.text_row("控件工具箱", 62.0, 12.0, 260.0, 26.0, 16.0, SEMI, p.text, TextAlign::Leading);
     ui.text_row(
         "阶段 2 · 按钮 / 开关 / 滑块 / 编辑器 / 滚动区域 / 词块流式布局",

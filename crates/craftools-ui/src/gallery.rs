@@ -161,6 +161,10 @@ impl G<'_> {
         icons.draw_slot(self.rt, slot, cx, cy, p, self.dpi);
     }
 
+    unsafe fn brand_logo(&self, icons: &mut IconCache, cx: f32, cy: f32, size: f32) {
+        icons.draw_brand_logo(self.rt, cx, cy, size, self.dpi);
+    }
+
     /// 胶囊徽章，返回占用宽度（高 22）。
     #[allow(clippy::too_many_arguments)]
     unsafe fn badge(&self, text: &str, x: f32, y: f32, fg: Color, bg: Color) -> f32 {
@@ -333,8 +337,7 @@ pub fn draw_style_gallery(canvas: &mut Canvas<'_>, p: &Palette, icons: &mut Icon
         // Logo
         let logo_x = top_x + 12.0;
         let logo_y = top_y + 6.0;
-        g.glass_rect(logo_x, logo_y, logo_x + 30.0, logo_y + 30.0, 9.0, &p.glass.accent);
-        g.icon(icons, IconSlot::BrandLogo, logo_x + 15.0, logo_y + 15.0, p);
+        g.brand_logo(icons, logo_x + 15.0, logo_y + 15.0, 30.0);
         let title_x = logo_x + 30.0 + 8.0;
         let title_ty = G::vtop(top_y, top_h, 15.0);
         g.text("Craftools", &g.tk.f15b, title_x, title_ty, 90.0, 20.0, p.text);
