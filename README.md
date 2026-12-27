@@ -103,6 +103,24 @@ pwsh -NoProfile -File .\scripts\build-installer.ps1 -SkipBuild
 
 生成 `Output\Craftools-v0.9.1-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
 
+### MSI 安装包（单用户，无需管理员权限）
+
+前置：WiX 7（脚本会调用 `wix.exe`，默认使用 Util 扩展执行静默 taskkill/卸载清理）：
+
+```powershell
+dotnet tool install --global wix --version 7.0.0
+wix eula accept wix7
+wix extension add --global WixToolset.Util.wixext/7.0.0
+```
+
+```powershell
+pwsh -NoProfile -File .\scripts\build-msi.ps1
+# 已有最新 dist\Craftools.exe / README.md / LICENSE，跳过 cargo 构建：
+pwsh -NoProfile -File .\scripts\build-msi.ps1 -SkipBuild
+```
+
+生成 `Output\Craftools-v0.9.1-win-x64.msi`（并写入 `Output\SHA256SUMS.txt`）：采用 `Scope="perUser"` 的纯当前用户安装，默认目录同为 `%LOCALAPPDATA%\Programs\Craftools`，不请求管理员权限、不写 HKLM、不注册服务；创建开始菜单/桌面快捷方式与当前用户卸载项，安装/卸载前结束运行中的 `Craftools.exe`，安装完成后自动启动（`msiexec /i ... AUTOLAUNCH=0` 可关闭自动启动）。静默安装示例：`msiexec /i Craftools-v0.9.1-win-x64.msi /qn /norestart AUTOLAUNCH=0`。卸载只移除程序、快捷方式、卸载项与 HKCU Run 自启值，始终保留 `%LOCALAPPDATA%\Craftools` 下的配置、笔记、索引与组件包；从旧 NSIS 默认安装覆盖升级时会清理旧版 `Uninstall.exe`、开始菜单旧快捷方式与 HKCU 卸载项（自定义安装目录请先卸载旧版再安装 MSI）。
+
 ### MSIX 安装包（Microsoft Store）
 
 前置：Windows SDK（`MakeAppx.exe`），以及合作伙伴中心预占的包标识（`Identity Name` 与 `Publisher`，默认值为占位，提交商店前用参数覆盖；商店上架由商店重新签名）。
@@ -115,7 +133,7 @@ pwsh -NoProfile -File .\scripts\build-msix.ps1 -IdentityName "<Name>" -Publisher
 pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.9.1-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`）。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。
+生成 `Output\Craftools-v0.9.1-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`）。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；启动时只回读系统真实状态，不覆盖用户在系统「启动应用」里的开关；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。
 
 本地侧载测试（自签名证书需管理员写入本机信任存储，或开启开发者模式）：
 
@@ -129,21 +147,21 @@ pwsh -NoProfile -File .\scripts\install-msix-local.ps1 -Uninstall
 
 ```powershell
 pwsh -NoProfile -File .\build.ps1
-# 可选：跳过测试 / 静默安装并启动 / 使用 rsproxy 镜像
-pwsh -NoProfile -File .\build.ps1 -SkipTests -Install -Mirror
+# 可选：跳过测试 / 跳过 MSI / 静默安装并启动 / 使用 rsproxy 镜像
+pwsh -NoProfile -File .\build.ps1 -SkipTests -SkipMsi -Install -Mirror
 ```
 
-依次执行工作区测试、Release 构建与 zip/`SHA256SUMS.txt` 生成、NSIS 安装包生成，全部产物输出到 `Output\`。
+依次执行工作区测试、Release 构建与 zip/`SHA256SUMS.txt` 生成、NSIS 安装包生成、MSI 安装包生成（需 WiX 7，可 `-SkipMsi` 跳过），全部产物输出到 `Output\`。
 
 ### GitHub Actions 发布打包
 
 仓库包含 `.github/workflows/release.yml`（参考 StatViewer 的发布流水线），仅在发布 GitHub Release（新 tag）时触发：
 
 - 校验 Release tag `vX.Y.Z` 与 `Cargo.toml` 版本一致，并运行 `cargo test --workspace --locked`；
-- 在 `windows-latest` 上构建并打包 `Craftools-v<version>-win-x64.zip`、`Craftools-v<version>-win-x64-setup.exe`（NSIS）与 `Craftools-v<version>-win-x64.msix`；
-- 生成并校验 `SHA256SUMS.txt`，将全部资产上传到该 GitHub Release。
+- 在 `windows-latest` 上构建并打包 `Craftools-v<version>-win-x64.zip`、`Craftools-v<version>-win-x64-setup.exe`（NSIS）、`Craftools-v<version>-win-x64.msi`（MSI，WiX 7）与 `Craftools-v<version>-win-x64.msix`（Microsoft Store）；
+- 生成并校验 `SHA256SUMS.txt`（四个资产），将全部资产上传到该 GitHub Release。
 
-push、pull_request 与手动触发均不会运行该工作流。MSIX 默认使用 `scripts/build-msix.ps1` 的占位包标识；可在仓库 Settings → Variables 设置 `CRAFTOOLS_MSIX_IDENTITY` 与 `CRAFTOOLS_MSIX_PUBLISHER` 覆盖为合作伙伴中心预占值。
+push、pull_request 与手动触发均不会运行该工作流。MSIX 默认使用 `scripts/build-msix.ps1` 的占位包标识；可在仓库 Settings → Variables 设置 `CRAFTOOLS_MSIX_IDENTITY`、`CRAFTOOLS_MSIX_PUBLISHER` 与 `CRAFTOOLS_MSIX_PUBLISHER_DISPLAY_NAME` 覆盖为合作伙伴中心预占值。
 
 ## 当前实现与实测（v0.9.1）
 

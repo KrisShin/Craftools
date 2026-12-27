@@ -1,12 +1,12 @@
 # GitHub Actions — 发布 Release 时自动测试与打包（Windows x64）
 #
 # 触发：仅发布 GitHub Release（release: published）时触发；push / pull_request / 手动触发均不运行。
-# 流程：测试 → 校验 tag vX.Y.Z 与 Cargo.toml 版本一致 → Release 构建并打包 ZIP + NSIS + MSIX
+# 流程：测试 → 校验 tag vX.Y.Z 与 Cargo.toml 版本一致 → Release 构建并打包 ZIP + NSIS + MSI + MSIX
 #       → 生成并校验 SHA256SUMS.txt → 上传全部资产到该 Release。
 # 版本：以 Cargo.toml 的 workspace.package.version 为准；Release tag 必须为 vX.Y.Z 且与之一致。
-# 校验和：SHA256SUMS.txt 包含 zip / setup.exe / msix 三个资产的 SHA-256（更新器按 zip 名查找）。
+# 校验和：SHA256SUMS.txt 包含 zip / setup.exe / msi / msix 四个资产的 SHA-256（更新器按 zip 名查找）。
 # MSIX 包标识默认使用 scripts/build-msix.ps1 的占位值；可在仓库 Variables 配置
-# CRAFTOOLS_MSIX_IDENTITY / CRAFTOOLS_MSIX_PUBLISHER 覆盖为合作伙伴中心预占值。
+# CRAFTOOLS_MSIX_IDENTITY / CRAFTOOLS_MSIX_PUBLISHER / CRAFTOOLS_MSIX_PUBLISHER_DISPLAY_NAME 覆盖为合作伙伴中心预占值。
 name: Build and Release
 
 on:
@@ -65,7 +65,7 @@ jobs:
           exit $LASTEXITCODE
 
   package:
-    name: Package (ZIP + NSIS + MSIX)
+    name: Package (ZIP + NSIS + MSI + MSIX)
     needs: test
     runs-on: windows-latest
     steps:
@@ -107,6 +107,17 @@ jobs:
         shell: pwsh
         run: choco install nsis --no-progress -y
 
+      - name: Install WiX 7 (MSI toolchain)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 7.0.0
+          if ($LASTEXITCODE -ne 0) { throw "wix install failed ($LASTEXITCODE)" }
+          $wix = Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe'
+          & $wix eula accept wix7 2>$null | Out-Null
+          & $wix extension add --global WixToolset.Util.wixext/7.0.0
+          if ($LASTEXITCODE -ne 0) { throw "wix util extension install failed ($LASTEXITCODE)" }
+
       - name: Build release zip and SHA256SUMS
         shell: pwsh
         run: |
@@ -119,16 +130,24 @@ jobs:
           pwsh -NoProfile -File .\scripts\build-installer.ps1 -SkipBuild
           exit $LASTEXITCODE
 
+      - name: Build MSI installer (per-user)
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File .\scripts\build-msi.ps1 -SkipBuild
+          exit $LASTEXITCODE
+
       - name: Build MSIX (Microsoft Store package)
         shell: pwsh
         env:
           MSIX_IDENTITY: ${{ vars.CRAFTOOLS_MSIX_IDENTITY }}
           MSIX_PUBLISHER: ${{ vars.CRAFTOOLS_MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.CRAFTOOLS_MSIX_PUBLISHER_DISPLAY_NAME }}
         run: |
           $ErrorActionPreference = 'Stop'
           $params = @{ SkipBuild = $true }
           if ($env:MSIX_IDENTITY) { $params.IdentityName = $env:MSIX_IDENTITY }
           if ($env:MSIX_PUBLISHER) { $params.Publisher = $env:MSIX_PUBLISHER }
+          if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $params.PublisherDisplayName = $env:MSIX_PUBLISHER_DISPLAY_NAME }
           & .\scripts\build-msix.ps1 @params
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -142,19 +161,20 @@ jobs:
           $out = 'Output'
           $zipName = "Craftools-v$version-win-x64.zip"
           $setupName = "Craftools-v$version-win-x64-setup.exe"
+          $msiName = "Craftools-v$version-win-x64.msi"
           $msixName = "Craftools-v$version-win-x64.msix"
           $sumsPath = Join-Path $out 'SHA256SUMS.txt'
-          foreach ($name in @($zipName, $setupName, $msixName, 'SHA256SUMS.txt')) {
+          foreach ($name in @($zipName, $setupName, $msiName, $msixName, 'SHA256SUMS.txt')) {
             $path = if ($name -eq 'SHA256SUMS.txt') { $sumsPath } else { Join-Path $out $name }
             if (-not (Test-Path -LiteralPath $path)) { throw "missing package: $path" }
             if ((Get-Item -LiteralPath $path).Length -le 0) { throw "empty package: $path" }
           }
-          # 把安装包校验和补进 SHA256SUMS.txt（package-release 写 zip，build-msix 追加 msix）。
+          # 把 NSIS 安装包校验和补进 SHA256SUMS.txt（package-release 写 zip，build-msi/build-msix 各自追加）。
           $existing = @(Get-Content -LiteralPath $sumsPath | Where-Object { $_ -notmatch [regex]::Escape($setupName) })
           $setupHash = (Get-FileHash -LiteralPath (Join-Path $out $setupName) -Algorithm SHA256).Hash.ToLower()
           Set-Content -LiteralPath $sumsPath -Value (@($existing) + @("$setupHash  $setupName")) -Encoding ASCII
           $sums = Get-Content -LiteralPath $sumsPath
-          foreach ($name in @($zipName, $setupName, $msixName)) {
+          foreach ($name in @($zipName, $setupName, $msiName, $msixName)) {
             $pattern = '\s+' + [regex]::Escape($name) + '$'
             $line = $sums | Where-Object { $_ -match $pattern } | Select-Object -First 1
             if (-not $line) { throw "SHA256SUMS.txt missing entry for $name" }
@@ -172,6 +192,7 @@ jobs:
           path: |
             Output/Craftools-v*-win-x64.zip
             Output/Craftools-v*-win-x64-setup.exe
+            Output/Craftools-v*-win-x64.msi
             Output/Craftools-v*-win-x64.msix
             Output/SHA256SUMS.txt
 
@@ -198,6 +219,7 @@ jobs:
           $expected = @(
             "Output/Craftools-v$version-win-x64.zip",
             "Output/Craftools-v$version-win-x64-setup.exe",
+            "Output/Craftools-v$version-win-x64.msi",
             "Output/Craftools-v$version-win-x64.msix",
             "Output/SHA256SUMS.txt"
           )
@@ -213,5 +235,6 @@ jobs:
           files: |
             Output/Craftools-v*-win-x64.zip
             Output/Craftools-v*-win-x64-setup.exe
+            Output/Craftools-v*-win-x64.msi
             Output/Craftools-v*-win-x64.msix
             Output/SHA256SUMS.txt
