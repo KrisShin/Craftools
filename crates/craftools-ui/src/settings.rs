@@ -406,6 +406,10 @@ pub struct SettingsModel {
     pub theme_pref: ThemeOption,
     pub system_light: bool,
     pub resolved_theme_light: bool,
+    /// 背景不透明度偏好（0–100，默认 50 保持当前低不透明度着色玻璃）。
+    pub background_opacity: u8,
+    /// 背景模糊强度偏好（0–100，0 关闭，1–100 逐级增强磨砂模糊）。
+    pub background_blur: u8,
     // 启动器与书签
     pub start_with_windows: bool,
     pub packaged: bool,
@@ -454,6 +458,8 @@ impl Default for SettingsModel {
             theme_pref: ThemeOption::Dark,
             system_light: false,
             resolved_theme_light: false,
+            background_opacity: 50,
+            background_blur: 60,
             start_with_windows: false,
             packaged: false,
             keep_last_results: false,
@@ -490,6 +496,8 @@ pub enum SettingsCommand {
     SetTheme(ThemeOption),
     SetStartWithWindows(bool),
     SetKeepLastResults(bool),
+    SetBackgroundOpacity(u8),
+    SetBackgroundBlur(u8),
     AddBookmark { name: String, url: String },
     RemoveBookmark(usize),
     DeleteNote(u64),
@@ -652,6 +660,10 @@ pub struct SettingsState {
     last_model_format_gif: bool,
     local_include_audio: bool,
     last_model_include_audio: bool,
+    local_bg_opacity: u8,
+    last_model_bg_opacity: u8,
+    local_bg_blur: u8,
+    last_model_bg_blur: u8,
     timeline_drag: Option<TimelineDrag>,
     /// 每页上一次绘制的实际内容底部（用于滚动区域高度与滚动条）。
     content_heights: HashMap<SettingsTab, f32>,
@@ -664,6 +676,9 @@ pub struct SettingsState {
     pub last_video_play_rect: Rect,
     pub last_video_split_rect: Rect,
     pub last_video_format_rects: Vec<(bool, Rect)>,
+    /// 最近一帧「背景外观」不透明度/模糊滑块矩形（逻辑 DIP），供测试与诊断定位。
+    pub last_background_opacity_rect: Rect,
+    pub last_background_blur_rect: Rect,
 }
 
 impl Default for SettingsState {
@@ -704,6 +719,10 @@ impl SettingsState {
             last_model_format_gif: false,
             local_include_audio: true,
             last_model_include_audio: true,
+            local_bg_opacity: 50,
+            last_model_bg_opacity: 50,
+            local_bg_blur: 60,
+            last_model_bg_blur: 60,
             timeline_drag: None,
             content_heights: HashMap::new(),
             commands: Vec::new(),
@@ -714,6 +733,8 @@ impl SettingsState {
             last_video_play_rect: Rect::default(),
             last_video_split_rect: Rect::default(),
             last_video_format_rects: Vec::new(),
+            last_background_opacity_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            last_background_blur_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         }
     }
 
@@ -1109,6 +1130,14 @@ pub fn draw_settings_window(
             state.local_include_audio = v.include_audio;
         }
     }
+    if model.background_opacity != state.last_model_bg_opacity {
+        state.last_model_bg_opacity = model.background_opacity;
+        state.local_bg_opacity = model.background_opacity;
+    }
+    if model.background_blur != state.last_model_bg_blur {
+        state.last_model_bg_blur = model.background_blur;
+        state.local_bg_blur = model.background_blur;
+    }
     // 快捷键录制期间捕获按键（Esc 取消，纯修饰键忽略）。
     let recording = model.hotkeys.iter().any(|h| h.recording);
     if recording {
@@ -1322,11 +1351,11 @@ fn tab_appearance(
     p: &Palette,
     model: &SettingsModel,
     x: f32,
-    y: f32,
+    mut y: f32,
     w: f32,
 ) -> f32 {
     let inner_w = w - CARD_PAD * 2.0;
-    let desc = "「跟随系统」会读取 Windows 设置 › 个性化 › 颜色 中的应用模式，并在系统切换浅色/深色时实时更新启动器、设置页以及识别结果等原生窗口；顶栏月亮/太阳按钮会切换为固定的浅色或深色主题。";
+    let desc = "「跟随系统」会读取 Windows 设置 › 个性化 › 颜色 中的应用模式，并在系统切换浅色/深色时实时更新启动器、设置页以及识别结果等原生窗口；主题强调色始终跟随 Windows 强调色（读取失败时回退品牌蓝）。顶栏月亮/太阳按钮会切换为固定的浅色或深色主题。";
     let desc_h = wrapped_height(ui, desc, inner_w, 11.5, NORMAL);
     let h = CARD_PAD + 28.0 + 8.0 + desc_h + 10.0 + 28.0 + 10.0 + 18.0 + CARD_PAD;
     card(ui, p, x, y, w, h);
@@ -1355,7 +1384,74 @@ fn tab_appearance(
         if model.resolved_theme_light { "浅色" } else { "深色" }
     );
     ui.text_row(&info, x + CARD_PAD, cy, inner_w, 18.0, 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
-    y + h + GAP
+    y += h + GAP;
+
+    // 2) 背景外观：不透明度与模糊强度滑块实时预览并持久化
+    let bg_desc = "统一调整启动器、设置页、预览与接收确认小窗的玻璃底色不透明度与模糊强度；默认 50% / 60%。不透明度越高底色越实；模糊 0 关闭，1–100 逐级增强磨砂模糊观感（由轻到强）。";
+    let bd_h = wrapped_height(ui, bg_desc, inner_w, 11.0, NORMAL);
+    let slider_row_h = 26.0;
+    let bh = CARD_PAD + 28.0 + 8.0 + bd_h + 10.0 + slider_row_h + 8.0 + slider_row_h + CARD_PAD;
+    card(ui, p, x, y, w, bh);
+    cy = y + CARD_PAD;
+    card_header(ui, p, IconSlot::TopLiquid, "背景外观", x + CARD_PAD, cy);
+    cy += 28.0 + 8.0;
+    ui.text_wrapped(bg_desc, Rect::new(x + CARD_PAD, cy, inner_w, bd_h), 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+    cy += bd_h + 10.0;
+    let bg_label_w = 104.0;
+    let bg_slider_x = x + CARD_PAD + bg_label_w;
+    let bg_slider_w = (inner_w - bg_label_w).max(160.0);
+    ui.text_row("背景不透明度", x + CARD_PAD, cy, bg_label_w, slider_row_h, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
+    let mut op_frac = state.local_bg_opacity as f32 / 100.0;
+    let op_label = format!("{}%", state.local_bg_opacity);
+    let opacity_rect = Rect::new(bg_slider_x, cy, bg_slider_w, slider_row_h);
+    state.last_background_opacity_rect = opacity_rect;
+    if ui
+        .slider(
+            action_id("background_opacity"),
+            opacity_rect,
+            &mut op_frac,
+            Some(&op_label),
+        )
+        .changed
+    {
+        let v = (op_frac * 100.0).round().clamp(0.0, 100.0) as u8;
+        if v != state.local_bg_opacity {
+            state.local_bg_opacity = v;
+            state.push(SettingsCommand::SetBackgroundOpacity(v));
+        }
+    }
+    cy += slider_row_h + 8.0;
+    ui.text_row("背景模糊", x + CARD_PAD, cy, bg_label_w, slider_row_h, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
+    let mut bl_frac = state.local_bg_blur as f32 / 100.0;
+    let bl_text = if state.local_bg_blur == 0 {
+        "关闭".to_string()
+    } else if state.local_bg_blur < 34 {
+        format!("{}% · 轻", state.local_bg_blur)
+    } else if state.local_bg_blur < 67 {
+        format!("{}% · 中", state.local_bg_blur)
+    } else {
+        format!("{}% · 强", state.local_bg_blur)
+    };
+    let blur_rect = Rect::new(bg_slider_x, cy, bg_slider_w, slider_row_h);
+    state.last_background_blur_rect = blur_rect;
+    if ui
+        .slider(
+            action_id("background_blur"),
+            blur_rect,
+            &mut bl_frac,
+            Some(&bl_text),
+        )
+        .changed
+    {
+        let v = (bl_frac * 100.0).round().clamp(0.0, 100.0) as u8;
+        if v != state.local_bg_blur {
+            state.local_bg_blur = v;
+            state.push(SettingsCommand::SetBackgroundBlur(v));
+        }
+    }
+    y += bh + GAP;
+
+    y
 }
 
 fn checkbox_row(ui: &mut Ui<'_, '_>, id: WidgetId, x: f32, y: f32, w: f32, value: &mut bool, label: &str) -> bool {
@@ -3248,6 +3344,7 @@ where
         always_on_top: true,
         dark: snap.is_dark(),
         backdrop: snap.backdrop,
+        backdrop_blur: snap.glass_blur,
         resizable: true,
         drag_band: DRAG_BAND,
         drag_exclude_right: DRAG_EXCLUDE_RIGHT,
@@ -3308,7 +3405,7 @@ where
         let now_theme = theme_sync.snapshot();
         if now_theme != last_theme {
             last_theme = now_theme;
-            host.set_dwm(now_theme.is_dark(), now_theme.backdrop);
+            host.set_dwm(now_theme.is_dark(), now_theme.backdrop, now_theme.glass_blur);
         }
         let gen = bridge.model_generation();
         if gen != last_gen {

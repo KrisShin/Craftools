@@ -592,6 +592,7 @@ where
         .map(|t| t.is_dark())
         .unwrap_or_else(|| config.palette.is_dark());
     let backdrop = initial_theme.map(|t| t.backdrop).unwrap_or(config.backdrop);
+    let backdrop_blur = initial_theme.map(|t| t.glass_blur).unwrap_or(60);
     let theme_sync = config.theme_sync.clone();
     let options = WindowOptions {
         title,
@@ -601,6 +602,7 @@ where
         always_on_top: true,
         dark,
         backdrop,
+        backdrop_blur,
         resizable: true,
         drag_band: DRAG_BAND,
         drag_exclude_right: DRAG_EXCLUDE_RIGHT,
@@ -617,9 +619,12 @@ where
             let snap = sync.snapshot();
             if last_theme != Some(snap) {
                 last_theme = Some(snap);
-                host.set_dwm(snap.is_dark(), snap.backdrop);
+                host.set_dwm(snap.is_dark(), snap.backdrop, snap.glass_blur);
                 host.request_repaint();
             }
+        }
+        if host.wants_repaint() {
+            host.request_repaint();
         }
         std::thread::sleep(Duration::from_millis(8));
     }

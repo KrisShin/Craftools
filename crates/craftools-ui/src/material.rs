@@ -197,8 +197,8 @@ impl GlassSystem {
     pub fn dark(liquid: bool) -> Self {
         let mut s = Self {
             window: MaterialSpec {
-                top: premul(28, 32, 42, 112),
-                bottom: premul(18, 21, 30, 142),
+                top: premul(28, 32, 42, 96),
+                bottom: premul(18, 21, 30, 124),
                 specular: white_a(14),
                 rim_a: white_a(96),
                 rim_b: white_a(30),
@@ -212,8 +212,8 @@ impl GlassSystem {
                 glass: true,
             },
             panel: MaterialSpec {
-                top: premul(38, 44, 58, 90),
-                bottom: premul(26, 31, 44, 112),
+                top: premul(38, 44, 58, 74),
+                bottom: premul(26, 31, 44, 98),
                 specular: white_a(12),
                 rim_a: white_a(82),
                 rim_b: white_a(26),
@@ -232,8 +232,8 @@ impl GlassSystem {
                 glass: true,
             },
             floating: MaterialSpec {
-                top: premul(46, 52, 66, 160),
-                bottom: premul(30, 35, 48, 186),
+                top: premul(46, 52, 66, 136),
+                bottom: premul(30, 35, 48, 162),
                 specular: white_a(18),
                 rim_a: white_a(104),
                 rim_b: white_a(32),
@@ -327,8 +327,8 @@ impl GlassSystem {
                 glass: true,
             },
             recessed: MaterialSpec {
-                top: Color::black_a(50),
-                bottom: Color::black_a(32),
+                top: Color::black_a(40),
+                bottom: Color::black_a(26),
                 specular: Color::TRANSPARENT,
                 rim_a: white_a(18),
                 rim_b: white_a(30),
@@ -371,12 +371,12 @@ impl GlassSystem {
     pub fn light(liquid: bool) -> Self {
         let mut s = Self {
             window: MaterialSpec {
-                top: premul(255, 255, 255, 142),
-                bottom: premul(244, 246, 250, 164),
-                specular: white_a(26),
-                rim_a: white_a(190),
+                top: premul(255, 255, 255, 96),
+                bottom: premul(244, 246, 250, 124),
+                specular: white_a(16),
+                rim_a: white_a(120),
                 rim_b: premul(140, 150, 168, 42),
-                inner_glow: white_a(16),
+                inner_glow: white_a(8),
                 tint: Color::TRANSPARENT,
                 shadow: ShadowSpec::NONE,
                 bevel: 1.0,
@@ -386,12 +386,12 @@ impl GlassSystem {
                 glass: true,
             },
             panel: MaterialSpec {
-                top: premul(255, 255, 255, 112),
-                bottom: premul(248, 250, 253, 132),
-                specular: white_a(20),
-                rim_a: white_a(170),
+                top: premul(255, 255, 255, 76),
+                bottom: premul(248, 250, 253, 100),
+                specular: white_a(14),
+                rim_a: white_a(112),
                 rim_b: premul(140, 150, 168, 46),
-                inner_glow: white_a(12),
+                inner_glow: white_a(8),
                 tint: Color::TRANSPARENT,
                 shadow: ShadowSpec {
                     offset: [0.0, 4.0],
@@ -406,12 +406,12 @@ impl GlassSystem {
                 glass: true,
             },
             floating: MaterialSpec {
-                top: premul(255, 255, 255, 190),
-                bottom: premul(244, 246, 250, 214),
-                specular: white_a(40),
-                rim_a: white_a(210),
+                top: premul(255, 255, 255, 138),
+                bottom: premul(244, 246, 250, 166),
+                specular: white_a(22),
+                rim_a: white_a(140),
                 rim_b: premul(140, 150, 168, 54),
-                inner_glow: white_a(20),
+                inner_glow: white_a(10),
                 tint: Color::TRANSPARENT,
                 shadow: ShadowSpec {
                     offset: [0.0, 10.0],
@@ -446,12 +446,12 @@ impl GlassSystem {
                 glass: true,
             },
             control: MaterialSpec {
-                top: white_a(110),
-                bottom: white_a(92),
-                specular: white_a(16),
-                rim_a: white_a(170),
+                top: white_a(56),
+                bottom: white_a(44),
+                specular: white_a(10),
+                rim_a: white_a(100),
                 rim_b: premul(140, 150, 168, 42),
-                inner_glow: white_a(10),
+                inner_glow: white_a(6),
                 tint: Color::TRANSPARENT,
                 shadow: ShadowSpec::NONE,
                 bevel: 1.0,
@@ -461,12 +461,12 @@ impl GlassSystem {
                 glass: true,
             },
             control_hover: MaterialSpec {
-                top: white_a(156),
-                bottom: white_a(138),
-                specular: white_a(28),
-                rim_a: white_a(210),
+                top: white_a(92),
+                bottom: white_a(74),
+                specular: white_a(16),
+                rim_a: white_a(132),
                 rim_b: premul(140, 150, 168, 54),
-                inner_glow: white_a(14),
+                inner_glow: white_a(8),
                 tint: Color::TRANSPARENT,
                 shadow: ShadowSpec {
                     offset: [0.0, 1.0],
@@ -481,12 +481,12 @@ impl GlassSystem {
                 glass: true,
             },
             control_active: MaterialSpec {
-                top: premul(76, 132, 240, 138),
-                bottom: premul(56, 110, 228, 132),
-                specular: white_a(64),
-                rim_a: white_a(255),
-                rim_b: premul(110, 145, 235, 106),
-                inner_glow: white_a(52),
+                top: premul(76, 132, 240, 112),
+                bottom: premul(56, 110, 228, 104),
+                specular: white_a(36),
+                rim_a: white_a(160),
+                rim_b: premul(110, 145, 235, 90),
+                inner_glow: white_a(26),
                 tint: premul(120, 150, 240, 16),
                 shadow: ShadowSpec {
                     offset: [0.0, 3.0],
@@ -501,12 +501,12 @@ impl GlassSystem {
                 glass: true,
             },
             recessed: MaterialSpec {
-                top: premul(120, 130, 150, 54),
-                bottom: premul(255, 255, 255, 76),
+                top: premul(120, 130, 150, 42),
+                bottom: premul(255, 255, 255, 48),
                 specular: Color::TRANSPARENT,
-                rim_a: premul(140, 150, 168, 60),
-                rim_b: white_a(140),
-                inner_glow: Color::black_a(12),
+                rim_a: premul(140, 150, 168, 52),
+                rim_b: white_a(96),
+                inner_glow: Color::black_a(10),
                 tint: Color::TRANSPARENT,
                 shadow: ShadowSpec::NONE,
                 bevel: 1.0,
@@ -516,12 +516,12 @@ impl GlassSystem {
                 glass: true,
             },
             danger: MaterialSpec {
-                top: premul(236, 72, 80, 190),
-                bottom: premul(214, 48, 58, 198),
-                specular: white_a(28),
-                rim_a: white_a(150),
+                top: premul(236, 72, 80, 156),
+                bottom: premul(214, 48, 58, 166),
+                specular: white_a(20),
+                rim_a: white_a(120),
                 rim_b: premul(140, 40, 50, 60),
-                inner_glow: white_a(10),
+                inner_glow: white_a(8),
                 tint: Color::TRANSPARENT,
                 shadow: ShadowSpec {
                     offset: [0.0, 3.0],
@@ -573,20 +573,33 @@ impl GlassSystem {
         self.accent.glass = false;
     }
 
-    /// 用调色板强调色覆盖 Accent 材质（对应 app `with_accent`）。
+    /// 用调色板强调色覆盖 Accent 与选中态材质：Windows 系统强调色变化时，主按钮、
+    /// 选中胶囊/列表项的高亮底板与投影都会同步换色，而不是只换主按钮还残留品牌蓝。
     pub fn with_accent(mut self, accent: Color, accent2: Color, dark: bool) -> Self {
         let a1 = accent.to_rgba8();
         let a2 = accent2.to_rgba8();
+        let scaled = |c: u8, pct: u16| ((c as u16 * pct + 50) / 100) as u8;
         self.accent.top = premul(a1[0], a1[1], a1[2], 236);
         self.accent.bottom = premul(a2[0], a2[1], a2[2], 232);
-        if dark {
-            self.accent.rim_b = premul(
-                (a2[0] as u16 * 70 / 100) as u8,
-                (a2[1] as u16 * 70 / 100) as u8,
-                (a2[2] as u16 * 70 / 100) as u8,
-                96,
-            );
-        }
+        self.accent.rim_b = premul(scaled(a2[0], 70), scaled(a2[1], 70), scaled(a2[2], 70), 96);
+        self.accent.shadow.color = premul(
+            scaled(a2[0], 45),
+            scaled(a2[1], 45),
+            scaled(a2[2], 45),
+            if dark { 60 } else { 54 },
+        );
+        let (top_a, bottom_a) = if dark { (118, 108) } else { (112, 104) };
+        self.control_active.top = premul(a1[0], a1[1], a1[2], top_a);
+        self.control_active.bottom = premul(a2[0], a2[1], a2[2], bottom_a);
+        self.control_active.rim_b = premul(a2[0], a2[1], a2[2], if dark { 78 } else { 90 });
+        self.control_active.inner_glow = premul(a2[0], a2[1], a2[2], if dark { 28 } else { 26 });
+        self.control_active.tint = premul(a2[0], a2[1], a2[2], if dark { 20 } else { 16 });
+        self.control_active.shadow.color = premul(
+            scaled(a2[0], 40),
+            scaled(a2[1], 40),
+            scaled(a2[2], 40),
+            if dark { 60 } else { 42 },
+        );
         self
     }
 }
@@ -611,11 +624,12 @@ mod tests {
     #[test]
     fn dark_and_light_liquid_presets_match_app_glass_values() {
         let dark = GlassSystem::dark(true);
-        assert_eq!(dark.window.top, premul(28, 32, 42, 112));
-        assert_eq!(dark.panel.bottom, premul(26, 31, 44, 112));
+        assert_eq!(dark.window.top, premul(28, 32, 42, 96));
+        assert_eq!(dark.panel.bottom, premul(26, 31, 44, 98));
         assert!(dark.window.glass);
         let light = GlassSystem::light(true);
-        assert_eq!(light.window.top, premul(255, 255, 255, 142));
+        assert_eq!(light.window.top, premul(255, 255, 255, 96));
+        assert_eq!(light.window.top.a, dark.window.top.a, "深浅主题窗口底色不透明度应一致");
         assert_eq!(light.floating.shadow.blur, 26.0);
         assert!(light.accent.glass);
     }
@@ -662,5 +676,7 @@ mod tests {
         assert_eq!(g.accent.top, premul(92, 136, 255, 236));
         assert_eq!(g.accent.bottom, premul(74, 154, 255, 232));
         assert_eq!(g.get(Material::Accent).top, g.accent.top);
+        assert_eq!(g.control_active.top, premul(92, 136, 255, 118));
+        assert_eq!(g.control_active.bottom, premul(74, 154, 255, 108));
     }
 }

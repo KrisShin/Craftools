@@ -361,6 +361,8 @@ impl CraftoolsApp {
             theme_pref: map_theme_option(self.theme_pref),
             system_light: self.system_light,
             resolved_theme_light: self.theme == crate::theme::ThemeMode::Light,
+            background_opacity: self.config.background_opacity.min(100),
+            background_blur: self.config.background_blur.min(100),
             start_with_windows: self.config.start_with_windows,
             packaged: craftools_core::autostart::packaged(),
             keep_last_results: self.config.keep_last_results,
@@ -693,6 +695,41 @@ impl CraftoolsApp {
                         );
                     } else {
                         self.set_status("已关闭开机启动", true);
+                    }
+                }
+            }
+            SettingsCommand::SetBackgroundOpacity(value) => {
+                let value = value.min(100);
+                if self.config.background_opacity != value {
+                    self.config.background_opacity = value;
+                    self.theme_sync
+                        .set_glass_tuning(value, self.config.background_blur);
+                    self.launcher_dirty = true;
+                    self.settings_dirty = true;
+                    if self.persist_config() {
+                        self.set_status(format!("背景不透明度 {value}%"), true);
+                    }
+                }
+            }
+            SettingsCommand::SetBackgroundBlur(value) => {
+                let value = value.min(100);
+                if self.config.background_blur != value {
+                    self.config.background_blur = value;
+                    self.theme_sync
+                        .set_glass_tuning(self.config.background_opacity, value);
+                    self.launcher_dirty = true;
+                    self.settings_dirty = true;
+                    if self.persist_config() {
+                        let text = if value == 0 {
+                            "已关闭背景模糊".to_string()
+                        } else if value < 34 {
+                            format!("背景模糊 {value}%（轻）")
+                        } else if value < 67 {
+                            format!("背景模糊 {value}%（中）")
+                        } else {
+                            format!("背景模糊 {value}%（强）")
+                        };
+                        self.set_status(text, true);
                     }
                 }
             }

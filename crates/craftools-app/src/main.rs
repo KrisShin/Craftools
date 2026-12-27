@@ -117,19 +117,29 @@ fn main() {
     craftools_core::log_info!("Craftools 退出");
 }
 
-/// 独立线程每 700ms 读取一次系统应用主题（HKCU Personalize\AppsUseLightTheme），
-/// 仅在变化时通过既有事件通道唤醒主循环；不写注册表，也不随窗口隐藏停止监听。
+/// 独立线程每 700ms 读取一次系统应用主题（HKCU Personalize\AppsUseLightTheme）与
+/// 系统强调色（HKCU DWM\AccentColor），仅在变化时通过既有事件通道唤醒主循环；
+/// 不写注册表，也不随窗口隐藏停止监听。
 fn spawn_system_theme_watcher(emitter: hotkeys::Emitter) {
+    let read = || {
+        (
+            craftools_core::system_theme::system_uses_light_theme(),
+            craftools_core::system_theme::read_system_accent_rgb(),
+        )
+    };
     let _ = std::thread::Builder::new()
         .name("craftools-system-theme".to_string())
         .spawn(move || {
-            let mut last = craftools_core::system_theme::system_uses_light_theme();
+            let mut last = read();
             loop {
                 std::thread::sleep(Duration::from_millis(700));
-                let now = craftools_core::system_theme::system_uses_light_theme();
+                let now = read();
                 if now != last {
                     last = now;
-                    emitter.send(hotkeys::AppEvent::SystemThemeChanged { light: now });
+                    emitter.send(hotkeys::AppEvent::SystemThemeChanged {
+                        light: now.0,
+                        accent: now.1,
+                    });
                 }
             }
         });

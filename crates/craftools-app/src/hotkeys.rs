@@ -244,8 +244,8 @@ pub enum AppEvent {
     RecordExportFinished(Result<std::path::PathBuf, String>),
     UpdateChecked(Result<craftools_core::updater::UpdateInfo, String>),
     UpdateDone(Result<(), String>),
-    /// 系统浅色/深色应用主题发生变化（由独立监听线程发送）。
-    SystemThemeChanged { light: bool },
+    /// 系统浅色/深色应用主题或系统强调色发生变化（由独立监听线程发送）。
+    SystemThemeChanged { light: bool, accent: Option<[u8; 3]> },
 }
 
 #[derive(Clone)]

@@ -69,6 +69,12 @@ pub struct AppConfig {
     /// 液态玻璃效果开关（关闭为普通亚克力毛玻璃）
     #[serde(default = "default_liquid_glass")]
     pub liquid_glass: bool,
+    /// 背景不透明度（0–100，默认 50 保持当前低不透明度着色玻璃；0 最通透，100 最实）
+    #[serde(default = "default_background_opacity")]
+    pub background_opacity: u8,
+    /// 背景模糊强度（0–100，默认 60；0 关闭，1–100 逐级增强磨砂模糊观感）
+    #[serde(default = "default_background_blur")]
+    pub background_blur: u8,
     /// 保持唤醒模式：`off` / `system` / `system_and_display`
     #[serde(default = "default_awake_mode")]
     pub awake_mode: String,
@@ -110,6 +116,14 @@ fn default_theme() -> String {
 
 fn default_liquid_glass() -> bool {
     true
+}
+
+fn default_background_opacity() -> u8 {
+    50
+}
+
+fn default_background_blur() -> u8 {
+    60
 }
 
 fn default_keep_last_results() -> bool {
@@ -188,6 +202,8 @@ impl Default for AppConfig {
             pack_manifest_url: None,
             theme: default_theme(),
             liquid_glass: default_liquid_glass(),
+            background_opacity: default_background_opacity(),
+            background_blur: default_background_blur(),
             awake_mode: default_awake_mode(),
             awake_minutes: None,
             awake_enabled: false,
@@ -299,6 +315,26 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_config_without_background_tuning_defaults_to_current_glass() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.background_opacity, 50);
+        assert_eq!(cfg.background_blur, 60);
+    }
+
+    #[test]
+    fn background_opacity_and_blur_round_trip_through_config() {
+        let cfg = AppConfig {
+            background_opacity: 35,
+            background_blur: 0,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.background_opacity, 35);
+        assert_eq!(back.background_blur, 0);
+    }
 
     #[test]
     fn legacy_config_without_keep_last_results_defaults_to_keeping_results() {

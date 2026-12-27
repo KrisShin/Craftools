@@ -52,6 +52,8 @@ pub struct CraftoolsApp {
     pub(crate) theme_pref: ThemePreference,
     /// 系统当前是否处于浅色应用主题；仅作为 `System` 偏好的解析输入。
     pub(crate) system_light: bool,
+    /// Windows 当前系统强调色（sRGB）；读取失败时为 `None`，视觉回退品牌蓝。
+    pub(crate) system_accent: Option<[u8; 3]>,
     /// 解析后的实际渲染主题。
     pub(crate) theme: ThemeMode,
     /// 跨线程主题同步槽：原生窗口（OCR/启动器）实时跟随主题变化。
@@ -149,13 +151,16 @@ impl CraftoolsApp {
         glass_supported: bool,
     ) -> Self {
         let system_light = craftools_core::system_theme::system_uses_light_theme();
+        let system_accent = craftools_core::system_theme::read_system_accent_rgb();
         let theme_pref = ThemePreference::from_config(&config.theme);
         let theme = theme_pref.resolve(system_light);
-        let theme_sync = Arc::new(craftools_ui::ThemeSync::new(
+        let theme_sync = Arc::new(craftools_ui::ThemeSync::new_with_accent(
             ui_theme_mode(theme),
             glass_supported,
             glass_supported,
+            system_accent,
         ));
+        theme_sync.set_glass_tuning(config.background_opacity, config.background_blur);
         let launcher_window = LauncherWindowHandle::spawn(
             craftools_ui::LauncherModel::default(),
             Arc::clone(&theme_sync),
@@ -199,6 +204,7 @@ impl CraftoolsApp {
             view: View::Launcher,
             theme_pref,
             system_light,
+            system_accent,
             theme,
             theme_sync,
             query: String::new(),
@@ -744,8 +750,14 @@ impl CraftoolsApp {
     fn apply_theme_visual(&mut self, mode: ThemeMode) {
         self.theme = mode;
         self.glass_supported = winutil::backdrop_supported();
+        self.theme_sync.set_with_accent(
+            ui_theme_mode(mode),
+            self.glass_supported,
+            self.glass_supported,
+            self.system_accent,
+        );
         self.theme_sync
-            .set(ui_theme_mode(mode), self.glass_supported, self.glass_supported);
+            .set_glass_tuning(self.config.background_opacity, self.config.background_blur);
         self.launcher_dirty = true;
         self.settings_dirty = true;
     }
@@ -780,17 +792,25 @@ impl CraftoolsApp {
         self.set_theme_preference(pref, true);
     }
 
-    /// 接收系统主题变化通知：仅在偏好为“跟随系统”时自动切换，其他偏好只记录状态。
-    pub(crate) fn apply_system_theme(&mut self, system_light: bool) {
-        if self.system_light == system_light {
+    /// 接收系统主题与强调色变化通知：深浅色仅在偏好为“跟随系统”时切换实际模式；
+    /// 强调色始终跟随 Windows，无论偏好是跟随系统还是固定深/浅色。
+    pub(crate) fn apply_system_theme(&mut self, system_light: bool, system_accent: Option<[u8; 3]>) {
+        let light_changed = self.system_light != system_light;
+        let accent_changed = self.system_accent != system_accent;
+        if !light_changed && !accent_changed {
             return;
         }
         self.system_light = system_light;
-        if self.theme_pref == ThemePreference::System {
-            let mode = self.theme_pref.resolve(self.system_light);
-            self.apply_theme_visual(mode);
+        self.system_accent = system_accent;
+        let resolved = self.theme_pref.resolve(self.system_light);
+        let mode_changed = resolved != self.theme;
+        if mode_changed {
+            self.apply_theme_visual(resolved);
             self.run_search();
-            self.set_status(format!("已跟随系统主题切换为{}主题", mode.label()), true);
+            self.set_status(format!("已跟随系统主题切换为{}主题", resolved.label()), true);
+        } else if accent_changed {
+            self.apply_theme_visual(resolved);
+            self.set_status("已跟随系统强调色更新主题色", true);
         }
     }
 
@@ -810,8 +830,7 @@ impl CraftoolsApp {
             kind,
             engine,
             text,
-            palette: craftools_ui::Palette::for_mode(ui_theme_mode(self.theme))
-                .with_liquid(self.glass_supported),
+            palette: self.theme_sync.snapshot().palette(),
             backdrop: self.glass_supported,
             theme_sync: Some(Arc::clone(&self.theme_sync)),
         };
@@ -1520,7 +1539,7 @@ impl CraftoolsApp {
             AppEvent::ToggleAwake => self.toggle_awake(),
             AppEvent::SetAwake { minutes } => self.set_awake_duration(minutes),
             AppEvent::ToggleTheme => self.toggle_theme(),
-            AppEvent::SystemThemeChanged { light } => self.apply_system_theme(light),
+            AppEvent::SystemThemeChanged { light, accent } => self.apply_system_theme(light, accent),
             AppEvent::RebuildIndex => self.rebuild_index(),
             AppEvent::CheckUpdate => self.start_update_check(),
             AppEvent::Quit => {

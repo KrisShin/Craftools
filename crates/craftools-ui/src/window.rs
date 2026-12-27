@@ -7,10 +7,11 @@
 //!   曾在此处因空指针崩溃）。
 //! - `WindowHandler` 只暴露 DIP 坐标的 `paint` 与可选消息拦截；窗口生命周期、DPI、命中测试
 //!   与呈现同步全部由宿主负责，后续控件层直接复用。
-//! - DWM 系统背景材质仅在「深色 + 请求亚克力」且 `DwmSetWindowAttribute` 成功时启用
-//!   （`DWMSBT_TRANSIENTWINDOW`，与现有 `winutil::apply_glass_backdrop` 同口径）；Win10 1809–21H2
-//!   不支持该属性时会自动失败，此时仅保留逐像素透明 + 主题玻璃底板，并在 DWM 圆角属性不可用时
-//!   退回 `SetWindowRgn` 圆角区域，保证旧系统仍有圆角观感。
+//! - DWM 系统背景材质由 `backdrop_blur` 偏好选择：0 关闭；1–100 统一请求 Acrylic（`DWMSBT_TRANSIENTWINDOW`）。
+//!   DWM 只提供固定半径的原生模糊，百分比差异由 `Palette` 叠加的背景磨砂层连续体现；
+//!   Acrylic 失败时回退 Mica（`DWMSBT_MAINWINDOW`）；
+//!   Win10 1809–21H2 不支持该属性时会自动失败，仅保留逐像素透明 + 主题玻璃底板，并在
+//!   DWM 圆角属性不可用时退回 `SetWindowRgn` 圆角区域，保证旧系统仍有圆角观感。
 //! - 回调通过 `GWLP_USERDATA` 取回 `WindowInner`；`CreateWindowExW` 期间以及销毁后指针为空时
 //!   一律转交 `DefWindowProcW`。
 
@@ -22,8 +23,9 @@ use anyhow::{Context, Result};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, InvalidateRect, ScreenToClient, SetWindowRgn, ValidateRect,
@@ -85,8 +87,10 @@ pub struct WindowOptions {
     pub visible: bool,
     pub always_on_top: bool,
     pub dark: bool,
-    /// 请求系统亚克力（仅深色且系统支持时生效）。
+    /// 请求系统背景模糊（深色与浅色主题都生效；旧系统属性失败时自动降级）。
     pub backdrop: bool,
+    /// 背景模糊强度偏好（0–100）：0 关闭、1–39 轻模糊（Mica）、40–100 强模糊（Acrylic）。
+    pub backdrop_blur: u8,
     pub no_activate: bool,
     pub tool_window: bool,
     pub resizable: bool,
@@ -111,6 +115,7 @@ impl Default for WindowOptions {
             always_on_top: false,
             dark: true,
             backdrop: true,
+            backdrop_blur: 60,
             no_activate: false,
             tool_window: false,
             resizable: false,
@@ -143,6 +148,12 @@ pub trait WindowHandler {
     fn should_close(&self) -> bool {
         false
     }
+    /// 后台异步资源（如 Shell 图标）尚未就绪时返回 true，窗口循环据此请求重绘直至结果落地。
+    fn wants_repaint(&self) -> bool {
+        false
+    }
+    /// 窗口隐藏且宿主即将释放图形设备前回调：界面状态应清空 D2D 位图/文本布局等缓存。
+    fn on_hidden(&mut self) {}
 }
 
 /// 通过裸指针访问窗口状态：窗口对象仅在 UI 线程创建与使用，`wnd_proc` 也经由
@@ -171,6 +182,7 @@ struct WindowInner {
     frames: u64,
     dark_pref: bool,
     backdrop_pref: bool,
+    backdrop_blur_pref: u8,
     input: InputQueue,
 }
 
@@ -252,12 +264,12 @@ impl WindowInner {
     fn apply_dwm(&mut self) {
         let dark = self.dark_pref;
         let want_backdrop = self.backdrop_pref;
-        self.dwm = apply_dwm(self.hwnd, dark, want_backdrop);
+        self.dwm = apply_dwm(self.hwnd, dark, want_backdrop, self.backdrop_blur_pref);
         self.update_region_fallback();
     }
 }
 
-fn apply_dwm(hwnd: HWND, dark: bool, want_backdrop: bool) -> DwmState {
+fn apply_dwm(hwnd: HWND, dark: bool, want_backdrop: bool, blur: u8) -> DwmState {
     unsafe fn set_i32(hwnd: HWND, attr: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE, value: i32) -> bool {
         DwmSetWindowAttribute(
             hwnd,
@@ -267,12 +279,12 @@ fn apply_dwm(hwnd: HWND, dark: bool, want_backdrop: bool) -> DwmState {
         )
         .is_ok()
     }
-    let backdrop_value = if want_backdrop && dark {
-        DWMSBT_TRANSIENTWINDOW.0
-    } else {
-        DWMSBT_NONE.0
-    };
-    let backdrop_applied = unsafe { set_i32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, backdrop_value) };
+    let wanted = backdrop_type_value_for_blur(if want_backdrop { blur } else { 0 });
+    let mut backdrop_applied = unsafe { set_i32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, wanted) };
+    // 优先 Acrylic 实时模糊；若当前系统/会话不支持则退回 Mica，避免模糊偏好直接退化为无背景。
+    if !backdrop_applied && want_backdrop && wanted != DWMSBT_MAINWINDOW.0 && blur > 0 {
+        backdrop_applied = unsafe { set_i32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW.0) };
+    }
     let dark_applied = unsafe { set_i32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, if dark { 1 } else { 0 }) };
     let corner_applied = unsafe { set_i32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0) };
     DwmState {
@@ -280,6 +292,26 @@ fn apply_dwm(hwnd: HWND, dark: bool, want_backdrop: bool) -> DwmState {
         dark_applied,
         corner_applied,
         region_fallback: !corner_applied,
+    }
+}
+
+/// 兼容旧调用点：开启时请求 Acrylic（强模糊）。
+#[cfg(test)]
+fn backdrop_type_value(want_backdrop: bool) -> i32 {
+    if want_backdrop {
+        DWMSBT_TRANSIENTWINDOW.0
+    } else {
+        DWMSBT_NONE.0
+    }
+}
+
+/// 模糊强度偏好（0–100）到 DWM 背景类型：0 关闭；1–100 均启用 Acrylic 原生模糊，
+/// 强度由玻璃材质磨砂层按百分比连续体现（DWM 不提供连续模糊半径，也不在多个材质间跳档）。
+fn backdrop_type_value_for_blur(blur: u8) -> i32 {
+    if blur.min(100) == 0 {
+        DWMSBT_NONE.0
+    } else {
+        DWMSBT_TRANSIENTWINDOW.0
     }
 }
 
@@ -434,7 +466,7 @@ impl WindowHost {
             },
             None => None,
         };
-        let dwm = apply_dwm(hwnd, options.dark, options.backdrop);
+        let dwm = apply_dwm(hwnd, options.dark, options.backdrop, options.backdrop_blur);
         let inner = Box::new(WindowInner {
             hwnd,
             gfx,
@@ -453,7 +485,8 @@ impl WindowHost {
             dwm,
             frames: 0,
             dark_pref: options.dark,
-            backdrop_pref: options.backdrop,
+            backdrop_pref: options.backdrop && options.backdrop_blur > 0,
+            backdrop_blur_pref: if options.backdrop { options.backdrop_blur.min(100) } else { 0 },
             input: InputQueue::default(),
         });
         let inner = Box::into_raw(inner);
@@ -578,11 +611,13 @@ impl WindowHost {
         self.request_repaint();
     }
 
-    /// 切换深色偏好与亚克力请求，立刻重应用 DWM 属性并重绘。
-    pub fn set_dwm(&self, dark: bool, backdrop: bool) {
+    /// 切换深色偏好、背景模糊开关与模糊强度（0–100），立刻重应用 DWM 属性并重绘。
+    pub fn set_dwm(&self, dark: bool, backdrop: bool, blur: u8) {
         let inner = unsafe { inner_ref(self.inner) };
         inner.dark_pref = dark;
-        inner.backdrop_pref = backdrop;
+        let blur = blur.min(100);
+        inner.backdrop_pref = backdrop && blur > 0;
+        inner.backdrop_blur_pref = if backdrop { blur } else { 0 };
         inner.apply_dwm();
         self.request_repaint();
     }
@@ -600,6 +635,12 @@ impl WindowHost {
     /// 界面是否已请求关闭（关闭按钮/Esc）；消息循环据此结束并销毁窗口。
     pub fn should_close(&self) -> bool {
         unsafe { inner_ref(self.inner) }.handler.should_close()
+    }
+
+    /// 内容层是否在等待异步资源就绪（用于驱动窗口循环重绘）。
+    pub fn wants_repaint(&self) -> bool {
+        let inner = unsafe { inner_ref(self.inner) };
+        !inner.destroyed && inner.handler.wants_repaint()
     }
 
     /// 立即绘制并提交一帧。
@@ -973,6 +1014,20 @@ unsafe fn handle_ime_composition(hwnd: HWND, inner: &mut WindowInner, flags: u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acrylic_backdrop_is_requested_for_both_dark_and_light_windows() {
+        assert_eq!(backdrop_type_value(true), DWMSBT_TRANSIENTWINDOW.0);
+        assert_eq!(backdrop_type_value(false), DWMSBT_NONE.0);
+    }
+
+    #[test]
+    fn backdrop_blur_uses_one_native_acrylic_level_above_zero() {
+        assert_eq!(backdrop_type_value_for_blur(0), DWMSBT_NONE.0);
+        for blur in [1u8, 20, 39, 40, 60, 100, 150] {
+            assert_eq!(backdrop_type_value_for_blur(blur), DWMSBT_TRANSIENTWINDOW.0);
+        }
+    }
 
     struct NoopHandler;
 

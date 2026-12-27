@@ -363,6 +363,7 @@ where
         tool_window: true,
         dark: snap.is_dark(),
         backdrop: snap.backdrop,
+        backdrop_blur: snap.glass_blur,
         resizable: false,
         drag_band: PAD_TOP + HEADER_H,
         drag_exclude_right: PAD_X + CLOSE_SIZE + 8.0,
@@ -404,11 +405,14 @@ where
         let now_theme = theme_sync.snapshot();
         if now_theme != last_theme {
             last_theme = now_theme;
-            host.set_dwm(now_theme.is_dark(), now_theme.backdrop);
+            host.set_dwm(now_theme.is_dark(), now_theme.backdrop, now_theme.glass_blur);
         }
         let gen = bridge.model_generation();
         if gen != last_gen {
             last_gen = gen;
+            host.request_repaint();
+        }
+        if shown && host.wants_repaint() {
             host.request_repaint();
         }
         if !bridge.is_shutdown() {
