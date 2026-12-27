@@ -1,5 +1,6 @@
 //! 图形设备与渲染目标：进程内共享 D3D11/D2D1/DirectWrite/WIC 设备，
-//! 每窗口独立预乘交换链 + DirectComposition visual，另有基于 WIC 的离屏目标。
+//! 每窗口独立预乘交换链 + WinRT Composition 视觉树（底层 HostBackdrop 实时模糊、上层 D2D 内容），
+//! 另有基于 WIC 的离屏目标。
 //!
 //! 取舍：
 //! - 共享设备避免多窗口重复创建 D3D 设备与驱动上下文；每个窗口只保留自己的交换链、
@@ -12,6 +13,13 @@
 
 use anyhow::{anyhow, Context, Result};
 use windows::core::Interface;
+use windows::Foundation::Numerics::Vector2;
+use windows::System::DispatcherQueueController;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionBackdropBrush, CompositionSurfaceBrush, Compositor, ContainerVisual,
+    ICompositionSurface, SpriteVisual,
+};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -25,9 +33,7 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -40,8 +46,12 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapCacheOnLoad, WICBitmapLockWrite,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+};
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crate::color::Color;
 
@@ -60,6 +70,29 @@ fn ensure_com_initialized() {
             initialized.set(true);
         }
     });
+}
+
+thread_local! {
+    /// 每个窗口线程保留一个 DispatcherQueueController：WinRT Compositor 要求线程已初始化
+    /// DispatcherQueue；驻留到线程退出避免窗口隐藏/重现时反复创建销毁调度队列。
+    static DISPATCHER_QUEUE: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
+}
+
+fn ensure_dispatcher_queue() -> Result<()> {
+    DISPATCHER_QUEUE.with(|slot| {
+        if slot.borrow().is_none() {
+            let controller = unsafe {
+                CreateDispatcherQueueController(DispatcherQueueOptions {
+                    dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                    threadType: DQTYPE_THREAD_CURRENT,
+                    apartmentType: DQTAT_COM_NONE,
+                })
+            }
+            .context("CreateDispatcherQueueController 失败")?;
+            *slot.borrow_mut() = Some(controller);
+        }
+        Ok(())
+    })
 }
 
 /// 绘制上下文：窗口与离屏目标共用；坐标单位为 DIP，`dpi` 为缩放系数（96 DPI = 1.0）。
@@ -195,16 +228,26 @@ fn premul_bitmap_props() -> D2D1_BITMAP_PROPERTIES1 {
     }
 }
 
-/// 某窗口的 DComp 透明呈现目标（预乘 flip-sequential 交换链）。
+/// 某窗口的 WinRT Composition 透明呈现目标（预乘 flip-sequential 交换链）。
+/// 合成树自底向上：HostBackdrop 模糊层（按背景模糊/不透明度调视觉不透明度）→ D2D 内容层。
+/// 使用 WinRT DesktopWindowTarget + HostBackdropBrush 而非旧 IDCompositionDevice：旧 DComp
+/// 无法采样窗口背后的实时模糊，而 DWM 系统背板又固定不透明；HostBackdropBrush 在设置
+/// DWMWA_USE_HOSTBACKDROPBRUSH 后可对窗口背后内容做实时模糊，并可由 SpriteVisual.Opacity
+/// 连续调节显影强度，使模糊滑块 0→100% 不再出现透明到不透明的跳变。
 pub struct WindowSurface {
-    // 释放顺序：先释放引用目标位图与设备的接口，再释放交换链与 DComp 对象。
+    // 释放顺序：先释放引用目标位图与设备的接口，再释放交换链与合成对象。
     rt: ID2D1RenderTarget,
     context: ID2D1DeviceContext,
     target: Option<ID2D1Bitmap1>,
-    // DComp 对象仅用于维持合成关系，保持存活直到交换链释放
-    _visual: IDCompositionVisual,
-    _comp_target: IDCompositionTarget,
-    _dcomp: IDCompositionDevice,
+    _compositor: Compositor,
+    _comp_target: DesktopWindowTarget,
+    _root: ContainerVisual,
+    backdrop_visual: SpriteVisual,
+    _backdrop_brush: CompositionBackdropBrush,
+    _content_surface: ICompositionSurface,
+    _content_brush: CompositionSurfaceBrush,
+    _content_visual: SpriteVisual,
+    host_backdrop_supported: bool,
     swapchain: IDXGISwapChain1,
     width_px: u32,
     height_px: u32,
@@ -235,29 +278,92 @@ impl WindowSurface {
         let target = unsafe { context.CreateBitmapFromDxgiSurface(&surface, Some(&premul_bitmap_props())) }
             .context("从交换链创建 D2D 目标位图失败")?;
         unsafe { context.SetTarget(&target) };
-        let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&device.dxgi) }
-            .context("DCompositionCreateDevice 失败")?;
-        let comp_target = unsafe { dcomp.CreateTargetForHwnd(hwnd, true) }.context("CreateTargetForHwnd 失败")?;
-        let visual = unsafe { dcomp.CreateVisual() }.context("CreateVisual 失败")?;
-        unsafe {
-            visual.SetContent(&swapchain).context("SetContent 失败")?;
-            comp_target.SetRoot(&visual).context("SetRoot 失败")?;
-            dcomp.Commit().context("DComp Commit 失败")?;
-        }
+        ensure_dispatcher_queue()?;
+        let host_backdrop_supported = unsafe {
+            let on = 1i32;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &on as *const i32 as *const std::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+            .is_ok()
+        };
+        let compositor = Compositor::new().context("创建 WinRT Compositor 失败")?;
+        let desktop_interop: ICompositorDesktopInterop = compositor.cast().context("获取 ICompositorDesktopInterop 失败")?;
+        let comp_target = unsafe { desktop_interop.CreateDesktopWindowTarget(hwnd, true) }
+            .context("CreateDesktopWindowTarget 失败")?;
+        let root = compositor.CreateContainerVisual().context("CreateContainerVisual 失败")?;
+        root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })
+            .context("设置根 Visual 尺寸失败")?;
+        comp_target.SetRoot(&root).context("SetRoot 失败")?;
+        let backdrop_brush = compositor.CreateHostBackdropBrush().context("CreateHostBackdropBrush 失败")?;
+        let backdrop_visual = compositor.CreateSpriteVisual().context("CreateSpriteVisual(backdrop) 失败")?;
+        backdrop_visual
+            .SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })
+            .context("设置背景层尺寸失败")?;
+        backdrop_visual.SetBrush(&backdrop_brush).context("设置背景层 Brush 失败")?;
+        backdrop_visual.SetOpacity(0.0).context("初始化背景层不透明度失败")?;
+        root.Children()
+            .context("获取根 Children 失败")?
+            .InsertAtTop(&backdrop_visual)
+            .context("插入背景层失败")?;
+        let compositor_interop: ICompositorInterop = compositor.cast().context("获取 ICompositorInterop 失败")?;
+        let content_surface = unsafe { compositor_interop.CreateCompositionSurfaceForSwapChain(&swapchain) }
+            .context("CreateCompositionSurfaceForSwapChain 失败")?;
+        let content_brush = compositor
+            .CreateSurfaceBrushWithSurface(&content_surface)
+            .context("CreateSurfaceBrushWithSurface 失败")?;
+        let content_visual = compositor.CreateSpriteVisual().context("CreateSpriteVisual(content) 失败")?;
+        content_visual
+            .SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })
+            .context("设置内容层尺寸失败")?;
+        content_visual.SetBrush(&content_brush).context("设置内容层 Brush 失败")?;
+        root.Children()
+            .context("获取根 Children 失败")?
+            .InsertAtTop(&content_visual)
+            .context("插入内容层失败")?;
         let rt: ID2D1RenderTarget = context.cast().context("ID2D1DeviceContext → ID2D1RenderTarget 失败")?;
         Ok(Self {
             rt,
             context,
             target: Some(target),
-            _visual: visual,
+            _compositor: compositor,
             _comp_target: comp_target,
-            _dcomp: dcomp,
+            _root: root,
+            backdrop_visual,
+            _backdrop_brush: backdrop_brush,
+            _content_surface: content_surface,
+            _content_brush: content_brush,
+            _content_visual: content_visual,
+            host_backdrop_supported,
             swapchain,
             width_px: w,
             height_px: h,
         })
     }
 
+    /// 更新最底层 HostBackdrop 模糊层的视觉不透明度：不透明度与模糊偏好共同决定
+    /// 实时模糊背景在着色玻璃下方的显影强度（0 为清晰着色透明，100 为完整模糊）。
+    pub fn set_backdrop_tuning(&self, opacity: u8, blur: u8) -> Result<()> {
+        let target = if self.host_backdrop_supported {
+            crate::palette::backdrop_layer_opacity(opacity, blur)
+        } else {
+            0.0
+        };
+        self.backdrop_visual
+            .SetOpacity(target.clamp(0.0, 1.0))
+            .context("更新背景模糊层不透明度失败")
+    }
+
+    pub fn host_backdrop_supported(&self) -> bool {
+        self.host_backdrop_supported
+    }
+
+    /// 当前最底层 HostBackdrop 视觉的合成不透明度（供窗口测试断言调参已落到该层）。
+    pub fn backdrop_layer_opacity(&self) -> Result<f32> {
+        self.backdrop_visual.Opacity().context("读取背景模糊层不透明度失败")
+    }
     pub fn context(&self) -> &ID2D1DeviceContext {
         &self.context
     }

@@ -225,7 +225,9 @@ mod tests {
         assert!(p.glass.window.top.a < default.glass.window.top.a);
         let heavy = ThemeSync::new(ThemeMode::Dark, true, true);
         heavy.set_glass_tuning(10, 90);
-        assert!(heavy.snapshot().palette().glass.window.top.a > p.glass.window.top.a);
+        let heavy_palette = heavy.snapshot().palette();
+        assert_eq!(heavy_palette.glass_blur, 90);
+        assert_eq!(heavy_palette.glass.window.top, p.glass.window.top, "模糊只改变底层背景层，不抬高 D2D 底色");
     }
 
 }

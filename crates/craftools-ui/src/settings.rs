@@ -541,7 +541,7 @@ pub struct SettingsModel {
     pub notifications_enabled: bool,
     /// 背景不透明度偏好（0–100，默认 50 保持当前低不透明度着色玻璃）。
     pub background_opacity: u8,
-    /// 背景模糊强度偏好（0–100，0 关闭，1–100 逐级增强磨砂模糊）。
+    /// 背景模糊强度偏好（0–100，0 关闭，1–100 逐级增强实时背景模糊）。
     pub background_blur: u8,
     // 启动器与书签
     pub start_with_windows: bool,
@@ -1642,7 +1642,7 @@ fn tab_appearance(
     y += h + GAP;
 
     // 2) 背景外观：不透明度与模糊强度滑块实时预览并持久化
-    let bg_desc = "统一调整启动器、设置页、预览与接收确认小窗的玻璃底色不透明度与模糊强度；默认 50% / 60%。不透明度越高底色越实；模糊 0 关闭，1–100 逐级增强磨砂模糊观感（由轻到强）。";
+    let bg_desc = "统一调整启动器、设置页、预览与接收确认小窗的底层背景层不透明度与实时模糊；默认 50% / 60%。不透明度越高底色越实；模糊 0 关闭，1–100 逐级增强窗口背后内容的实时模糊（由轻到强）。";
     let bd_h = wrapped_height(ui, bg_desc, inner_w, 11.0, NORMAL);
     let slider_row_h = 26.0;
     let bh = CARD_PAD + 28.0 + 8.0 + bd_h + 10.0 + slider_row_h + 8.0 + slider_row_h + CARD_PAD;
@@ -4654,6 +4654,7 @@ where
         always_on_top: true,
         dark: snap.is_dark(),
         backdrop: snap.backdrop,
+        backdrop_opacity: snap.glass_opacity,
         backdrop_blur: snap.glass_blur,
         resizable: true,
         drag_band: DRAG_BAND,
@@ -4718,7 +4719,7 @@ where
         let now_theme = theme_sync.snapshot();
         if now_theme != last_theme {
             last_theme = now_theme;
-            host.set_dwm(now_theme.is_dark(), now_theme.backdrop, now_theme.glass_blur);
+            host.set_dwm(now_theme.is_dark(), now_theme.backdrop, now_theme.glass_opacity, now_theme.glass_blur);
         }
         let gen = bridge.model_generation();
         if gen != last_gen {

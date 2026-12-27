@@ -1698,6 +1698,7 @@ where
         always_on_top: true,
         dark: snap.is_dark(),
         backdrop: snap.backdrop,
+        backdrop_opacity: snap.glass_opacity,
         backdrop_blur: snap.glass_blur,
         resizable: true,
         drag_band: DRAG_BAND,
@@ -1755,7 +1756,7 @@ where
         let now_theme = theme_sync.snapshot();
         if now_theme != last_theme {
             last_theme = now_theme;
-            host.set_dwm(now_theme.is_dark(), now_theme.backdrop, now_theme.glass_blur);
+            host.set_dwm(now_theme.is_dark(), now_theme.backdrop, now_theme.glass_opacity, now_theme.glass_blur);
         }
         let gen = bridge.model_generation();
         if gen != last_gen {

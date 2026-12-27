@@ -1,4 +1,5 @@
-//! 无边框透明窗口宿主：D3D11/D2D + DirectComposition 呈现、DWM 亚克力与 Win10 圆角降级、
+//! 无边框透明窗口宿主：D3D11/D2D + WinRT Composition 呈现（底层 HostBackdrop 实时背景模糊）、
+//! DWM 圆角与 Win10 圆角降级、
 //! 每显示器 DPI v2 与窗口消息调度。
 //!
 //! 设计取舍：
@@ -7,10 +8,10 @@
 //!   曾在此处因空指针崩溃）。
 //! - `WindowHandler` 只暴露 DIP 坐标的 `paint` 与可选消息拦截；窗口生命周期、DPI、命中测试
 //!   与呈现同步全部由宿主负责，后续控件层直接复用。
-//! - DWM 系统背景材质由 `backdrop_blur` 偏好选择：0 关闭；1–100 统一请求 Acrylic（`DWMSBT_TRANSIENTWINDOW`）。
-//!   DWM 只提供固定半径的原生模糊，百分比差异由 `Palette` 叠加的背景磨砂层连续体现；
-//!   Acrylic 失败时回退 Mica（`DWMSBT_MAINWINDOW`）；
-//!   Win10 1809–21H2 不支持该属性时会自动失败，仅保留逐像素透明 + 主题玻璃底板，并在
+//! - 不再启用 DWM 原生背景材质（Acrylic/Mica）：系统背板不透明度固定且不可调，
+//!   0→1 会让窗口从低不透明度着色透明瞬间跳到不透明磨砂，并让不透明度滑块失去意义；
+//!   实时模糊改由窗口最底层 WinRT HostBackdrop 视觉按模糊/不透明度偏好连续显影，
+//!   D2D 只负责着色玻璃与界面内容；系统背板仍保持 `DWMSBT_NONE`。
 //!   DWM 圆角属性不可用时退回 `SetWindowRgn` 圆角区域，保证旧系统仍有圆角观感。
 //! - 回调通过 `GWLP_USERDATA` 取回 `WindowInner`；`CreateWindowExW` 期间以及销毁后指针为空时
 //!   一律转交 `DefWindowProcW`。
@@ -23,9 +24,8 @@ use anyhow::{Context, Result};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, InvalidateRect, ScreenToClient, SetWindowRgn, ValidateRect,
@@ -67,7 +67,7 @@ use crate::input::{CursorKind, FrameInput, InputEvent, InputQueue, Modifiers, Po
 /// 窗口宿主 DWM 属性应用结果，用于诊断与降级验证。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DwmState {
-    /// 系统亚克力背景材质（`DWMSBT_TRANSIENTWINDOW`）是否生效。
+    /// 系统背景材质（Acrylic/Mica）是否生效；当前统一关闭，恒为 false。
     pub backdrop_applied: bool,
     /// 深色标题栏/系统控件偏好是否生效。
     pub dark_applied: bool,
@@ -88,9 +88,11 @@ pub struct WindowOptions {
     pub visible: bool,
     pub always_on_top: bool,
     pub dark: bool,
-    /// 请求系统背景模糊（深色与浅色主题都生效；旧系统属性失败时自动降级）。
+    /// 保留的玻璃主题开关；系统背景材质已关闭，实时模糊由底层 WinRT HostBackdrop 层承担。
     pub backdrop: bool,
-    /// 背景模糊强度偏好（0–100）：0 关闭、1–39 轻模糊（Mica）、40–100 强模糊（Acrylic）。
+    /// 背景不透明度偏好（0–100，默认 50），与模糊偏好共同控制最底层背景层显影强度。
+    pub backdrop_opacity: u8,
+    /// 背景模糊强度偏好（0–100，默认 60）：0 不显影模糊层，1–100 连续增强实时背景模糊。
     pub backdrop_blur: u8,
     pub no_activate: bool,
     pub tool_window: bool,
@@ -116,6 +118,7 @@ impl Default for WindowOptions {
             always_on_top: false,
             dark: true,
             backdrop: true,
+            backdrop_opacity: 50,
             backdrop_blur: 60,
             no_activate: false,
             tool_window: false,
@@ -183,6 +186,7 @@ struct WindowInner {
     frames: u64,
     dark_pref: bool,
     backdrop_pref: bool,
+    backdrop_opacity_pref: u8,
     backdrop_blur_pref: u8,
     input: InputQueue,
 }
@@ -235,12 +239,23 @@ impl WindowInner {
         let h = (rect.bottom - rect.top).max(1) as u32;
         let surface = gfx.create_window_surface(self.hwnd, w, h)?;
         surface.set_dpi((self.scale * 96.0).round().max(96.0));
+        let _ = surface.set_backdrop_tuning(self.backdrop_opacity_pref, self.effective_backdrop_blur());
         self.width_dip = w as f32 / self.scale.max(0.1);
         self.height_dip = h as f32 / self.scale.max(0.1);
         self.surface = Some(surface);
         self.gfx = Some(gfx);
         self.update_region_fallback();
         Ok(())
+    }
+
+    fn effective_backdrop_blur(&self) -> u8 {
+        if self.backdrop_pref { self.backdrop_blur_pref } else { 0 }
+    }
+
+    fn sync_backdrop_tuning(&self) {
+        if let Some(surface) = self.surface.as_ref() {
+            let _ = surface.set_backdrop_tuning(self.backdrop_opacity_pref, self.effective_backdrop_blur());
+        }
     }
 
     fn update_region_fallback(&self) {
@@ -266,6 +281,7 @@ impl WindowInner {
         let dark = self.dark_pref;
         let want_backdrop = self.backdrop_pref;
         self.dwm = apply_dwm(self.hwnd, dark, want_backdrop, self.backdrop_blur_pref);
+        self.sync_backdrop_tuning();
         self.update_region_fallback();
     }
 }
@@ -281,11 +297,10 @@ fn apply_dwm(hwnd: HWND, dark: bool, want_backdrop: bool, blur: u8) -> DwmState 
         .is_ok()
     }
     let wanted = backdrop_type_value_for_blur(if want_backdrop { blur } else { 0 });
-    let mut backdrop_applied = unsafe { set_i32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, wanted) };
-    // 优先 Acrylic 实时模糊；若当前系统/会话不支持则退回 Mica，避免模糊偏好直接退化为无背景。
-    if !backdrop_applied && want_backdrop && wanted != DWMSBT_MAINWINDOW.0 && blur > 0 {
-        backdrop_applied = unsafe { set_i32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW.0) };
-    }
+    // 始终写回 NONE：即使曾由旧版本/外部设置过系统背板，也要确保切换主题后
+    // 不会再叠加一层固定不透明度的系统材质。
+    let _ = unsafe { set_i32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, wanted) };
+    let backdrop_applied = false;
     let dark_applied = unsafe { set_i32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, if dark { 1 } else { 0 }) };
     let corner_applied = unsafe { set_i32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0) };
     DwmState {
@@ -296,24 +311,11 @@ fn apply_dwm(hwnd: HWND, dark: bool, want_backdrop: bool, blur: u8) -> DwmState 
     }
 }
 
-/// 兼容旧调用点：开启时请求 Acrylic（强模糊）。
-#[cfg(test)]
-fn backdrop_type_value(want_backdrop: bool) -> i32 {
-    if want_backdrop {
-        DWMSBT_TRANSIENTWINDOW.0
-    } else {
-        DWMSBT_NONE.0
-    }
-}
-
-/// 模糊强度偏好（0–100）到 DWM 背景类型：0 关闭；1–100 均启用 Acrylic 原生模糊，
-/// 强度由玻璃材质磨砂层按百分比连续体现（DWM 不提供连续模糊半径，也不在多个材质间跳档）。
-fn backdrop_type_value_for_blur(blur: u8) -> i32 {
-    if blur.min(100) == 0 {
-        DWMSBT_NONE.0
-    } else {
-        DWMSBT_TRANSIENTWINDOW.0
-    }
+/// 模糊强度偏好（0–100）到 DWM 背景类型：原生 Acrylic/Mica 材质不透明度固定，
+/// 0 与 1% 之间会产生透明→不透明的断崖，因此统一关闭系统背板；实时模糊由
+/// `gfx::WindowSurface` 的最底层 WinRT HostBackdrop 视觉按百分比连续显影。
+fn backdrop_type_value_for_blur(_blur: u8) -> i32 {
+    DWMSBT_NONE.0
 }
 
 static DPI_INIT: Once = Once::new();
@@ -456,6 +458,12 @@ impl WindowHost {
             Some(g) => match g.create_window_surface(hwnd, width_px as u32, height_px as u32) {
                 Ok(s) => {
                     s.set_dpi(dpi as f32);
+                    let effective_blur = if options.backdrop && options.backdrop_blur > 0 {
+                        options.backdrop_blur.min(100)
+                    } else {
+                        0
+                    };
+                    let _ = s.set_backdrop_tuning(options.backdrop_opacity, effective_blur);
                     Some(s)
                 }
                 Err(e) => {
@@ -487,6 +495,7 @@ impl WindowHost {
             frames: 0,
             dark_pref: options.dark,
             backdrop_pref: options.backdrop && options.backdrop_blur > 0,
+            backdrop_opacity_pref: options.backdrop_opacity.min(100),
             backdrop_blur_pref: if options.backdrop { options.backdrop_blur.min(100) } else { 0 },
             input: InputQueue::default(),
         });
@@ -658,12 +667,14 @@ impl WindowHost {
         self.request_repaint();
     }
 
-    /// 切换深色偏好、背景模糊开关与模糊强度（0–100），立刻重应用 DWM 属性并重绘。
-    pub fn set_dwm(&self, dark: bool, backdrop: bool, blur: u8) {
+    /// 切换深色偏好、背景开关、不透明度与模糊强度（0–100），立刻重应用 DWM 属性、
+    /// 更新最底层背景模糊层并重绘。
+    pub fn set_dwm(&self, dark: bool, backdrop: bool, opacity: u8, blur: u8) {
         let inner = unsafe { inner_ref(self.inner) };
         inner.dark_pref = dark;
         let blur = blur.min(100);
         inner.backdrop_pref = backdrop && blur > 0;
+        inner.backdrop_opacity_pref = opacity.min(100);
         inner.backdrop_blur_pref = if backdrop { blur } else { 0 };
         inner.apply_dwm();
         self.request_repaint();
@@ -1063,16 +1074,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn acrylic_backdrop_is_requested_for_both_dark_and_light_windows() {
-        assert_eq!(backdrop_type_value(true), DWMSBT_TRANSIENTWINDOW.0);
-        assert_eq!(backdrop_type_value(false), DWMSBT_NONE.0);
-    }
-
-    #[test]
-    fn backdrop_blur_uses_one_native_acrylic_level_above_zero() {
-        assert_eq!(backdrop_type_value_for_blur(0), DWMSBT_NONE.0);
-        for blur in [1u8, 20, 39, 40, 60, 100, 150] {
-            assert_eq!(backdrop_type_value_for_blur(blur), DWMSBT_TRANSIENTWINDOW.0);
+    fn native_backdrop_is_disabled_at_every_blur_value_to_avoid_opacity_cliff() {
+        for blur in [0u8, 1, 20, 39, 40, 60, 100, 150] {
+            assert_eq!(backdrop_type_value_for_blur(blur), DWMSBT_NONE.0);
         }
     }
 
@@ -1103,6 +1107,45 @@ mod tests {
             .ensure_surface()
             .expect("再次显示时重建图形设备");
         assert!(host.size_px().0 > 0 && host.size_px().1 > 0);
+    }
+
+    #[test]
+    fn backdrop_layer_opacity_follows_opacity_and_blur_preferences() {
+        let options = WindowOptions {
+            title: "Craftools · 背景层测试".to_string(),
+            visible: false,
+            backdrop: true,
+            backdrop_opacity: 50,
+            backdrop_blur: 60,
+            ..Default::default()
+        };
+        let host = WindowHost::new_auto(options, Box::new(NoopHandler)).expect("创建隐藏宿主");
+        unsafe { inner_ref(host.inner) }.ensure_surface().expect("创建设备与呈现目标");
+        let layer_opacity = |host: &WindowHost| -> f32 {
+            let inner = unsafe { inner_ref(host.inner) };
+            inner
+                .surface
+                .as_ref()
+                .expect("呈现目标应存在")
+                .backdrop_layer_opacity()
+                .expect("读取底层模糊层不透明度")
+        };
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(
+            approx(layer_opacity(&host), crate::palette::backdrop_layer_opacity(50, 60)),
+            "初始背景模糊层应使用窗口选项中的不透明度与模糊偏好"
+        );
+        host.set_dwm(true, true, 0, 60);
+        assert!(
+            approx(layer_opacity(&host), crate::palette::backdrop_layer_opacity(0, 60)),
+            "不透明度偏好应作用于最底层背景模糊层"
+        );
+        host.set_dwm(true, true, 100, 100);
+        assert!(approx(layer_opacity(&host), 1.0), "100% 模糊应完全显影底层模糊层");
+        host.set_dwm(true, true, 100, 0);
+        assert_eq!(layer_opacity(&host), 0.0, "模糊 0% 应完全隐藏底层模糊层");
+        host.set_dwm(true, false, 100, 100);
+        assert_eq!(layer_opacity(&host), 0.0, "关闭背景开关后底层模糊层应隐藏");
     }
 
     #[test]

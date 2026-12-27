@@ -601,6 +601,7 @@ where
         .map(|t| t.is_dark())
         .unwrap_or_else(|| config.palette.is_dark());
     let backdrop = initial_theme.map(|t| t.backdrop).unwrap_or(config.backdrop);
+    let backdrop_opacity = initial_theme.map(|t| t.glass_opacity).unwrap_or(50);
     let backdrop_blur = initial_theme.map(|t| t.glass_blur).unwrap_or(60);
     let theme_sync = config.theme_sync.clone();
     let options = WindowOptions {
@@ -611,6 +612,7 @@ where
         always_on_top: true,
         dark,
         backdrop,
+        backdrop_opacity,
         backdrop_blur,
         resizable: true,
         drag_band: DRAG_BAND,
@@ -628,7 +630,7 @@ where
             let snap = sync.snapshot();
             if last_theme != Some(snap) {
                 last_theme = Some(snap);
-                host.set_dwm(snap.is_dark(), snap.backdrop, snap.glass_blur);
+                host.set_dwm(snap.is_dark(), snap.backdrop, snap.glass_opacity, snap.glass_blur);
                 host.request_repaint();
             }
         }

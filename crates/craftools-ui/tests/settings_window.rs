@@ -803,6 +803,34 @@ fn text_message_modal_uses_tinted_translucent_glass_in_dark_and_light() {
 }
 
 #[test]
+fn modal_tint_stays_stable_when_blur_changes_because_real_blur_lives_in_host_layer() {
+    let incoming = drop_incoming_text_message();
+    let (dw, dh) = craftools_ui::settings::incoming_dialog_size(&incoming);
+    let render = |mode: ThemeMode, blur: u8| {
+        let mut model = base_model(SettingsTab::Drop);
+        model.drop = running_drop_view();
+        model.drop.incoming = Some(incoming.clone());
+        let mut h = Harness::with_theme(model, mode);
+        h.palette = Palette::for_mode(mode)
+            .with_liquid(true)
+            .with_glass_tuning(50)
+            .with_glass_blur(blur);
+        h.idle();
+        h.render_sized(dw, dh, &FrameInput::default())
+            .read_rgba()
+            .expect("读取像素")
+    };
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let zero = render(mode, 0);
+        let full = render(mode, 100);
+        assert_eq!(
+            zero, full,
+            "{mode:?} 背景模糊由窗口最底层 HostBackdrop 层呈现，D2D 卡片不应随 blur 变白或叠加磨砂层"
+        );
+    }
+}
+
+#[test]
 fn appearance_background_sliders_emit_live_opacity_and_blur_commands() {
     let mut h = Harness::new(base_model(SettingsTab::Appearance));
     h.idle();

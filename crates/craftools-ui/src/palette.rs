@@ -100,7 +100,7 @@ pub struct Palette {
     pub liquid: bool,
     /// 背景不透明度偏好（0–100，50 为默认基准）
     pub glass_opacity: u8,
-    /// 背景模糊偏好（0–100，默认 60；叠加在系统背景模糊之上的磨砂层强度）
+    /// 背景模糊偏好（0–100，默认 60；最底层实时背景模糊层的显影强度）
     pub glass_blur: u8,
     pub glass: GlassSystem,
 }
@@ -307,29 +307,13 @@ impl Palette {
         glass_opacity_factor(self.glass_opacity)
     }
 
-    /// 按背景模糊偏好（0–100）在背景材质上叠加逐级增强的冷色磨砂薄雾。
-    /// Windows DWM 只提供固定强度的 Acrylic 模糊，无法连续改变模糊半径；
-    /// 因此 1–100 统一开启原生模糊，并由这里的磨砂层按百分比连续调整观感，
-    /// 避免滑块只在某一档位跳变。只改背景材质，不缩放按钮与文字。
+    /// 记录背景模糊偏好（0–100）。真正的模糊由窗口最底层 WinRT HostBackdrop 图层
+    /// 按 [`backdrop_layer_opacity`] 调整视觉不透明度呈现，不再在 D2D 材质上叠加白色磨砂层
+    /// （那只会发白而不会模糊被遮挡内容）。
     pub fn with_glass_blur(mut self, blur: u8) -> Self {
         self.glass_blur = blur.min(100);
-        let veil = glass_blur_veil(self.glass_blur, self.is_dark());
-        apply_blur_veil_spec(&mut self.glass.window, veil);
-        apply_blur_veil_spec(&mut self.glass.panel, veil);
-        apply_blur_veil_spec(&mut self.glass.floating, veil);
-        apply_blur_veil_spec(&mut self.glass.recessed, veil);
-        self.glass_bg = self.glass.window.top;
-        self.glass_card = self.glass.panel.top;
-        self.glass_rim = self.glass.window.rim_a;
-        self.glass_specular = self.glass.window.specular;
         self
     }
-
-    /// 把当前 `glass_blur` 对应的磨砂薄雾叠加到单个材质（自绘模态窗等复用）。
-    pub fn apply_blur_veil(&self, spec: &mut MaterialSpec) {
-        apply_blur_veil_spec(spec, glass_blur_veil(self.glass_blur, self.is_dark()));
-    }
-
     /// 当前背景模糊偏好（0–100）。
     pub fn glass_blur(&self) -> u8 {
         self.glass_blur
@@ -455,49 +439,20 @@ pub fn glass_opacity_factor(opacity: u8) -> f32 {
     }
 }
 
-/// 背景模糊偏好 -> 叠加在系统模糊上的磨砂薄雾色（预乘 RGBA）。
-/// 0 不叠加；1–100 线性增强（深色冷灰蓝、浅色白雾），每 1% 都产生可区分的 alpha 变化。
-fn apply_blur_veil_spec(spec: &mut MaterialSpec, veil: Color) {
-    if veil.a == 0 {
-        return;
-    }
-    spec.top = over_premul(spec.top, veil);
-    spec.bottom = over_premul(spec.bottom, veil);
-}
-
-pub fn glass_blur_veil(blur: u8, dark: bool) -> Color {
+/// 背景不透明度与模糊偏好 -> 最底层 HostBackdrop 模糊层 SpriteVisual 的视觉不透明度。
+/// Windows HostBackdropBrush 只提供固定半径模糊，无法直接调节模糊半径；这里让模糊层
+/// 从全透明逐渐显影到完整模糊背景：0% 为原低不透明度着色玻璃（清晰但有色），1% 仅
+/// 轻微叠加（不再出现透明到不透明断崖），60% 已明显模糊，100% 达到完整模糊；同时乘以
+/// 不透明度缩放系数，让两个滑块共同作用于同一底层背景层，而不是在 D2D 材质上叠白雾。
+pub fn backdrop_layer_opacity(opacity: u8, blur: u8) -> f32 {
     let t = blur.min(100) as f32 / 100.0;
     if t <= 0.0 {
-        return Color::TRANSPARENT;
+        return 0.0;
     }
-    let (r, g, b, max_a) = if dark {
-        (138, 157, 190, 32.0)
-    } else {
-        (255, 255, 255, 48.0)
-    };
-    let a = (t * max_a).round().clamp(0.0, 255.0) as u8;
-    if a == 0 {
-        return Color::TRANSPARENT;
-    }
-    Color::premul(r, g, b, a)
+    let reveal = 1.0 - (1.0 - t).powi(2);
+    let gate = glass_opacity_factor(opacity).clamp(0.0, 1.0);
+    (reveal * gate).clamp(0.0, 1.0)
 }
-
-/// 预乘颜色叠加：把 `src` 覆盖在 `dst` 之上，保持各分量不超过 alpha。
-fn over_premul(dst: Color, src: Color) -> Color {
-    if src.a == 0 {
-        return dst;
-    }
-    let inv = 1.0 - src.a as f32 / 255.0;
-    let mix = |s: u8, d: u8| -> u8 {
-        (s as f32 + d as f32 * inv).round().clamp(0.0, 255.0) as u8
-    };
-    let a = mix(src.a, dst.a);
-    let r = mix(src.r, dst.r).min(a);
-    let g = mix(src.g, dst.g).min(a);
-    let b = mix(src.b, dst.b).min(a);
-    Color::from_rgba_premultiplied(r, g, b, a)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,22 +475,32 @@ mod tests {
     }
 
     #[test]
-    fn glass_blur_tuning_produces_continuous_frost_change_for_both_themes() {
+    fn backdrop_blur_layer_reveals_real_blur_gradually_without_opacity_cliff() {
+        assert_eq!(backdrop_layer_opacity(50, 0), 0.0, "0% 不启用底层模糊");
+        let one = backdrop_layer_opacity(50, 1);
+        assert!(one > 0.0 && one < 0.05, "1% 只能轻微显影模糊层：{one}");
+        let mut prev = one;
+        for b in 2u8..=100 {
+            let v = backdrop_layer_opacity(50, b);
+            assert!(v >= prev, "blur {b} should not drop layer opacity: {v} < {prev}");
+            prev = v;
+        }
+        let mid = backdrop_layer_opacity(50, 60);
+        let full = backdrop_layer_opacity(50, 100);
+        assert!((0.75..=0.9).contains(&mid), "60% 应明显显影模糊层：{mid}");
+        assert!((full - 1.0).abs() < f32::EPSILON, "100% 应完全显示模糊层：{full}");
+        // 不透明度同样控制底层背景层：0% 几乎不显影，50% 完整，100% 不继续放大。
+        assert!(backdrop_layer_opacity(0, 60) < mid * 0.25);
+        assert_eq!(backdrop_layer_opacity(100, 60), mid);
+        // 模糊不再通过给 D2D 玻璃叠白雾实现：不同 blur 下底色不应被抬高。
         for base in [Palette::dark(), Palette::light()] {
-            let mut prev_a = base.glass.window.top.a;
-            assert_eq!(base.clone().with_glass_blur(0).glass.window.top.a, prev_a);
-            for b in [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100] {
-                let p = base.clone().with_glass_blur(b);
-                let a = p.glass.window.top.a;
-                assert!(a > prev_a, "blur {b} should raise frost alpha: {a} <= {prev_a}");
-                assert!(p.glass.panel.top.a > base.glass.panel.top.a);
-                assert_eq!(p.glass.accent.top, base.glass.accent.top);
-                assert_eq!(p.glass.control.top, base.glass.control.top);
-                prev_a = a;
-            }
+            let zero = base.glass.window.top;
+            let full_palette = base.clone().with_glass_blur(100);
+            assert_eq!(full_palette.glass.window.top, zero);
+            assert_eq!(full_palette.glass_blur, 100);
+            assert_eq!(base.glass_blur, 60);
         }
     }
-
     #[test]
     fn dark_and_light_palettes_expose_matching_glass_fields() {
         let d = Palette::dark();
