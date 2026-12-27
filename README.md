@@ -33,6 +33,15 @@ Craftools 是 **TopUtils · 顶尖工具**（[https://toputils.top](https://topu
 
 > 只保留线上最新版与当前待发布版；完整历史见 [docs/release-notes.md](docs/release-notes.md)。
 
+### v0.9.1（待发布）
+
+- 界面统一为原生窗口渲染：启动器、设置、视频编辑、独立预览与 OCR/二维码结果窗口观感一致；隐藏窗口释放图形设备与位图缓存，预览与图标缓存设有容量上限，长期驻留内存更稳定。
+- 外观支持跟随系统主题与 Windows 系统强调色；新增「背景外观」卡片：背景不透明度与背景模糊两个滑块共同控制窗口最底层背景层，深色底板黑灰、浅色底板灰白，背景模糊实时模糊窗口背后内容并连续显影（0% 关闭，1–100% 平滑增强）。
+- 新增「关闭通知模式」，关闭后所有后台操作不再弹出系统托盘气泡；新增 LocalSend 局域网互传、文字消息预览与「复制文字」；接收确认小窗改为单张填满窗口的卡片，去掉外圈边框容器。
+- 启动器恢复真实品牌 Logo 与系统应用/文件图标，应用固定排在顶部单排格子，快捷方式支持按目标程序名与目录关键词搜索；托盘右键菜单更紧凑并恢复系统原生菜单字体。
+- 截图 OCR 改用独立「文字识别 · 大爆炸」结果窗口（支持词块选择与编辑，优先 PP-OCRv6、回退系统 OCR），新增二维码识别；调整选区大小时工具条保持原位；组件包资产可从公开仓库直接下载安装。
+- 外部程序经短命代理打开，不再把目标应用内存计入 Craftools 进程组；修复长设置页滚动到底部内容被裁剪的问题。
+
 ### v0.8.1 (2026-12-25)
 
 - 截图批注十字中心的笔画粗细预览圆改为与十字合并为同一硬件光标：严格跟随鼠标、圆覆盖十字并保持当前画笔颜色（修复红圆与白色十字重合处异常反绿）；托盘右键菜单「搜索」「截图」显示当前绑定的快捷键。
@@ -83,7 +92,7 @@ pwsh -NoProfile -File .\scripts\package-release.ps1
 pwsh -NoProfile -File .\scripts\package-release.ps1 -Mirror
 ```
 
-生成 `Output\Craftools-v0.8.1-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
+生成 `Output\Craftools-v0.9.1-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
 `-Mirror` 只对本次 cargo 命令生效，不写入任何配置文件。
 
 ### NSIS 安装包（单用户，无需管理员权限）
@@ -96,7 +105,7 @@ pwsh -NoProfile -File .\scripts\build-installer.ps1
 pwsh -NoProfile -File .\scripts\build-installer.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.8.1-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
+生成 `Output\Craftools-v0.9.1-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
 
 ### MSIX 安装包（Microsoft Store）
 
@@ -110,7 +119,7 @@ pwsh -NoProfile -File .\scripts\build-msix.ps1 -IdentityName "<Name>" -Publisher
 pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.8.1-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`）。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。
+生成 `Output\Craftools-v0.9.1-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`）。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。
 
 本地侧载测试（自签名证书需管理员写入本机信任存储，或开启开发者模式）：
 
@@ -140,7 +149,7 @@ pwsh -NoProfile -File .\build.ps1 -SkipTests -Install -Mirror
 
 push、pull_request 与手动触发均不会运行该工作流。MSIX 默认使用 `scripts/build-msix.ps1` 的占位包标识；可在仓库 Settings → Variables 设置 `CRAFTOOLS_MSIX_IDENTITY` 与 `CRAFTOOLS_MSIX_PUBLISHER` 覆盖为合作伙伴中心预占值。
 
-## 当前实现与实测（v0.8.1）
+## 当前实现与实测（v0.9.1）
 
 > 用户可感知的版本变更见「近期更新」与 `docs/release-notes.md`；以下为各模块实现状态与实测数据汇总。
 
@@ -150,7 +159,7 @@ push、pull_request 与手动触发均不会运行该工作流。MSIX 默认使�
 - 组件包（craftools-packs）：manifest / 本地或 HTTP 下载 / SHA-256 / 安全解压 / 安装卸载；内置 ONNX Runtime (CPU)、PP-OCRv6 Mobile 与 MI-GAN 图像修补模型三条组件定义，资产托管在魔搭社区仓库 `KrisShin/Craftools-Packs`（真实下载地址与 SHA-256，安装时从该仓库按需下载）；安装 ONNX Runtime 与 PP-OCRv6 后截图 OCR 自动切换为 PP-OCRv6，无需重启或额外设置。
 - 保持唤醒（craftools-core::awake）：类似 PowerToys Awake，通过 `SetThreadExecutionState` 临时阻止系统睡眠/熄屏，不修改 Windows 电源计划；支持“仅保持系统唤醒（屏幕可关闭）/ 保持系统与屏幕唤醒”，时长可选无限期、30 分钟、1/2/4/8 小时；可在设置页或托盘菜单开关，状态栏只显示保持唤醒徽章、不显示倒计时；定时模式按系统空闲时间（`GetLastInputInfo`）计时，从最后一次鼠标/键盘操作后开始倒计时，任何输入都会重置计时，空闲满设定时长后自动关闭；退出自动恢复。
 - 界面图标与应用图标：`craftools-icons` 提供 52 个自绘单色 SVG 图标（`crates/craftools-icons/icons/*.svg`），启动器与设置页按钮/小节标题、预览打开按钮、截图工具条按钮（含圆形/画笔/OCR/二维码）均已使用；应用自身图标（带 TopUtils 角标）编入 exe 并用于窗口、任务栏与系统托盘。
-- 应用壳（craftools-app）：托盘、全局热键（默认 Alt+Space / F1 / F3 / F9，另有保持唤醒/设置/主题/重建索引/检查更新/退出 6 项可选绑定，全部可自定义）、egui 无边框搜索启动器、快捷预览（图片/文本/视频首帧/PDF 首页/Word/Excel/PowerPoint/ODF/音频标签与封面/ZIP 条目/系统缩略图）、设置页、简单更新器；支持 `--settings` 启动直接进入设置页。窗口标题与托盘提示为 `Craftools · TopUtils`，关于页展示 TopUtils 品牌与 `https://toputils.top` 链接。Release 版 `Craftools.exe` 约 6.95 MB（7,289,856 字节，不含本轮新增图标资源与改名后体积变化）；启动完成索引后空闲 CPU 0.00（单核秒级增量），私有内存稳定在约 199 MB（工作集约 162 MB，其中包含 egui/OpenGL 上下文开销）。
+- 应用壳（craftools-app）：托盘、全局热键（默认 Alt+Space / F1 / F3 / F9，另有保持唤醒/设置/主题/重建索引/检查更新/退出 6 项可选绑定，全部可自定义）、原生无边框搜索启动器、快捷预览（图片/文本/视频首帧/PDF 首页/Word/Excel/PowerPoint/ODF/音频标签与封面/ZIP 条目/系统缩略图）、设置页、简单更新器；支持 `--settings` 启动直接进入设置页。窗口标题与托盘提示为 `Craftools · TopUtils`，关于页展示 TopUtils 品牌与 `https://toputils.top` 链接。界面改用原生窗口渲染后不再常驻 OpenGL 上下文，隐藏窗口时释放图形设备与位图缓存，长期驻留内存更稳定。
 - 界面重构（参考 Tools3000 产品形态，原创实现）：深色/浅色双主题（可切换并持久化，并可跟随 Windows 应用主题与系统强调色）、圆角卡片与强调色控件、命令面板式启动器（品牌头部、快捷操作栏、分类标签、文件类型彩色图标、行内打开/定位/复制路径、Toast 提示、状态徽章与扫描进度条）、左侧导航 + 分组卡片的设置页；内置 50 个自绘 SVG 图标。
 - 启动器增强：`app:` 开始菜单应用搜索、`cmd:` 内置命令（截图/贴图/录屏/保持唤醒/设置/主题/重建索引/检查更新/退出）、`bm:` 本地书签（设置页管理）、`content:` 文本文件内容全文检索（≤ 2 MB，有界扫描）；分类过滤（全部/文件/应用/命令/书签/笔记）；Tab 或 Space 打开/关闭独立预览窗口（启动器结果列表保持满宽，预览窗优先贴在启动器侧边并按屏幕剩余空间放大、置顶不抢焦点、可拖动）；结果图标通过 Windows Shell 提取文件默认打开应用图标/目录与应用图标（含 Store 打包应用徽标，失败回退内置图标）；快捷计算（算术表达式结果置顶，Enter 复制）；快捷笔记（`note:` 前缀查看/搜索/保存，缓存 `%LOCALAPPDATA%\Craftools\notes.json`；旧版已有笔记首次加载默认迁移为固定，固定笔记常驻搜索框下方标签条、点击标签即可解除固定并持久化，解除后仍保留在「笔记」分类与搜索中；点击「笔记」分类空查询列出全部笔记并按固定优先排序；设置页可删除/置顶/编辑多行详细描述，描述参与搜索并显示在结果行与固定标签悬停提示中，固定标签以高亮样式展示）；搜索框右侧「+笔记」将当前输入保存为普通笔记（不清空输入）；图钉按钮将当前输入直接保存为置顶笔记，置顶笔记常显在搜索结果顶部（关键词不匹配也保留），结果行与设置页可解除/重新置顶；修复 `app:` 前缀结果混入命令/书签/笔记；设置页索引仅保留索引状态、重建按钮与跳过搜索黑名单（排除规则），隐藏索引根目录；设置页快捷键列表固定行高垂直对齐；设置页新增「保留上一次搜索结果」开关（关闭后隐藏窗口即清空查询与结果）；顶栏与页脚更紧凑（字号、内边距与按钮尺寸缩小），页脚新增本程序内存占用（专用工作集，与任务管理器一致）显示；配置保存时同步写本地备份 `config.backup.json`，主配置丢失自动恢复，解析失败仍回退默认且不覆盖原文件；安装/升级/覆盖安装与卸载默认保留配置目录与 `notes.json`。
 - 补齐项：设置页显示“本次跳过 N 条排除项”、组件包本地 zip 离线导入、主题与保持唤醒配置持久化。
