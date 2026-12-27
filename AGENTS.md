@@ -59,7 +59,7 @@
 
 Windows 10（1809+）/ Windows 11 x64 原生桌面效率工具，单进程常驻托盘：秒搜启动器（`Alt+Space`）、预览（`Space`）、截图/标注/贴图（`F1` / `F3`）、录屏（`F9`）、保持唤醒、可选组件包与手动更新，全部离线优先，不请求管理员权限。
 
-- 当前版本 `0.1.0`（已打 tag `v0.1.0`），tag 之后有健壮性加固、NSIS 安装器与界面重构等待发布改动；MIT 许可。
+- 最新发布版本 tag每次从远程仓库拉取，tag 之后有健壮性加固、NSIS 安装器与界面重构等待发布改动；MIT 许可。
 - 源码按 7 个 crate 划分（`Cargo.toml` workspace，`edition = 2021`）：
   - `crates/t10-core`：`config.rs` / `hotkeys.rs` / `paths.rs` / `logging.rs` / `single_instance.rs` / `awake.rs` / `updater.rs`；
   - `crates/t10-index`：`format.rs`（20 B 记录 + 名字池，分块 mmap）/ `builder.rs` / `query.rs` / `delta.rs` / `watcher.rs` / `reconcile.rs` / `rules.rs` / `engine.rs`；契约见 `docs/ARCHITECTURE.md` §3.2 与 `docs/INDEX_FORMAT.md`；
