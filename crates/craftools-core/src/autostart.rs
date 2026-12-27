@@ -302,6 +302,16 @@ mod tests {
     }
 
     #[test]
+    fn msix_startup_task_only_counts_enabled_and_policy_enabled_as_on() {
+        use windows::ApplicationModel::StartupTaskState;
+        assert!(state_is_enabled(StartupTaskState::Enabled));
+        assert!(state_is_enabled(StartupTaskState::EnabledByPolicy));
+        assert!(!state_is_enabled(StartupTaskState::Disabled));
+        assert!(!state_is_enabled(StartupTaskState::DisabledByUser));
+        assert!(!state_is_enabled(StartupTaskState::DisabledByPolicy));
+    }
+
+    #[test]
     fn run_command_with_quotes_and_case_differences_matches_current_exe() {
         let exe = Path::new(r"C:\Users\Kris\AppData\Local\Programs\Craftools\Craftools.exe");
         let registered = "\"c:\\users\\kris\\appdata\\local\\programs\\craftools\\CRAFTOOLS.EXE\"\0";

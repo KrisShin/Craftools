@@ -634,14 +634,12 @@ impl CraftoolsApp {
         self.sync_awake_tray_state();
     }
 
-    /// 启动时对账开机自启：MSIX 打包版每次把配置意图同步到系统启动任务（商店版只能由
-    /// StartupTask 托管）；非打包版只回读 Run 键的真实状态，改错了不擅自写回。
+    /// 启动时对账开机自启：只回读系统真实状态并回填配置，不擅自写回。
+    /// MSIX 版的系统启动任务同样归用户在 Windows「启动应用」里管理；若这里按配置
+    /// 反向覆盖系统状态，用户在任务管理器里重新启用后下次启动又会被关掉。
+    /// 设置页开关仍通过 [`craftools_core::autostart::sync`] 写入并回填真实结果。
     fn reconcile_autostart(&mut self) {
-        let actual = if craftools_core::autostart::packaged() {
-            craftools_core::autostart::sync(self.config.start_with_windows)
-        } else {
-            craftools_core::autostart::enabled()
-        };
+        let actual = craftools_core::autostart::enabled();
         if actual != self.config.start_with_windows {
             self.config.start_with_windows = actual;
             let _ = self.persist_config();
