@@ -406,6 +406,8 @@ pub struct SettingsModel {
     pub theme_pref: ThemeOption,
     pub system_light: bool,
     pub resolved_theme_light: bool,
+    /// 是否启用系统托盘通知；关闭后所有操作仅保留应用内状态/结果提示。
+    pub notifications_enabled: bool,
     /// 背景不透明度偏好（0–100，默认 50 保持当前低不透明度着色玻璃）。
     pub background_opacity: u8,
     /// 背景模糊强度偏好（0–100，0 关闭，1–100 逐级增强磨砂模糊）。
@@ -458,6 +460,7 @@ impl Default for SettingsModel {
             theme_pref: ThemeOption::Dark,
             system_light: false,
             resolved_theme_light: false,
+            notifications_enabled: true,
             background_opacity: 50,
             background_blur: 60,
             start_with_windows: false,
@@ -496,6 +499,7 @@ pub enum SettingsCommand {
     SetTheme(ThemeOption),
     SetStartWithWindows(bool),
     SetKeepLastResults(bool),
+    SetNotificationsEnabled(bool),
     SetBackgroundOpacity(u8),
     SetBackgroundBlur(u8),
     AddBookmark { name: String, url: String },
@@ -1451,7 +1455,29 @@ fn tab_appearance(
     }
     y += bh + GAP;
 
-    y
+    // 3) 系统通知模式
+    let notify_desc = "开启通知时，后台操作会在窗口隐藏时显示系统托盘气泡；关闭通知模式后，截图、录屏、保持唤醒、LocalSend 等任何操作都不再弹出系统通知，仅在应用内状态栏与结果面板提示。";
+    let nd_h = wrapped_height(ui, notify_desc, inner_w, 11.0, NORMAL);
+    let nh = CARD_PAD + 28.0 + 8.0 + 30.0 + 6.0 + nd_h + CARD_PAD;
+    card(ui, p, x, y, w, nh);
+    cy = y + CARD_PAD;
+    card_header(ui, p, SettingsTab::Appearance.icon_slot(), "系统通知", x + CARD_PAD, cy);
+    cy += 28.0 + 8.0;
+    let mut notifications_off = !model.notifications_enabled;
+    if checkbox_row(
+        ui,
+        action_id("notifications_off"),
+        x + CARD_PAD,
+        cy + 2.0,
+        inner_w,
+        &mut notifications_off,
+        "关闭通知模式（任何操作不再显示系统托盘通知）",
+    ) {
+        state.push(SettingsCommand::SetNotificationsEnabled(!notifications_off));
+    }
+    cy += 30.0 + 6.0;
+    ui.text_wrapped(notify_desc, Rect::new(x + CARD_PAD, cy, inner_w, nd_h), 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+    y + nh + GAP
 }
 
 fn checkbox_row(ui: &mut Ui<'_, '_>, id: WidgetId, x: f32, y: f32, w: f32, value: &mut bool, label: &str) -> bool {

@@ -640,6 +640,10 @@ impl CraftoolsApp {
 
     /// 系统托盘气泡；携带路径时点击气泡会在资源管理器中定位该文件。
     pub(crate) fn notify_tray_reveal(&self, title: &str, text: &str, reveal: Option<&std::path::Path>) {
+        // 关闭通知模式：任何后台操作都不再弹出系统托盘通知/气泡。
+        if !self.config.notifications_enabled {
+            return;
+        }
         if let Some(control) = &self.tray_control {
             match reveal {
                 Some(path) => control.notify_saved(title, text, path),

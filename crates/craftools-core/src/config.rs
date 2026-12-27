@@ -94,6 +94,10 @@ pub struct AppConfig {
     /// 启动器是否保留上一次搜索的查询与结果（关闭后每次隐藏/唤起都会清空）
     #[serde(default = "default_keep_last_results")]
     pub keep_last_results: bool,
+    /// 是否启用系统托盘通知；关闭通知模式后截图、录屏、保持唤醒与 LocalSend 等操作
+    /// 不再显示系统气泡，仅在应用内状态栏/结果面板反馈。
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
     /// 托盘图标左键单击动作：`launcher`（默认）/ `settings` / `screenshot` / `pin` / `record` /
     /// `awake` / `theme` / `rebuild` / `update`；未知值按 `launcher` 处理。
     #[serde(default = "default_tray_click_action")]
@@ -210,6 +214,7 @@ impl Default for AppConfig {
             awake_options: default_awake_options(),
             bookmarks: Vec::new(),
             keep_last_results: default_keep_last_results(),
+            notifications_enabled: true,
             tray_click_action: default_tray_click_action(),
             tray_menu_items: Vec::new(),
             start_with_windows: false,
@@ -334,6 +339,22 @@ mod tests {
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.background_opacity, 35);
         assert_eq!(back.background_blur, 0);
+    }
+
+    #[test]
+    fn legacy_config_without_notifications_enabled_defaults_to_notifying() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(cfg.notifications_enabled);
+    }
+
+    #[test]
+    fn notifications_can_be_disabled_and_round_trip() {
+        let cfg = AppConfig {
+            notifications_enabled: false,
+            ..AppConfig::default()
+        };
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!back.notifications_enabled);
     }
 
     #[test]

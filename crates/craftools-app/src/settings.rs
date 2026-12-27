@@ -361,6 +361,7 @@ impl CraftoolsApp {
             theme_pref: map_theme_option(self.theme_pref),
             system_light: self.system_light,
             resolved_theme_light: self.theme == crate::theme::ThemeMode::Light,
+            notifications_enabled: self.config.notifications_enabled,
             background_opacity: self.config.background_opacity.min(100),
             background_blur: self.config.background_blur.min(100),
             start_with_windows: self.config.start_with_windows,
@@ -731,6 +732,19 @@ impl CraftoolsApp {
                         };
                         self.set_status(text, true);
                     }
+                }
+            }
+            SettingsCommand::SetNotificationsEnabled(enabled) => {
+                self.config.notifications_enabled = enabled;
+                if self.persist_config() {
+                    self.set_status(
+                        if enabled {
+                            "已开启系统通知"
+                        } else {
+                            "已关闭通知模式：不再显示系统托盘通知"
+                        },
+                        true,
+                    );
                 }
             }
             SettingsCommand::SetKeepLastResults(keep) => {
