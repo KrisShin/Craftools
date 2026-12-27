@@ -1269,17 +1269,22 @@ pub fn draw_settings_window(
         if draw_wallpaper {
             draw_wallpaper_bitmap(canvas);
         }
-        let win_radius = (tokens::RADIUS_WINDOW / dpi.max(0.1))
-            .min(width * 0.5)
-            .min(height * 0.5)
-            .max(0.0);
-        let modal_window_spec = modal_glass_spec(palette, true);
-        let win_spec = if modal_open {
-            &modal_window_spec
-        } else {
-            &palette.glass.window
-        };
-        glass::draw_glass_rect(canvas.rt, 0.0, 0.0, width, height, win_radius, win_spec);
+        // 接收确认模态只有一张紧贴窗口的内容卡片，不再额外绘制一圈包住卡片的外窗玻璃容器。
+        if !modal_open {
+            let win_radius = (tokens::RADIUS_WINDOW / dpi.max(0.1))
+                .min(width * 0.5)
+                .min(height * 0.5)
+                .max(0.0);
+            glass::draw_glass_rect(
+                canvas.rt,
+                0.0,
+                0.0,
+                width,
+                height,
+                win_radius,
+                &palette.glass.window,
+            );
+        }
     }
     let mut ui = Ui::new(canvas, palette, icons, input, ui_state);
     let p = palette;
@@ -2948,20 +2953,17 @@ fn mix_rgb(base: (u8, u8, u8), tint: [u8; 4], t: f32) -> (u8, u8, u8) {
 
 /// 接收确认对话框专用玻璃材质：深浅主题都用低不透明度的强调色着色底板 + 轻微投影/模糊，
 /// 不沿用常规主窗口较厚重的中性灰底板，避免紧缩小窗周围出现明显背景块。
-fn modal_glass_spec(p: &Palette, window: bool) -> MaterialSpec {
+fn modal_glass_spec(p: &Palette) -> MaterialSpec {
     let dark = p.is_dark();
     let a1 = p.accent.to_rgba8();
     let a2 = p.accent2.to_rgba8();
+    // 卡片填满窗口后不再叠加外窗玻璃，因此把原先外窗+卡片两层叠加后的
+    // 着色不透明度合到单张卡片上（深色顶 88/底 119，浅色顶 75/底 102），
+    // 保持用户看到的低不透明度有色底板厚度不变，同时去掉最外圈边框容器。
     let (base, mix, top_a, bottom_a) = if dark {
-        if window {
-            ((16, 22, 38), 0.34, 34, 50)
-        } else {
-            ((22, 29, 48), 0.30, 62, 86)
-        }
-    } else if window {
-        ((244, 248, 255), 0.18, 26, 40)
+        ((22, 29, 48), 0.30, 88, 119)
     } else {
-        ((250, 252, 255), 0.14, 54, 74)
+        ((250, 252, 255), 0.14, 75, 102)
     };
     let top = mix_rgb(base, a1, mix);
     let bottom = mix_rgb(base, a2, mix);
@@ -2969,7 +2971,7 @@ fn modal_glass_spec(p: &Palette, window: bool) -> MaterialSpec {
     let scaled = |a: u8, f: f32| (a as f32 * f).round().clamp(0.0, 255.0) as u8;
     let top_a = scaled(top_a, factor);
     let bottom_a = scaled(bottom_a, factor);
-    let mut spec = MaterialSpec {
+    MaterialSpec {
         top: Color::premul(top.0, top.1, top.2, top_a),
         bottom: Color::premul(bottom.0, bottom.1, bottom.2, bottom_a),
         specular: if dark { Color::white_a(10) } else { Color::white_a(18) },
@@ -2977,24 +2979,13 @@ fn modal_glass_spec(p: &Palette, window: bool) -> MaterialSpec {
         rim_b: Color::premul(a2[0], a2[1], a2[2], if dark { 48 } else { 40 }),
         inner_glow: Color::premul(a1[0], a1[1], a1[2], if dark { 10 } else { 12 }),
         tint: Color::TRANSPARENT,
-        shadow: ShadowSpec {
-            offset: [0.0, if window { 0.0 } else { 2.0 }],
-            blur: if window { 0.0 } else { 6.0 },
-            spread: 0.0,
-            color: if dark {
-                Color::black_a(if window { 0 } else { 24 })
-            } else {
-                Color::black_a(if window { 0 } else { 16 })
-            },
-        },
+        shadow: ShadowSpec::NONE,
         bevel: 1.0,
         sheen_frac: 0.12,
-        sheen_cap: if window { 14.0 } else { 18.0 },
+        sheen_cap: 18.0,
         inset: false,
         glass: true,
-    };
-    p.apply_blur_veil(&mut spec);
-    spec
+    }
 }
 
 fn modal_recessed_spec(p: &Palette) -> MaterialSpec {
@@ -3035,23 +3026,20 @@ fn draw_drop_incoming_modal(
     height: f32,
     esc_pressed: bool,
 ) {
-    // 窗口已按内容收缩为紧凑小窗：使用低不透明度着色玻璃铺满全窗，内嵌面板填满窗口留白。
-    let margin = 10.0;
-    let card_w = (width - margin * 2.0).clamp(320.0, 620.0);
-    let inner_w = card_w - 32.0;
+    // 窗口已按内容收缩为紧凑小窗：只保留一张填满窗口的接收卡片，不再在外面
+    // 叠加额外的边框容器；窗口尺寸仍由 incoming_dialog_size 固定。
+    let inner_w = (width - 32.0).max(120.0);
     let is_text = inv.text_preview.is_some() || inv.is_text_message;
     let title = if is_text { "收到文字消息" } else { "接收文件请求" };
     let detail_h = wrapped_height(ui, &inv.sender_detail, inner_w, 11.0, NORMAL);
     let hint = incoming_hint_text(inv, is_text);
     let hint_h = wrapped_height(ui, hint, inner_w, 11.0, NORMAL);
-    let card_h = (height - margin * 2.0).max(160.0);
-    let x = ((width - card_w) * 0.5).max(margin);
-    let y = ((height - card_h) * 0.5).max(margin);
-    let card_spec = modal_glass_spec(p, false);
+    let card_h = height.max(1.0);
+    let card_spec = modal_glass_spec(p);
     let recessed_spec = modal_recessed_spec(p);
-    ui.glass(Rect::new(x, y, card_w, card_h), 14.0, &card_spec);
-    let ix = x + 16.0;
-    let mut cy = y + 14.0;
+    ui.glass(Rect::new(0.0, 0.0, width, card_h), 14.0, &card_spec);
+    let ix = 16.0;
+    let mut cy = 14.0;
     let d = crate::icon::icon_def(IconSlot::SettingsNavDrop);
     ui.glass(Rect::new(ix, cy, 28.0, 28.0), 8.0, &p.glass.control_active);
     ui.icon(d.icon, ix + 14.0, cy + 14.0, d.draw_size(), p.accent);
@@ -3101,7 +3089,7 @@ fn draw_drop_incoming_modal(
     );
     cy += hint_h + 10.0;
 
-    let foot_y = y + card_h - 14.0 - BUTTON_H;
+    let foot_y = card_h - 14.0 - BUTTON_H;
     if is_text {
         let preview_text = inv.text_preview.as_deref().unwrap_or("");
         let preview_inner_w = (inner_w - 24.0).max(60.0);
