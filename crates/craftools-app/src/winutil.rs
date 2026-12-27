@@ -2,7 +2,10 @@
 //! 以及无 eframe 主循环所需的线程消息唤醒与活动窗口查询。
 
 use anyhow::{anyhow, bail, Context, Result};
+use std::ffi::OsString;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -215,8 +218,35 @@ pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 用系统默认程序打开文件/文件夹（ShellExecuteW "open"）。
-pub fn shell_open(path: &Path) -> Result<()> {
+/// 隐藏的启动代理参数：由本程序以该参数重新拉起自身，再由代理进程调用 ShellExecuteW。
+/// 代理进程在发出打开请求后立即退出，目标程序就不会留在 Craftools 的进程树里，
+/// 任务管理器也不会把被打开应用（及其子进程）的内存合并算到 Craftools 头上。
+const SHELL_OPEN_HELPER_ARG: &str = "--internal-shell-open";
+/// 不创建控制台窗口，避免 debug 构建的代理进程闪黑框。
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn parse_shell_open_helper_request<I>(args: I) -> Option<Result<PathBuf>>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut it = args.into_iter();
+    let mode = it.next()?;
+    if mode.to_str() != Some(SHELL_OPEN_HELPER_ARG) {
+        return None;
+    }
+    Some(it.next().map(PathBuf::from).ok_or_else(|| anyhow!("缺少打开目标")))
+}
+
+/// 启动代理模式下执行真正的 ShellExecuteW，并返回进程退出码；普通启动返回 None。
+pub fn run_shell_open_helper() -> Option<i32> {
+    let request = parse_shell_open_helper_request(std::env::args_os().skip(1))?;
+    Some(match request.and_then(|target| shell_open_in_process(&target)) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    })
+}
+
+fn shell_open_in_process(path: &Path) -> Result<()> {
     let file = to_wide(&path.to_string_lossy());
     let op = to_wide("open");
     unsafe {
@@ -235,6 +265,26 @@ pub fn shell_open(path: &Path) -> Result<()> {
             bail!("ShellExecuteW 打开失败（返回码 {code}）");
         }
     }
+}
+
+/// 用系统默认程序打开文件/文件夹（ShellExecuteW "open"）。
+/// 通过短命自启代理转发，避免目标应用成为 Craftools 子进程而被任务管理器合并计入内存。
+pub fn shell_open(path: &Path) -> Result<()> {
+    let exe = std::env::current_exe().context("定位 Craftools 可执行文件失败")?;
+    let mut child = Command::new(exe)
+        .arg(SHELL_OPEN_HELPER_ARG)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("启动打开代理失败")?;
+    // 回收代理进程句柄，但不阻塞主线程（打开 UAC 程序时 ShellExecuteW 可能等待用户确认）。
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// 启动打包应用（UWP/MSIX）：优先用 `IApplicationActivationManager` 按 AUMID 激活，
@@ -388,6 +438,24 @@ pub fn unix_to_local_string(unix: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_open_helper_request_is_only_triggered_by_internal_marker() {
+        assert!(parse_shell_open_helper_request([OsString::from("--settings")]).is_none());
+        assert!(parse_shell_open_helper_request([OsString::from("--render"), OsString::from("x.png")]).is_none());
+        let req = parse_shell_open_helper_request([
+            OsString::from("--internal-shell-open"),
+            OsString::from("C:\\demo\\file.txt"),
+        ])
+        .expect("helper marker should trigger helper mode")
+        .expect("target path should parse");
+        assert_eq!(req, PathBuf::from("C:\\demo\\file.txt"));
+        assert!(parse_shell_open_helper_request([
+            OsString::from("--internal-shell-open"),
+        ])
+        .expect("helper marker should trigger helper mode")
+        .is_err());
+    }
 
     #[test]
     fn reported_memory_is_private_working_set_not_total_working_set() {

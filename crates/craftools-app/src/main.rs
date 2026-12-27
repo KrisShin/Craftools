@@ -50,6 +50,11 @@ fn acquire_single_instance() -> Option<craftools_core::single_instance::SingleIn
 }
 
 fn main() {
+    // 启动代理模式必须早于日志、单实例与界面初始化：只转交打开请求便退出。
+    if let Some(code) = winutil::run_shell_open_helper() {
+        std::process::exit(code);
+    }
+
     #[cfg(feature = "render")]
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
