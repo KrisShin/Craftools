@@ -1,9 +1,13 @@
 param(
     [string]$OutDir = "Output",
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64",
+    [string]$ExePath = "",
     [switch]$SkipBuild,
     [switch]$Mirror
 )
-# 构建 Microsoft Store 之外的 MSI 安装包：Craftools-v<version>-win-x64.msi。
+# 构建 Microsoft Store 之外的 MSI 安装包：Craftools-v<version>-win-<arch>.msi。
+# x64 默认读取 dist\Craftools.exe；arm64 仅作 CI 尝试，需 -SkipBuild 并传入 -ExePath。
 # 设计约束（与 NSIS 版一致，见 AGENTS.md「不可动」）：
 #   * 纯 per-user 安装（Scope="perUser"）：不请求管理员权限、不写 HKLM、不注册服务；
 #     默认目录 %LOCALAPPDATA%\Programs\Craftools，与 NSIS 版一致。
@@ -18,17 +22,28 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     if (-not $SkipBuild) {
+        if ($Arch -ne "x64") {
+            throw "-SkipBuild is required for $Arch; pass a prebuilt -ExePath"
+        }
         & (Join-Path $PSScriptRoot "build.ps1") -Release -Mirror:$Mirror
         if ($LASTEXITCODE -ne 0) { throw "release build failed ($LASTEXITCODE)" }
     }
 
     $dist = Join-Path $root "dist"
-    $payload = @("Craftools.exe", "README.md", "LICENSE")
-    foreach ($name in $payload) {
+    foreach ($name in @("README.md", "LICENSE")) {
         if (-not (Test-Path -LiteralPath (Join-Path $dist $name))) {
             throw "dist\$name not found; run scripts\package-release.ps1 or omit -SkipBuild"
         }
     }
+    if (-not $ExePath) {
+        $ExePath = Join-Path $dist "Craftools.exe"
+    } elseif (-not [System.IO.Path]::IsPathRooted($ExePath)) {
+        $ExePath = Join-Path $root $ExePath
+    }
+    if (-not (Test-Path -LiteralPath $ExePath)) {
+        throw "source exe not found: $ExePath; run scripts\package-release.ps1 or omit -SkipBuild"
+    }
+    $ExePath = [System.IO.Path]::GetFullPath($ExePath)
 
     $cargoToml = Get-Content (Join-Path $root "Cargo.toml") -Raw
     $m = [regex]::Match($cargoToml, 'version\s*=\s*"([^"]+)"')
@@ -70,10 +85,12 @@ try {
         throw "WiX Util extension not available; run: wix extension add --global $utilExtension"
     }
 
-    $stage = Join-Path $root "target\msi-stage"
+    $stageName = if ($Arch -eq "x64") { "msi-stage" } else { "msi-stage-$Arch" }
+    $stage = Join-Path $root "target\$stageName"
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    foreach ($name in $payload) {
+    Copy-Item -LiteralPath $ExePath -Destination (Join-Path $stage "Craftools.exe") -Force
+    foreach ($name in @("README.md", "LICENSE")) {
         Copy-Item -LiteralPath (Join-Path $dist $name) -Destination (Join-Path $stage $name) -Force
     }
 
@@ -87,6 +104,8 @@ try {
     $readmeGuid = '97b746a2-8c39-4da4-a7eb-db8a47521d23'
     $licenseGuid = '63c33aa9-0c57-427d-8017-72820c013484'
     $markerGuid = 'ccad94c6-f03e-434a-837b-30f9e3fe2213'
+    # WiX 7 的 Util 扩展只提供 X64 自定义动作二进制（无 Wix4UtilCA_ARM64）；
+    # 在 ARM64 Windows 上 x64 进程由系统仿真运行，因此 arm64 包同样引用该二进制。
     $utilBinary = 'Wix4UtilCA_X64'
 
     $wxs = @"
@@ -191,17 +210,18 @@ try {
 
     $out = Join-Path $root $OutDir
     New-Item -ItemType Directory -Force -Path $out | Out-Null
-    $msiName = "Craftools-v$version-win-x64.msi"
+    $msiName = "Craftools-v$version-win-$Arch.msi"
     $msiPath = Join-Path $out $msiName
     if (Test-Path -LiteralPath $msiPath) { Remove-Item -LiteralPath $msiPath -Force }
 
-    & $wix build $wxsPath -o $msiPath -arch x64 -ext $utilExtension
+    & $wix build $wxsPath -o $msiPath -arch $Arch -ext $utilExtension
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $msiPath)) {
         throw "wix build failed ($LASTEXITCODE)"
     }
 
     $hash = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash.ToLower()
-    $sumsPath = Join-Path $out 'SHA256SUMS.txt'
+    $sumsName = if ($Arch -eq "x64") { 'SHA256SUMS.txt' } else { "SHA256SUMS-$Arch.txt" }
+    $sumsPath = Join-Path $out $sumsName
     $existing = @()
     if (Test-Path -LiteralPath $sumsPath) {
         $existing = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -notmatch [regex]::Escape($msiName) }
