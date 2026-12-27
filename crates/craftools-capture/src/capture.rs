@@ -815,6 +815,25 @@ fn toolbar_layout_rect(
     }
 }
 
+/// 工具条最终位置：首次按选区与释放点计算；一旦记录过 `fixed_origin`（选区完成后），
+/// 调整选区大小等后续重排都沿用该左上角，避免工具条跟着选区边缘来回跳动。
+#[allow(clippy::too_many_arguments)]
+fn toolbar_place_rect(
+    sel: Rect,
+    anchor: (i32, i32),
+    fixed_origin: Option<(i32, i32)>,
+    total_w: i32,
+    total_h: i32,
+    screen_w: i32,
+    screen_h: i32,
+    scale: f32,
+) -> Rect {
+    if let Some((x, y)) = fixed_origin {
+        return Rect { x, y, w: total_w, h: total_h };
+    }
+    toolbar_layout_rect(sel, anchor, total_w, total_h, screen_w, screen_h, scale)
+}
+
 /// 长截图模式选区外侧的四条边框（本地坐标，位于选区之外，不进入抓屏矩形）。
 fn long_border_strips(sel: Rect, border: i32) -> [Rect; 4] {
     [
@@ -1206,6 +1225,9 @@ struct Overlay {
     pointer_released_at: Option<Instant>,
     /// 截图选区完成时鼠标释放点（浮层客户区坐标），工具条据此贴近释放位置出现。
     sel_release: Option<(i32, i32)>,
+    /// 工具条首次放置后锁定的左上角坐标（浮层客户区）：选区完成后再次调整选区大小时
+    /// 工具条保持不动，只有重新框选新选区才清除并重新定位。
+    toolbar_fixed_origin: Option<(i32, i32)>,
     /// 当前光标在浮层客户区的位置（用于线宽/颜色变化时即时刷新自定义画笔光标）。
     cursor: Option<(i32, i32)>,
     /// 缓存的自定义画笔光标（十字 + 中心笔画预览圆），键变化时重建并销毁旧光标。
@@ -1696,6 +1718,7 @@ impl Overlay {
             click_origin: (0, 0),
             pointer_released_at: None,
             sel_release: None,
+            toolbar_fixed_origin: None,
             cursor: None,
             brush_cursor: None,
             long_hud: HWND::default(),
@@ -2494,15 +2517,19 @@ impl Overlay {
         let anchor = self
             .sel_release
             .unwrap_or((sel.x + sel.w, sel.y + sel.h));
-        let tb = toolbar_layout_rect(
+        let tb = toolbar_place_rect(
             sel,
             anchor,
+            self.toolbar_fixed_origin,
             total_w,
             total_h,
             self.w,
             self.h,
             self.scale,
         );
+        if self.toolbar_fixed_origin.is_none() {
+            self.toolbar_fixed_origin = Some((tb.x, tb.y));
+        }
         let (x, y) = (tb.x, tb.y);
         self.toolbar_bounds = Some(tb);
         self.toolbar.clear();
@@ -3227,6 +3254,7 @@ impl Overlay {
         self.reset_hover_state();
         self.sel = Some(Rect { x: px, y: py, w: 0, h: 0 });
         self.sel_release = None;
+        self.toolbar_fixed_origin = None;
         unsafe {
             SetCapture(self.hwnd);
         }
@@ -3329,10 +3357,8 @@ impl Overlay {
             let old = self.sel;
             if old != Some(new_sel) {
                 self.sel = Some(new_sel);
-                self.sel_release =
-                    Some((cx.clamp(0, self.w), cy.clamp(0, self.h)));
+                // 调整选区大小时工具条保持原位，不跟随选区边缘或鼠标位置重排。
                 self.invalidate_selection_change(old, Some(new_sel));
-                self.update_toolbar();
             }
             return;
         }
@@ -3534,8 +3560,7 @@ impl Overlay {
             unsafe {
                 let _ = ReleaseCapture();
             }
-            self.sel_release = Some((cx.clamp(0, self.w), cy.clamp(0, self.h)));
-            self.update_toolbar();
+            // 选区调整结束不改写释放点、不重排工具条，保持位置稳定。
             self.invalidate(None);
             return;
         }
@@ -3578,6 +3603,7 @@ impl Overlay {
                 // 太小视为误触：取消选区
                 self.sel = None;
                 self.sel_release = None;
+                self.toolbar_fixed_origin = None;
                 self.selected_ann = None;
                 self.toolbar.clear();
                 self.toolbar_dividers.clear();
@@ -3651,6 +3677,7 @@ impl Overlay {
         self.draft = None;
         self.text_input = None;
         self.pointer_released_at = Some(Instant::now());
+        self.toolbar_fixed_origin = None;
         self.update_toolbar();
         self.invalidate(None);
         if self.opts.auto_copy {
@@ -3681,7 +3708,6 @@ impl Overlay {
         self.move_drag = None;
         self.resize_drag = None;
         if self.sel_resize_drag.take().is_some() {
-            self.update_toolbar();
             self.invalidate(None);
         }
         if self.long_sel_resize.take().is_some() {
@@ -3712,6 +3738,7 @@ impl Overlay {
         self.resize_drag = None;
         self.sel_resize_drag = None;
         self.long_sel_resize = None;
+        self.toolbar_fixed_origin = None;
         self.slider_dragging = false;
         self.color_slider_dragging = false;
         self.hover = None;
@@ -5866,6 +5893,20 @@ mod tests {
                 || s.y >= sel.y + sel.h;
             assert!(separate, "border strip {s:?} overlaps capture region {sel:?}");
         }
+    }
+
+    #[test]
+    fn toolbar_stays_fixed_when_selection_is_resized_after_completion() {
+        let sel = Rect { x: 100, y: 100, w: 400, h: 300 };
+        let first = toolbar_place_rect(sel, (500, 400), None, 260, 32, 1920, 1080, 1.0);
+        let fixed = Some((first.x, first.y));
+        // 从右下角把选区拉大并改到下边缘释放，工具条仍沿用首次定位的坐标。
+        let resized = Rect { x: 100, y: 100, w: 900, h: 700 };
+        let after = toolbar_place_rect(resized, (1000, 800), fixed, 260, 32, 1920, 1080, 1.0);
+        assert_eq!(after, first);
+        // 若未锁定，新选区会把工具条挪到完全不同的位置（验证锁定确实生效）。
+        let unlocked = toolbar_place_rect(resized, (1000, 800), None, 260, 32, 1920, 1080, 1.0);
+        assert_ne!(unlocked, first);
     }
 
     #[test]
