@@ -50,7 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DLGC_WANTCHARS, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW,
     MA_NOACTIVATE,
-    IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDC_SIZEALL, MINMAXINFO, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDC_SIZEALL, MINMAXINFO, MSG, PM_REMOVE, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
     SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETDLGCODE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
@@ -600,6 +601,47 @@ impl WindowHost {
         force_foreground(inner.hwnd);
     }
 
+    /// 当前窗口在屏幕上的物理像素矩形 `(x, y, w, h)`。
+    pub fn bounds_px(&self) -> (i32, i32, i32, i32) {
+        let inner = unsafe { inner_ref(self.inner) };
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(inner.hwnd, &mut rect) }.is_err() {
+            return (0, 0, 0, 0);
+        }
+        (
+            rect.left,
+            rect.top,
+            (rect.right - rect.left).max(0),
+            (rect.bottom - rect.top).max(0),
+        )
+    }
+
+    /// 以当前窗口中心为锚点，计算指定逻辑尺寸窗口的物理像素位置，并限制在虚拟屏幕内。
+    pub fn centered_bounds_px(&self, width_dip: f32, height_dip: f32) -> (i32, i32, i32, i32) {
+        let inner = unsafe { inner_ref(self.inner) };
+        let scale = inner.scale.max(0.1);
+        let w = (width_dip * scale).round().max(1.0) as i32;
+        let h = (height_dip * scale).round().max(1.0) as i32;
+        let (cx0, cy0, cw, ch) = self.bounds_px();
+        let cx = cx0 + cw / 2;
+        let cy = cy0 + ch / 2;
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(w);
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(h);
+        let x = (cx - w / 2).clamp(vx, vx + vw - w);
+        let y = (cy - h / 2).clamp(vy, vy + vh - h);
+        (x, y, w, h)
+    }
+
+    /// 设置窗口最小跟踪尺寸（DIP）；设为 0 可临时解除最小尺寸限制（例如接收模态收缩为紧凑小窗），
+    /// 否则 `WM_GETMINMAXINFO` 会把 `SetWindowPos` 夹回设置页最小尺寸。
+    pub fn set_min_size(&self, width_dip: f32, height_dip: f32) {
+        let inner = unsafe { inner_ref(self.inner) };
+        inner.min_width = width_dip.max(0.0);
+        inner.min_height = height_dip.max(0.0);
+    }
+
     /// 以物理像素设置窗口位置与尺寸（预览窗口按启动器位置动态摆放使用）。
     pub fn set_bounds_px(&self, x: i32, y: i32, w: i32, h: i32) {
         let inner = unsafe { inner_ref(self.inner) };
@@ -1061,5 +1103,39 @@ mod tests {
             .ensure_surface()
             .expect("再次显示时重建图形设备");
         assert!(host.size_px().0 > 0 && host.size_px().1 > 0);
+    }
+
+    #[test]
+    fn compact_bounds_require_clearing_min_track_size_first() {
+        let options = WindowOptions {
+            title: "Craftools · 最小尺寸测试".to_string(),
+            width: 980.0,
+            height: 680.0,
+            visible: false,
+            resizable: true,
+            min_width: 760.0,
+            min_height: 520.0,
+            ..Default::default()
+        };
+        let host = WindowHost::new_auto(options, Box::new(NoopHandler)).expect("创建隐藏宿主");
+        host.set_bounds_px(100, 100, 640, 289);
+        let _ = host.pump_messages();
+        let clamped = host.bounds_px();
+        assert!(
+            clamped.2 >= 760 && clamped.3 >= 520,
+            "最小跟踪尺寸应把 SetWindowPos 夹回设置页最小尺寸，实际 {}x{}",
+            clamped.2,
+            clamped.3
+        );
+        host.set_min_size(0.0, 0.0);
+        host.set_bounds_px(100, 100, 640, 289);
+        let _ = host.pump_messages();
+        let compact = host.bounds_px();
+        assert_eq!((compact.2, compact.3), (640, 289), "解除最小尺寸后应能收缩为紧凑模态");
+        host.set_min_size(760.0, 520.0);
+        host.set_bounds_px(100, 100, 640, 289);
+        let _ = host.pump_messages();
+        let restored = host.bounds_px();
+        assert!(restored.2 >= 760 && restored.3 >= 520, "恢复最小尺寸后应再次限制");
     }
 }

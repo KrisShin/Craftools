@@ -24,6 +24,7 @@ craftools-index = { path = "../craftools-index" }
 craftools-capture = { path = "../craftools-capture" }
 craftools-record = { path = "../craftools-record" }
 craftools-packs = { path = "../craftools-packs" }
+craftools-drop = { path = "../craftools-drop" }
 craftools-ui = { path = "../craftools-ui" }
 zip = { workspace = true }
 windows = { workspace = true, features = [

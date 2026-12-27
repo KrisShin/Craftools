@@ -112,6 +112,27 @@ pub struct AppConfig {
     /// 可自定义全局热键
     #[serde(default)]
     pub hotkeys: crate::hotkeys::HotkeyConfig,
+    /// 局域网互传（LocalSend v2.2 兼容）总开关；默认关闭，关闭时不监听端口、不展示发送入口
+    #[serde(default)]
+    pub drop_enabled: bool,
+    /// 局域网互传设备显示名；None 表示使用计算机名（crate 在空值时回落 Craftools）
+    #[serde(default)]
+    pub drop_device_name: Option<String>,
+    /// 局域网互传 TCP/UDP 端口；0 或非法值由应用侧归一化为默认 53317
+    #[serde(default = "default_drop_port")]
+    pub drop_port: u16,
+    /// 局域网互传接收目录；None 表示默认 `%USERPROFILE%\Downloads\Craftools`
+    #[serde(default)]
+    pub drop_receive_dir: Option<String>,
+    /// 接收文件前是否需要人工确认；默认 true
+    #[serde(default = "default_true")]
+    pub drop_require_confirm: bool,
+    /// 局域网互传 PIN（4–8 位数字）；None 或空串表示不启用
+    #[serde(default)]
+    pub drop_pin: Option<String>,
+    /// 是否使用 HTTPS 自签证书与对端指纹校验；默认 true
+    #[serde(default = "default_true")]
+    pub drop_encryption: bool,
 }
 
 fn default_theme() -> String {
@@ -148,6 +169,10 @@ fn default_version() -> u32 {
 
 fn default_fps() -> u32 {
     30
+}
+
+fn default_drop_port() -> u16 {
+    53317
 }
 
 fn default_index_roots() -> Vec<String> {
@@ -219,6 +244,13 @@ impl Default for AppConfig {
             tray_menu_items: Vec::new(),
             start_with_windows: false,
             hotkeys: crate::hotkeys::HotkeyConfig::default(),
+            drop_enabled: false,
+            drop_device_name: None,
+            drop_port: default_drop_port(),
+            drop_receive_dir: None,
+            drop_require_confirm: true,
+            drop_pin: None,
+            drop_encryption: true,
         }
     }
 }
@@ -470,6 +502,50 @@ mod tests {
     fn awake_option_without_enabled_field_defaults_to_enabled() {
         let opt: AwakeOption = serde_json::from_str(r#"{"minutes":90}"#).unwrap();
         assert_eq!(opt, AwakeOption { minutes: 90, enabled: true });
+    }
+
+    #[test]
+    fn drop_settings_default_to_disabled_with_local_send_port_and_confirmation_required() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.drop_enabled);
+        assert_eq!(cfg.drop_device_name, None);
+        assert_eq!(cfg.drop_port, 53317);
+        assert_eq!(cfg.drop_receive_dir, None);
+        assert!(cfg.drop_require_confirm);
+        assert_eq!(cfg.drop_pin, None);
+        assert!(cfg.drop_encryption);
+    }
+
+    #[test]
+    fn legacy_config_without_drop_fields_loads_safe_drop_defaults() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(!cfg.drop_enabled);
+        assert_eq!(cfg.drop_port, 53317);
+        assert!(cfg.drop_require_confirm);
+        assert!(cfg.drop_encryption);
+        assert_eq!(cfg.drop_pin, None);
+    }
+
+    #[test]
+    fn drop_settings_round_trip_preserves_device_name_pin_and_receive_dir() {
+        let cfg = AppConfig {
+            drop_enabled: true,
+            drop_device_name: Some("书房电脑".to_string()),
+            drop_port: 53318,
+            drop_receive_dir: Some("D:\\Drop".to_string()),
+            drop_require_confirm: false,
+            drop_pin: Some("2468".to_string()),
+            drop_encryption: false,
+            ..Default::default()
+        };
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(back.drop_enabled);
+        assert_eq!(back.drop_device_name.as_deref(), Some("书房电脑"));
+        assert_eq!(back.drop_port, 53318);
+        assert_eq!(back.drop_receive_dir.as_deref(), Some("D:\\Drop"));
+        assert!(!back.drop_require_confirm);
+        assert_eq!(back.drop_pin.as_deref(), Some("2468"));
+        assert!(!back.drop_encryption);
     }
 
     fn temp_config_paths(name: &str) -> (PathBuf, PathBuf) {

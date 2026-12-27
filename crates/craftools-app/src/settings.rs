@@ -29,6 +29,7 @@ pub(crate) enum SettingsTab {
     Index,
     Capture,
     VideoEditor,
+    Drop,
     Awake,
     Packs,
     Shortcuts,
@@ -43,6 +44,7 @@ impl SettingsTab {
             Self::Index => UiSettingsTab::Index,
             Self::Capture => UiSettingsTab::Capture,
             Self::VideoEditor => UiSettingsTab::VideoEditor,
+            Self::Drop => UiSettingsTab::Drop,
             Self::Awake => UiSettingsTab::Awake,
             Self::Packs => UiSettingsTab::Packs,
             Self::Shortcuts => UiSettingsTab::Shortcuts,
@@ -57,6 +59,7 @@ impl SettingsTab {
             UiSettingsTab::Index => Self::Index,
             UiSettingsTab::Capture => Self::Capture,
             UiSettingsTab::VideoEditor => Self::VideoEditor,
+            UiSettingsTab::Drop => Self::Drop,
             UiSettingsTab::Awake => Self::Awake,
             UiSettingsTab::Packs => Self::Packs,
             UiSettingsTab::Shortcuts => Self::Shortcuts,
@@ -140,7 +143,7 @@ fn picker_start<'a>(configured: &'a str, default: &'a std::path::Path) -> &'a st
 
 /// 打开系统文件夹选择对话框（IFileOpenDialog + FOS_PICKFOLDERS）。
 /// 仅做目录选择，不创建目录；返回 None 表示用户取消或对话框不可用。
-fn pick_folder(start: &std::path::Path) -> Option<std::path::PathBuf> {
+pub(crate) fn pick_folder(start: &std::path::Path) -> Option<std::path::PathBuf> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -418,6 +421,7 @@ impl CraftoolsApp {
                 })
                 .collect(),
             hotkeys,
+            drop: self.build_drop_view(),
             data_dir: craftools_core::paths::data_dir().display().to_string(),
             log_file: craftools_core::paths::logs_dir()
                 .join("craftools.log")
@@ -1136,6 +1140,24 @@ impl CraftoolsApp {
                     });
                 }
             }
+            SettingsCommand::DropSetEnabled(v) => self.drop_set_enabled(v),
+            SettingsCommand::DropSave { device_name, port, receive_dir, pin } => {
+                self.drop_save_fields(device_name, port, receive_dir, pin);
+            }
+            SettingsCommand::DropPickReceiveDir { device_name, port, receive_dir, pin } => {
+                self.drop_pick_receive_dir(device_name, port, receive_dir, pin);
+            }
+            SettingsCommand::DropSetRequireConfirm(v) => self.drop_set_require_confirm(v),
+            SettingsCommand::DropSetEncryption(v) => self.drop_set_encryption(v),
+            SettingsCommand::DropRefreshDevices => self.drop_refresh_devices(),
+            SettingsCommand::DropPickAndSend { fingerprint } => self.drop_pick_and_send(fingerprint),
+            SettingsCommand::DropAcceptIncoming { session_id } => self.drop_accept_incoming(session_id),
+            SettingsCommand::DropRejectIncoming { session_id } => self.drop_reject_incoming(session_id),
+            SettingsCommand::DropCancelTransfer { session_id } => self.drop_cancel_transfer(session_id),
+            SettingsCommand::DropSubmitSendPin { pin } => self.drop_submit_send_pin(pin),
+            SettingsCommand::DropCancelSendPin => self.drop_cancel_send_pin(),
+            SettingsCommand::DropRevealLastIncoming => self.drop_reveal_last_incoming(),
+            SettingsCommand::DropCopyLastIncomingText => self.drop_copy_last_incoming_text(),
             SettingsCommand::OpenUrl(url) => {
                 if let Err(e) = winutil::open_url(&url) {
                     self.set_status(format!("打开链接失败: {e:#}"), false);

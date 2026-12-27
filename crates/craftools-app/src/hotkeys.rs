@@ -51,7 +51,7 @@ const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
 const TPM_NONOTIFY: u32 = 0x0080;
 
-// 热键注册 ID 为 1..=10，与 craftools_core::hotkeys::HOTKEY_ACTIONS 顺序一致，
+// 热键注册 ID 为 1..=11，与 craftools_core::hotkeys::HOTKEY_ACTIONS 顺序一致，
 // 支持全部功能自定义全局快捷键（见 `hotkey_id`）。
 
 const MENU_SEARCH: usize = 101;
@@ -63,6 +63,7 @@ const MENU_QUIT: usize = 106;
 const MENU_THEME: usize = 107;
 const MENU_REBUILD: usize = 108;
 const MENU_UPDATE: usize = 109;
+const MENU_LOCALSEND: usize = 110;
 const MENU_AWAKE_OFF: usize = 201;
 const MENU_AWAKE_ALWAYS: usize = 206;
 /// 自定义定时选项的动态菜单 ID 起点（避免与固定菜单项冲突）。
@@ -80,6 +81,9 @@ pub struct TrayAwakeState {
     pub options: Vec<u32>,
     /// 托盘右键菜单额外显示的可选功能 id（固定项始终显示，不在此列）。
     pub menu_items: Vec<String>,
+    /// LocalSend 服务当前是否处于开启意图；托盘可选菜单项总是显示并用勾选标记该状态，
+    /// 点击直接切换开启/关闭，不再要求先在设置页启用。
+    pub drop_enabled: bool,
 }
 
 impl Default for TrayAwakeState {
@@ -90,6 +94,7 @@ impl Default for TrayAwakeState {
             minutes: None,
             options: craftools_core::config::DEFAULT_AWAKE_DURATION_MINUTES.to_vec(),
             menu_items: Vec::new(),
+            drop_enabled: false,
         }
     }
 }
@@ -97,6 +102,7 @@ impl Default for TrayAwakeState {
 /// 可手动加入托盘右键菜单的可选功能：`(配置 id, 菜单紧凑显示名, 设置页说明)`。
 /// 搜索 / 截图 / 保持唤醒 / 设置 / 退出为固定项，始终显示。
 pub const TRAY_MENU_OPTIONAL_ACTIONS: &[(&str, &str, &str)] = &[
+    ("drop", "LocalSend", "开启/关闭 LocalSend 文件互传"),
     ("pin", "贴图", "剪贴板贴图"),
     ("record", "录屏", "开始/停止录屏"),
     ("theme", "切换主题", "切换深色/浅色主题"),
@@ -115,6 +121,7 @@ pub fn tray_menu_optional_items(selected: &[String]) -> Vec<(&'static str, &'sta
 
 fn tray_menu_action_id(action: &str) -> Option<usize> {
     match action {
+        "drop" => Some(MENU_LOCALSEND),
         "pin" => Some(MENU_PIN),
         "record" => Some(MENU_RECORD),
         "theme" => Some(MENU_THEME),
@@ -207,6 +214,18 @@ impl TrayAwakeState {
     }
 }
 
+/// 互传服务后台启动结果包装：`DropService` 不实现 `Debug`，仅用于让 `AppEvent` 保持可调试。
+pub struct DropStartOutcome(pub Result<craftools_drop::DropService, String>);
+
+impl std::fmt::Debug for DropStartOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Ok(_) => write!(f, "DropStartOutcome(Ok)"),
+            Err(e) => write!(f, "DropStartOutcome(Err({e:?}))"),
+        }
+    }
+}
+
 /// 跨线程事件：托盘/热键线程与后台工作线程 → UI 线程。
 #[derive(Debug)]
 pub enum AppEvent {
@@ -219,6 +238,12 @@ pub enum AppEvent {
     /// 托盘二级菜单选择保持唤醒时长：`None`=关闭，`Some(0)`=永久，`Some(n)`=n 分钟。
     SetAwake { minutes: Option<u32> },
     OpenSettings,
+    /// 托盘右键菜单或全局热键：直接切换 LocalSend 开启/关闭。
+    ToggleDrop,
+    /// 局域网互传服务后台启动完成（携带当前世代号，过期结果会被丢弃）。
+    DropStarted { generation: u64, outcome: DropStartOutcome },
+    /// 局域网互传服务事件转发。
+    DropEvent { generation: u64, event: craftools_drop::DropEvent },
     /// 自定义全局热键触发主题切换/重建索引/检查更新。
     ToggleTheme,
     RebuildIndex,
@@ -481,6 +506,7 @@ pub fn hotkey_action_label(action: &str) -> &'static str {
         "awake" => "切换保持唤醒",
         "settings" => "打开设置",
         "theme" => "切换深色/浅色主题",
+        "drop" => "开启/关闭 LocalSend",
         "rebuild" => "重建搜索索引",
         "update" => "检查更新",
         "quit" => "退出 Craftools",
@@ -497,6 +523,7 @@ fn hotkey_event(action: &str) -> Option<AppEvent> {
         "awake" => Some(AppEvent::ToggleAwake),
         "settings" => Some(AppEvent::OpenSettings),
         "theme" => Some(AppEvent::ToggleTheme),
+        "drop" => Some(AppEvent::ToggleDrop),
         "rebuild" => Some(AppEvent::RebuildIndex),
         "update" => Some(AppEvent::CheckUpdate),
         "quit" => Some(AppEvent::Quit),
@@ -724,7 +751,17 @@ fn show_tray_menu(hwnd: HWND) {
         );
         for (action, label) in tray_menu_optional_items(&state.menu_items) {
             if let Some(id) = tray_menu_action_id(action) {
-                add(id, label);
+                if action == "drop" {
+                    // LocalSend 项始终显示并勾选当前开启状态，点击直接切换，不要求先打开设置页。
+                    let text = tray_menu_label_with_hotkey(label, &hotkeys.drop);
+                    let t = wide(&text);
+                    let flags = MENU_ITEM_FLAGS(
+                        MF_STRING.0 | if state.drop_enabled { MF_CHECKED.0 } else { 0 },
+                    );
+                    let _ = AppendMenuW(menu, flags, id, PCWSTR(t.as_ptr()));
+                } else {
+                    add(id, label);
+                }
             }
         }
 
@@ -786,6 +823,7 @@ fn show_tray_menu(hwnd: HWND) {
                 MENU_THEME => Some(AppEvent::ToggleTheme),
                 MENU_REBUILD => Some(AppEvent::RebuildIndex),
                 MENU_UPDATE => Some(AppEvent::CheckUpdate),
+                MENU_LOCALSEND => Some(AppEvent::ToggleDrop),
                 MENU_SETTINGS => {
                     // 菜单点击时主窗口可能处于隐藏状态，先直接显示并置前，
                     // 再交给 UI 线程切换到设置页（与托盘左键唤起路径一致）。

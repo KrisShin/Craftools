@@ -107,6 +107,11 @@ pub fn update_dir() -> PathBuf {
     data_dir().join("update")
 }
 
+/// 局域网互传的本地数据目录（自签证书/私钥等）。
+pub fn drop_data_dir() -> PathBuf {
+    data_dir().join("drop")
+}
+
 fn user_profile() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -119,6 +124,11 @@ pub fn default_screenshot_dir() -> PathBuf {
 
 pub fn default_recording_dir() -> PathBuf {
     user_profile().join("Videos").join("Craftools").join("Recordings")
+}
+
+/// 局域网互传默认接收目录。
+pub fn default_drop_receive_dir() -> PathBuf {
+    user_profile().join("Downloads").join("Craftools")
 }
 
 /// 确保目录存在后返回它。

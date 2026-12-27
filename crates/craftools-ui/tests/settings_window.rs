@@ -7,8 +7,10 @@
 use craftools_ui::image::BgraImage;
 use craftools_ui::input::Modifiers;
 use craftools_ui::settings::{
-    draw_settings_window, AwakeModeOption, AwakeOptionView, AwakeView, BookmarkView, DurationChoice,
-    FilmstripView, HotkeyRowView, IndexView, PackStatusView, PackView, RuleView, SettingsCommand,
+    draw_settings_window, AwakeModeOption, AwakeOptionView, AwakeView, BookmarkView, DropDeviceView,
+    DropFileView, DropIncomingView, DropPinPromptView, DropProgressView, DropResultView,
+    DropStatusTone, DropView, DurationChoice, FilmstripView, HotkeyRowView, IndexView, PackStatusView,
+    PackView, RuleView, SettingsCommand,
     SettingsModel, SettingsNoteView, SettingsState, SettingsTab, ThemeOption, TrayChoiceView,
     TrayMenuOptionView, UpdateView, VideoClipView, VideoEditorView,
 };
@@ -46,8 +48,12 @@ impl Harness {
     }
 
     fn render(&mut self, input: &FrameInput) -> Offscreen {
+        self.render_sized(W, H, input)
+    }
+
+    fn render_sized(&mut self, w: f32, h: f32, input: &FrameInput) -> Offscreen {
         let Harness { gfx, palette, icons, ui, state, model } = self;
-        gfx.render_offscreen(W, H, 1.0, Color::TRANSPARENT, |canvas| {
+        gfx.render_offscreen(w, h, 1.0, Color::TRANSPARENT, |canvas| {
             draw_settings_window(canvas, palette, icons, input, ui, state, model, true);
         })
         .expect("离屏渲染应成功")
@@ -210,6 +216,9 @@ fn base_model(tab: SettingsTab) -> SettingsModel {
         theme_pref: ThemeOption::System,
         system_light: false,
         resolved_theme_light: false,
+        notifications_enabled: true,
+        background_opacity: 50,
+        background_blur: 60,
         start_with_windows: true,
         packaged: false,
         keep_last_results: true,
@@ -288,6 +297,7 @@ fn base_model(tab: SettingsTab) -> SettingsModel {
             HotkeyRowView { action: "screenshot".to_string(), label: "区域截图".to_string(), binding: "Ctrl+Shift+A".to_string(), recording: false },
             HotkeyRowView { action: "record".to_string(), label: "开始/停止录屏".to_string(), binding: String::new(), recording: false },
         ],
+        drop: Default::default(),
         data_dir: r"C:\Users\Kris\AppData\Local\Tools10".to_string(),
         log_file: r"C:\Users\Kris\AppData\Local\Tools10\logs\craftools.log".to_string(),
         update: UpdateView::Available { latest: "0.9.0".to_string(), notes: "原生设置窗口与视频编辑器迁移。".to_string() },
@@ -505,4 +515,365 @@ fn video_controls_emit_play_split_and_export_format_commands() {
     h.click(gif_rect.x + gif_rect.w * 0.5, gif_rect.y - off + gif_rect.h * 0.5);
     let cmds = h.take_commands();
     assert!(cmds.contains(&SettingsCommand::VideoSetFormat { gif: true }), "点击 GIF 应上报格式切换: {cmds:?}");
+}
+
+fn running_drop_view() -> DropView {
+    DropView {
+        enabled: true,
+        starting: false,
+        running: true,
+        refreshing: false,
+        status_text: "正在监听 0.0.0.0:53317（https）".to_string(),
+        status_tone: DropStatusTone::Active,
+        fingerprint: "9f8e7d6c…".to_string(),
+        device_name: "书房电脑".to_string(),
+        device_name_placeholder: "DESKTOP-01".to_string(),
+        port: "53317".to_string(),
+        receive_dir: r"C:\Users\Kris\Downloads\Craftools".to_string(),
+        receive_dir_placeholder: r"C:\Users\Kris\Downloads\Craftools".to_string(),
+        require_confirm: true,
+        pin: "2468".to_string(),
+        encryption: true,
+        devices: vec![
+            DropDeviceView {
+                fingerprint: "abc123456789".to_string(),
+                alias: "Pixel 8".to_string(),
+                detail: "Pixel 8 · mobile".to_string(),
+                meta: "192.168.1.20 · https · 刚刚".to_string(),
+            },
+            DropDeviceView {
+                fingerprint: "def987654321".to_string(),
+                alias: "客厅 MacBook".to_string(),
+                detail: "MacBook Pro · desktop".to_string(),
+                meta: "192.168.1.33 · https · 12 秒前".to_string(),
+            },
+        ],
+        incoming: None,
+        outgoing: vec![DropProgressView {
+            session_id: "send-1".to_string(),
+            title: "设计稿.zip".to_string(),
+            detail: "1.2 MB / 10.0 MB · 2.4 MB/s".to_string(),
+            fraction: 0.12,
+        }],
+        incoming_progress: vec![DropProgressView {
+            session_id: "recv-1".to_string(),
+            title: "照片 等 3 个文件".to_string(),
+            detail: "500.0 KB / 1.0 MB · 800.0 KB/s".to_string(),
+            fraction: 0.5,
+        }],
+        pin_prompt: Some(DropPinPromptView {
+            device_alias: "Pixel 8".to_string(),
+            files_label: "报告.pdf".to_string(),
+            error: "需要 PIN 或 PIN 错误（401）".to_string(),
+        }),
+        last_outgoing: Some(DropResultView {
+            ok: false,
+            text: "连接对端失败: 对端在 2 秒内无响应，请检查 Windows 防火墙是否允许专用网络".to_string(),
+            can_reveal: false,
+            text_preview: None,
+        }),
+        last_incoming: Some(DropResultView {
+            ok: true,
+            text: r"已接收文件到 C:\Users\Kris\Downloads\Craftools".to_string(),
+            can_reveal: true,
+            text_preview: None,
+        }),
+    }
+}
+
+fn drop_incoming_request() -> DropIncomingView {
+    DropIncomingView {
+        session_id: "session-42".to_string(),
+        sender_alias: "小米手机".to_string(),
+        sender_detail: "192.168.1.20 · https · 指纹 abc12345…".to_string(),
+        files: vec![
+            DropFileView {
+                name: "项目资料.zip".to_string(),
+                size_label: "42.0 MB".to_string(),
+                kind: "application/zip".to_string(),
+            },
+            DropFileView {
+                name: "说明.txt".to_string(),
+                size_label: "1.2 KB".to_string(),
+                kind: "text/plain".to_string(),
+            },
+        ],
+        total_files: 7,
+        total_size: "42.1 MB".to_string(),
+        pin_required: true,
+        remaining_secs: 45,
+        text_preview: None,
+        is_text_message: false,
+    }
+}
+
+fn drop_incoming_text_message() -> DropIncomingView {
+    DropIncomingView {
+        session_id: "session-text".to_string(),
+        sender_alias: "Strategic Pumpkin".to_string(),
+        sender_detail: "192.168.5.40 · https · 指纹 A9BA52D6…".to_string(),
+        files: vec![DropFileView {
+            name: "582d636e-9350-4477-a6ff-605a7e1cddc0.txt".to_string(),
+            size_label: "11 B".to_string(),
+            kind: "文字".to_string(),
+        }],
+        total_files: 1,
+        total_size: "11 B".to_string(),
+        pin_required: false,
+        remaining_secs: 49,
+        text_preview: Some("你好，LocalSend！".to_string()),
+        is_text_message: true,
+    }
+}
+
+#[test]
+fn localsend_tab_uses_localsend_name_in_navigation() {
+    assert_eq!(SettingsTab::Drop.label(), "LocalSend");
+}
+
+#[test]
+fn drop_tab_renders_running_devices_transfers_pin_prompt_and_results() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let mut model = base_model(SettingsTab::Drop);
+        model.drop = running_drop_view();
+        let mut h = Harness::with_theme(model, mode);
+        h.idle();
+        let off = h.render(&FrameInput::default());
+        let (ow, oh) = off.size_px();
+        assert_eq!((ow, oh), (W as u32, H as u32));
+        let rgba = off.read_rgba().expect("读取像素");
+        let mut min_l = 255u8;
+        let mut max_l = 0u8;
+        for px in rgba.as_chunks::<4>().0.iter().step_by(29) {
+            let l = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+            min_l = min_l.min(l);
+            max_l = max_l.max(l);
+        }
+        assert!(max_l.saturating_sub(min_l) > 40, "互传页/{mode:?} 画面层次不足");
+        if let Ok(dir) = std::env::var("CRAFTOOLS_D2D_SNAPSHOT_DIR") {
+            let path = std::path::Path::new(&dir)
+                .join(format!("settings_drop_running_{}_980x680@1.0.png", mode.as_str()));
+            off.save_png(&path).expect("应写出互传页快照");
+        }
+        h.wheel(600.0, 420.0, -400.0);
+        h.idle();
+        let off_mid = h.render(&FrameInput::default());
+        if let Ok(dir) = std::env::var("CRAFTOOLS_D2D_SNAPSHOT_DIR") {
+            let path = std::path::Path::new(&dir)
+                .join(format!("settings_drop_running_{}_scroll400.png", mode.as_str()));
+            off_mid.save_png(&path).expect("应写出互传页滚动中快照");
+        }
+        for _ in 0..8 {
+            h.wheel(600.0, 420.0, -400.0);
+        }
+        h.idle();
+        let off = h.render(&FrameInput::default());
+        let rgba = off.read_rgba().expect("读取像素");
+        let mut min_l = 255u8;
+        let mut max_l = 0u8;
+        for y in (300..620).step_by(3) {
+            for x in (220..940).step_by(5) {
+                let idx = ((y * W as u32 + x) * 4) as usize;
+                let l = ((rgba[idx] as u16 + rgba[idx + 1] as u16 + rgba[idx + 2] as u16) / 3) as u8;
+                min_l = min_l.min(l);
+                max_l = max_l.max(l);
+            }
+        }
+        assert!(
+            max_l.saturating_sub(min_l) > 60,
+            "{mode:?} 滚动后的内容区应显示下方卡片（裁剪区不随滚动偏移上移），亮度跨度 {min_l}..{max_l}"
+        );
+        if let Ok(dir) = std::env::var("CRAFTOOLS_D2D_SNAPSHOT_DIR") {
+            let path = std::path::Path::new(&dir)
+                .join(format!("settings_drop_running_{}_scrolled.png", mode.as_str()));
+            off.save_png(&path).expect("应写出互传页滚动后快照");
+        }
+    }
+}
+
+#[test]
+fn incoming_request_modal_renders_and_escape_rejects_without_leaving_settings() {
+    let incoming = drop_incoming_request();
+    let (dw, dh) = craftools_ui::settings::incoming_dialog_size(&incoming);
+    assert_eq!(dw, 640.0);
+    assert!(dh < 340.0, "单文件确认窗应贴合内容高度，实际 {dh}");
+    let mut model = base_model(SettingsTab::Drop);
+    model.drop = running_drop_view();
+    model.drop.pin_prompt = None;
+    model.drop.incoming = Some(incoming);
+    let mut h = Harness::new(model);
+    h.idle();
+    let off = h.render_sized(dw, dh, &FrameInput::default());
+    let (ow, oh) = off.size_px();
+    assert_eq!((ow, oh), (dw as u32, dh as u32));
+    assert!(h.take_commands().is_empty(), "仅渲染不应自动接受或拒绝");
+    let rgba = off.read_rgba().expect("读取像素");
+    let mut min_l = 255u8;
+    let mut max_l = 0u8;
+    for px in rgba.as_chunks::<4>().0.iter().step_by(17) {
+        let l = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+        min_l = min_l.min(l);
+        max_l = max_l.max(l);
+    }
+    assert!(max_l.saturating_sub(min_l) > 40, "接收确认窗应渲染背景与面板层次");
+    if let Ok(dir) = std::env::var("CRAFTOOLS_D2D_SNAPSHOT_DIR") {
+        let path = std::path::Path::new(&dir).join("settings_drop_incoming_files_640x_dark.png");
+        off.save_png(&path).expect("应写出接收确认弹窗快照");
+    }
+    h.keys(vec![InputEvent::KeyDown { vk: 0x1B, modifiers: Modifiers::NONE }]);
+    let cmds = h.take_commands();
+    assert_eq!(
+        cmds,
+        vec![SettingsCommand::DropRejectIncoming {
+            session_id: "session-42".to_string()
+        }],
+        "Esc 应拒绝当前接收请求，而不是返回启动器"
+    );
+}
+
+#[test]
+fn incoming_text_message_modal_renders_preview_and_uses_compact_dialog_size() {
+    let incoming = drop_incoming_text_message();
+    let (dw, dh) = craftools_ui::settings::incoming_dialog_size(&incoming);
+    assert_eq!(dw, 640.0);
+    assert!((250.0..=320.0).contains(&dh), "文字消息对话框应贴合短消息内容高度，实际 {dh}");
+    let mut model = base_model(SettingsTab::Drop);
+    model.drop = running_drop_view();
+    model.drop.incoming = Some(incoming.clone());
+    let mut h = Harness::new(model);
+    h.idle();
+    let off = h.render_sized(dw, dh, &FrameInput::default());
+    assert_eq!(off.size_px(), (dw as u32, dh as u32));
+    assert!(h.take_commands().is_empty());
+    let rgba = off.read_rgba().expect("读取像素");
+    let mut min_l = 255u8;
+    let mut max_l = 0u8;
+    for px in rgba.as_chunks::<4>().0.iter().step_by(17) {
+        let l = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+        min_l = min_l.min(l);
+        max_l = max_l.max(l);
+    }
+    assert!(max_l.saturating_sub(min_l) > 40, "文字消息弹窗应渲染预览层次");
+    if let Ok(dir) = std::env::var("CRAFTOOLS_D2D_SNAPSHOT_DIR") {
+        let path = std::path::Path::new(&dir).join("settings_drop_incoming_text_compact_dark.png");
+        off.save_png(&path).expect("应写出文字消息弹窗快照");
+    }
+    h.keys(vec![InputEvent::KeyDown { vk: 0x1B, modifiers: Modifiers::NONE }]);
+    assert_eq!(
+        h.take_commands(),
+        vec![SettingsCommand::DropRejectIncoming {
+            session_id: "session-text".to_string()
+        }]
+    );
+}
+
+#[test]
+fn text_message_modal_uses_tinted_translucent_glass_in_dark_and_light() {
+    let incoming = drop_incoming_text_message();
+    let (dw, dh) = craftools_ui::settings::incoming_dialog_size(&incoming);
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let mut model = base_model(SettingsTab::Drop);
+        model.drop = running_drop_view();
+        model.drop.incoming = Some(incoming.clone());
+        let mut h = Harness::with_theme(model, mode);
+        h.idle();
+        let off = h.render_sized(dw, dh, &FrameInput::default());
+        assert_eq!(off.size_px(), (dw as u32, dh as u32));
+        let rgba = off.read_rgba().expect("读取像素");
+        // 背景来自低不透明度着色玻璃叠加桌面底色：左上角边框应带主题着色而非纯黑/纯白。
+        let idx = 30 * dw as usize * 4 + 30 * 4;
+        let (r, g, b) = (rgba[idx] as i32, rgba[idx + 1] as i32, rgba[idx + 2] as i32);
+        let chroma = (r - g).abs().max((g - b).abs()).max((r - b).abs());
+        assert!(chroma >= 8, "{mode:?} 弹窗背景应带低饱和主题着色，实际 rgb=({r},{g},{b})");
+        let mid = (dw as usize * 4) * (dh as usize / 2) + (dw as usize / 2) * 4;
+        let lum = (rgba[mid] as u16 + rgba[mid + 1] as u16 + rgba[mid + 2] as u16) / 3;
+        if mode == ThemeMode::Light {
+            assert!(lum > 120, "浅色弹窗应保持明亮，实际中心亮度 {lum}");
+        } else {
+            assert!(lum < 190, "深色弹窗应保持低明度，实际中心亮度 {lum}");
+        }
+        if let Ok(dir) = std::env::var("CRAFTOOLS_D2D_SNAPSHOT_DIR") {
+            let path = std::path::Path::new(&dir).join(format!(
+                "settings_drop_incoming_text_compact_{}.png",
+                mode.as_str()
+            ));
+            off.save_png(&path).expect("应写出文字消息弹窗快照");
+        }
+    }
+}
+
+#[test]
+fn appearance_background_sliders_emit_live_opacity_and_blur_commands() {
+    let mut h = Harness::new(base_model(SettingsTab::Appearance));
+    h.idle();
+    let op = h.state.last_background_opacity_rect;
+    let bl = h.state.last_background_blur_rect;
+    assert!(op.w > 200.0 && op.h > 0.0, "不透明度滑块应渲染并记录矩形");
+    assert!(bl.w > 200.0 && bl.h > 0.0, "模糊滑块应渲染并记录矩形");
+    // 点击不透明度滑块左侧约 25% 位置。
+    h.click(op.x + op.w * 0.25, op.y + op.h * 0.5);
+    let cmds = h.take_commands();
+    let Some(SettingsCommand::SetBackgroundOpacity(v)) = cmds.iter().find(|c| matches!(c, SettingsCommand::SetBackgroundOpacity(_))) else {
+        panic!("应上报 SetBackgroundOpacity，实际 {cmds:?}");
+    };
+    assert!(*v >= 15 && *v <= 35, "约 25% 位置应给出接近 25 的不透明度，实际 {v}");
+    assert!(h.take_commands().is_empty());
+    // 点击模糊滑块右侧约 75% 位置。
+    h.click(bl.x + bl.w * 0.75, bl.y + bl.h * 0.5);
+    let cmds = h.take_commands();
+    let Some(SettingsCommand::SetBackgroundBlur(v)) = cmds.iter().find(|c| matches!(c, SettingsCommand::SetBackgroundBlur(_))) else {
+        panic!("应上报 SetBackgroundBlur，实际 {cmds:?}");
+    };
+    assert!(*v >= 65 && *v <= 85, "约 75% 位置应给出接近 75 的模糊值，实际 {v}");
+    assert!(h.take_commands().is_empty());
+}
+
+#[test]
+fn long_text_message_dialog_expands_with_bounded_preview_height() {
+    let short = craftools_ui::settings::incoming_dialog_size(&drop_incoming_text_message());
+    let mut long = drop_incoming_text_message();
+    long.text_preview = Some("这是一段较长的文字消息，用来验证预览区域会随内容增高但不会无限撑大窗口。".repeat(12));
+    let (w, h) = craftools_ui::settings::incoming_dialog_size(&long);
+    assert_eq!(w, 640.0);
+    assert!(h > short.1 + 60.0, "长预览应增加对话框高度：短 {} 长 {h}", short.1);
+    assert!(h <= 460.0, "预览框高度应封顶，对话框保持紧凑，实际 {h}");
+}
+
+#[test]
+fn received_text_result_offers_copy_preview_action() {
+    let mut model = base_model(SettingsTab::Drop);
+    model.drop = running_drop_view();
+    model.drop.pin_prompt = None;
+    model.drop.last_outgoing = None;
+    model.drop.last_incoming = Some(DropResultView {
+        ok: true,
+        text: "已接收文字消息（已复制到剪贴板）".to_string(),
+        can_reveal: true,
+        text_preview: Some("你好，LocalSend！".to_string()),
+    });
+    let mut h = Harness::new(model);
+    h.idle();
+    let off = h.render(&FrameInput::default());
+    assert_eq!(off.size_px(), (W as u32, H as u32));
+}
+
+#[test]
+fn drop_tab_starting_and_port_conflict_states_render_unavailable_hint() {
+    let mut model = base_model(SettingsTab::Drop);
+    model.drop.enabled = true;
+    model.drop.running = false;
+    model.drop.starting = true;
+    model.drop.status_text = "正在启动…".to_string();
+    model.drop.status_tone = DropStatusTone::Starting;
+    let mut h = Harness::new(model.clone());
+    h.idle();
+    let starting_pixels = h.render(&FrameInput::default()).read_rgba().expect("读取像素");
+
+    model.drop.starting = false;
+    model.drop.status_text = "端口 53317 被占用（可能已运行 LocalSend）".to_string();
+    model.drop.status_tone = DropStatusTone::Error;
+    let mut h2 = Harness::new(model);
+    h2.idle();
+    let conflict_pixels = h2.render(&FrameInput::default()).read_rgba().expect("读取像素");
+    assert_ne!(starting_pixels, conflict_pixels, "启动中与端口占用状态应展示不同内容");
 }

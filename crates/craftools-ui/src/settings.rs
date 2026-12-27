@@ -1,5 +1,5 @@
 //! 原生设置窗口（含视频编辑页）：左侧页签导航 + 右侧分组卡片，承载外观、启动器与书签、
-//! 搜索索引、截图与录屏、视频编辑、保持唤醒、组件包、快捷键、关于与更新九个页面。
+//! 搜索索引、截图与录屏、视频编辑、LocalSend、保持唤醒、组件包、快捷键、关于与更新十个页面。
 //!
 //! 设计取舍：
 //! - 与启动器相同，窗口运行在独立 UI 线程，通过 [`SettingsBridge`] 接收只读模型快照并上报
@@ -32,7 +32,7 @@ use crate::glass;
 use crate::icon::{IconCache, IconSlot};
 use crate::image::{BgraImage, ImageCache, ImageUv};
 use crate::input::{CursorKind, FrameInput, InputEvent};
-use crate::material::Material;
+use crate::material::{Material, MaterialSpec, ShadowSpec};
 use crate::palette::Palette;
 use crate::theme_sync::{ThemeSnapshot, ThemeSync};
 use crate::tokens;
@@ -82,6 +82,7 @@ pub enum SettingsTab {
     Index,
     Capture,
     VideoEditor,
+    Drop,
     Awake,
     Packs,
     Shortcuts,
@@ -89,12 +90,13 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Appearance,
         Self::Launcher,
         Self::Index,
         Self::Capture,
         Self::VideoEditor,
+        Self::Drop,
         Self::Awake,
         Self::Packs,
         Self::Shortcuts,
@@ -108,6 +110,7 @@ impl SettingsTab {
             Self::Index => "搜索索引",
             Self::Capture => "截图与录屏",
             Self::VideoEditor => "视频编辑",
+            Self::Drop => "LocalSend",
             Self::Awake => "保持唤醒",
             Self::Packs => "组件包",
             Self::Shortcuts => "快捷键",
@@ -122,6 +125,7 @@ impl SettingsTab {
             Self::Index => IconSlot::SettingsNavIndex,
             Self::Capture => IconSlot::SettingsNavCapture,
             Self::VideoEditor => IconSlot::SettingsNavVideo,
+            Self::Drop => IconSlot::SettingsNavDrop,
             Self::Awake => IconSlot::SettingsNavAwake,
             Self::Packs => IconSlot::SettingsNavPacks,
             Self::Shortcuts => IconSlot::SettingsNavShortcuts,
@@ -355,6 +359,133 @@ impl Default for AwakeView {
     }
 }
 
+/// 互传状态语义色调（UI 映射到对应 BadgeTone）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropStatusTone {
+    Stopped,
+    Starting,
+    Active,
+    Warning,
+    Error,
+}
+
+/// 附近设备视图项（设备别名与详情全部按纯文本展示并截断）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropDeviceView {
+    pub fingerprint: String,
+    pub alias: String,
+    pub detail: String,
+    pub meta: String,
+}
+
+/// 传输进度视图项（按 session 聚合后的展示值）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropProgressView {
+    pub session_id: String,
+    pub title: String,
+    pub detail: String,
+    pub fraction: f32,
+}
+
+/// 接收确认对话框中的文件项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropFileView {
+    pub name: String,
+    pub size_label: String,
+    pub kind: String,
+}
+
+/// 接收请求确认视图：整单接受或拒绝，不提供逐文件勾选。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropIncomingView {
+    pub session_id: String,
+    pub sender_alias: String,
+    pub sender_detail: String,
+    pub files: Vec<DropFileView>,
+    pub total_files: usize,
+    pub total_size: String,
+    pub pin_required: bool,
+    pub remaining_secs: u32,
+    /// LocalSend 内联文字消息的文本预览（原始 UTF-8，已按展示上限截断）。
+    pub text_preview: Option<String>,
+    /// 是否为内联文字消息（单文件 text/plain + preview），而非普通文件传输。
+    pub is_text_message: bool,
+}
+
+/// 发送失败（401）后的 PIN 补输提示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropPinPromptView {
+    pub device_alias: String,
+    pub files_label: String,
+    pub error: String,
+}
+
+/// 最近一次发送/接收结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropResultView {
+    pub ok: bool,
+    pub text: String,
+    pub can_reveal: bool,
+    /// 收到的文字消息/文本文件开头内容，用于结果卡片直接预览与复制。
+    pub text_preview: Option<String>,
+}
+
+/// 设置页「LocalSend」分组的完整只读视图。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropView {
+    pub enabled: bool,
+    pub starting: bool,
+    pub running: bool,
+    pub refreshing: bool,
+    pub status_text: String,
+    pub status_tone: DropStatusTone,
+    pub fingerprint: String,
+    pub device_name: String,
+    pub device_name_placeholder: String,
+    pub port: String,
+    pub receive_dir: String,
+    pub receive_dir_placeholder: String,
+    pub require_confirm: bool,
+    pub pin: String,
+    pub encryption: bool,
+    pub devices: Vec<DropDeviceView>,
+    pub incoming: Option<DropIncomingView>,
+    pub outgoing: Vec<DropProgressView>,
+    pub incoming_progress: Vec<DropProgressView>,
+    pub pin_prompt: Option<DropPinPromptView>,
+    pub last_outgoing: Option<DropResultView>,
+    pub last_incoming: Option<DropResultView>,
+}
+
+impl Default for DropView {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            starting: false,
+            running: false,
+            refreshing: false,
+            status_text: "已停止".to_string(),
+            status_tone: DropStatusTone::Stopped,
+            fingerprint: String::new(),
+            device_name: String::new(),
+            device_name_placeholder: "Craftools".to_string(),
+            port: "53317".to_string(),
+            receive_dir: String::new(),
+            receive_dir_placeholder: String::new(),
+            require_confirm: true,
+            pin: String::new(),
+            encryption: true,
+            devices: Vec::new(),
+            incoming: None,
+            outgoing: Vec::new(),
+            incoming_progress: Vec::new(),
+            pin_prompt: None,
+            last_outgoing: None,
+            last_incoming: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackView {
     pub id: String,
@@ -444,6 +575,8 @@ pub struct SettingsModel {
     pub tray_click_actions: Vec<TrayChoiceView>,
     pub tray_menu_options: Vec<TrayMenuOptionView>,
     pub hotkeys: Vec<HotkeyRowView>,
+    // LocalSend
+    pub drop: DropView,
     // 关于与更新
     pub data_dir: String,
     pub log_file: String,
@@ -486,6 +619,7 @@ impl Default for SettingsModel {
             tray_click_actions: Vec::new(),
             tray_menu_options: Vec::new(),
             hotkeys: Vec::new(),
+            drop: DropView::default(),
             data_dir: String::new(),
             log_file: String::new(),
             update: UpdateView::Idle,
@@ -545,6 +679,40 @@ pub enum SettingsCommand {
     PackImport { id: String, path: String },
     SetTrayClick(String),
     SetTrayMenuItem { value: String, enabled: bool },
+    DropSetEnabled(bool),
+    DropSave {
+        device_name: String,
+        port: String,
+        receive_dir: String,
+        pin: String,
+    },
+    DropPickReceiveDir {
+        device_name: String,
+        port: String,
+        receive_dir: String,
+        pin: String,
+    },
+    DropSetRequireConfirm(bool),
+    DropSetEncryption(bool),
+    DropRefreshDevices,
+    DropPickAndSend {
+        fingerprint: String,
+    },
+    DropAcceptIncoming {
+        session_id: String,
+    },
+    DropRejectIncoming {
+        session_id: String,
+    },
+    DropCancelTransfer {
+        session_id: String,
+    },
+    DropSubmitSendPin {
+        pin: String,
+    },
+    DropCancelSendPin,
+    DropRevealLastIncoming,
+    DropCopyLastIncomingText,
     HotkeyStartRecord(String),
     HotkeyCancelRecord,
     HotkeyClear(String),
@@ -594,6 +762,21 @@ pub fn note_text_id() -> WidgetId {
 }
 pub fn note_desc_id() -> WidgetId {
     WidgetId::new("settings_note_desc")
+}
+pub fn drop_device_name_id() -> WidgetId {
+    WidgetId::new("settings_drop_device_name")
+}
+pub fn drop_port_id() -> WidgetId {
+    WidgetId::new("settings_drop_port")
+}
+pub fn drop_receive_dir_id() -> WidgetId {
+    WidgetId::new("settings_drop_receive_dir")
+}
+pub fn drop_pin_id() -> WidgetId {
+    WidgetId::new("settings_drop_pin")
+}
+pub fn drop_pin_prompt_id() -> WidgetId {
+    WidgetId::new("settings_drop_pin_prompt")
 }
 pub fn content_scroll_id() -> WidgetId {
     WidgetId::new("settings_content_scroll")
@@ -653,6 +836,12 @@ pub struct SettingsState {
     awake_mins: TextEditor,
     note_text: TextEditor,
     note_desc: TextEditor,
+    drop_device_name: TextEditor,
+    drop_port: TextEditor,
+    drop_receive_dir: TextEditor,
+    drop_pin: TextEditor,
+    drop_pin_prompt: TextEditor,
+    drop_pin_prompt_open: bool,
     local_fps: u32,
     local_import_pack: String,
     // 视频导出选项本地值：交互时立即更新并发命令，快照值变化（非本次操作）时再回填。
@@ -718,6 +907,12 @@ impl SettingsState {
             awake_mins: TextEditor::new(),
             note_text: TextEditor::new(),
             note_desc: TextEditor::new(),
+            drop_device_name: TextEditor::new(),
+            drop_port: TextEditor::new(),
+            drop_receive_dir: TextEditor::new(),
+            drop_pin: TextEditor::new(),
+            drop_pin_prompt: TextEditor::new(),
+            drop_pin_prompt_open: false,
             local_fps: 30,
             local_import_pack: String::new(),
             local_quality: 75,
@@ -793,6 +988,8 @@ pub struct SettingsBridge {
     visible: AtomicBool,
     focus_serial: AtomicU64,
     modal: AtomicBool,
+    /// 应用层接收确认弹窗待处理期间置位：与系统文件对话框一样阻止设置窗口失焦自动隐藏。
+    incoming_modal: AtomicBool,
     shutdown: AtomicBool,
     waiter: Mutex<Option<Thread>>,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -806,6 +1003,7 @@ impl SettingsBridge {
             visible: AtomicBool::new(false),
             focus_serial: AtomicU64::new(0),
             modal: AtomicBool::new(false),
+            incoming_modal: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             waiter: Mutex::new(None),
             wake: Box::new(wake),
@@ -882,6 +1080,15 @@ impl SettingsBridge {
 
     pub fn modal_active(&self) -> bool {
         self.modal.load(Ordering::SeqCst)
+    }
+
+    /// 标记互传接收确认弹窗是否待处理；待处理期间失焦不自动隐藏设置窗口。
+    pub fn set_incoming_modal(&self, active: bool) {
+        self.incoming_modal.store(active, Ordering::SeqCst);
+    }
+
+    pub fn incoming_modal_active(&self) -> bool {
+        self.incoming_modal.load(Ordering::SeqCst)
     }
 
     pub fn shutdown(&self) {
@@ -1057,6 +1264,7 @@ pub fn draw_settings_window(
     let width = canvas.width;
     let height = canvas.height;
     let dpi = canvas.dpi;
+    let modal_open = model.drop.incoming.is_some();
     unsafe {
         if draw_wallpaper {
             draw_wallpaper_bitmap(canvas);
@@ -1065,7 +1273,13 @@ pub fn draw_settings_window(
             .min(width * 0.5)
             .min(height * 0.5)
             .max(0.0);
-        glass::draw_glass_rect(canvas.rt, 0.0, 0.0, width, height, win_radius, &palette.glass.window);
+        let modal_window_spec = modal_glass_spec(palette, true);
+        let win_spec = if modal_open {
+            &modal_window_spec
+        } else {
+            &palette.glass.window
+        };
+        glass::draw_glass_rect(canvas.rt, 0.0, 0.0, width, height, win_radius, win_spec);
     }
     let mut ui = Ui::new(canvas, palette, icons, input, ui_state);
     let p = palette;
@@ -1081,6 +1295,10 @@ pub fn draw_settings_window(
         state.awake_days.set_text("");
         state.awake_hours.set_text("");
         state.awake_mins.set_text("");
+        state.drop_device_name.set_text(&model.drop.device_name);
+        state.drop_port.set_text(&model.drop.port);
+        state.drop_receive_dir.set_text(&model.drop.receive_dir);
+        state.drop_pin.set_text(&model.drop.pin);
     }
     if !state.initialised {
         state.initialised = true;
@@ -1154,6 +1372,15 @@ pub fn draw_settings_window(
     if model.background_blur != state.last_model_bg_blur {
         state.last_model_bg_blur = model.background_blur;
         state.local_bg_blur = model.background_blur;
+    }
+    if let Some(inv) = &model.drop.incoming {
+        let esc_pressed = input
+            .events
+            .iter()
+            .any(|ev| matches!(ev, InputEvent::KeyDown { vk, .. } if *vk == VK_ESCAPE));
+        draw_drop_incoming_modal(&mut ui, state, p, inv, width, height, esc_pressed);
+        ui.end_frame();
+        return;
     }
     // 快捷键录制期间捕获按键（Esc 取消，纯修饰键忽略）。
     let recording = model.hotkeys.iter().any(|h| h.recording);
@@ -1276,6 +1503,7 @@ pub fn draw_settings_window(
             SettingsTab::Index => tab_index(ui, state, p, model, x, y, w),
             SettingsTab::Capture => tab_capture(ui, state, p, model, x, y, w),
             SettingsTab::VideoEditor => tab_video(ui, state, p, model, x, y, w),
+            SettingsTab::Drop => tab_drop(ui, state, p, model, x, y, w),
             SettingsTab::Awake => tab_awake(ui, state, p, model, x, y, w),
             SettingsTab::Packs => tab_packs(ui, state, p, model, x, y, w),
             SettingsTab::Shortcuts => tab_shortcuts(ui, state, p, model, x, y, w),
@@ -1357,6 +1585,11 @@ impl SettingsState {
             || self.awake_mins.composing_active()
             || self.note_text.composing_active()
             || self.note_desc.composing_active()
+            || self.drop_device_name.composing_active()
+            || self.drop_port.composing_active()
+            || self.drop_receive_dir.composing_active()
+            || self.drop_pin.composing_active()
+            || self.drop_pin_prompt.composing_active()
     }
 }
 
@@ -2645,6 +2878,1048 @@ fn tab_video(
     y + h2 + GAP
 }
 
+/// 接收确认提示文案；窗口高度估算与绘制共用同一份文案，避免字体换行估算不一致。
+fn incoming_hint_text(inv: &DropIncomingView, is_text: bool) -> &'static str {
+    if is_text {
+        if inv.pin_required {
+            "已启用 PIN 保护；接受后将复制文字到剪贴板并保存为 UTF-8 文本文件，不会自动打开或执行。"
+        } else {
+            "接受后将复制文字到剪贴板并保存为 UTF-8 文本文件，不会自动打开或执行。"
+        }
+    } else if inv.pin_required {
+        "已启用 PIN 保护：发送方需输入本机 PIN 才能完成传输。"
+    } else {
+        "接受后文件将保存到本机接收目录；不会自动打开或执行收到的文件。"
+    }
+}
+
+fn estimated_wrapped_height(text: &str, width: f32, size: f32) -> f32 {
+    let mut lines = 0usize;
+    for para in text.split('\n') {
+        let tw: f32 = para
+            .chars()
+            .map(|c| if c.is_ascii() { size * 0.68 } else { size * 1.12 })
+            .sum();
+        let n = ((tw + 2.0) / width.max(1.0)).ceil().max(1.0) as usize;
+        lines += n;
+    }
+    lines.max(1) as f32 * size * 1.55 + 2.0
+}
+
+/// 按内容自然高度计算紧凑对话框尺寸（逻辑 DIP）：窗口高度贴合内容，不留下大块空背景。
+pub fn incoming_dialog_size(inv: &DropIncomingView) -> (f32, f32) {
+    const WIDTH: f32 = 640.0;
+    const MARGIN: f32 = 10.0;
+    let inner_w = (WIDTH - MARGIN * 2.0) - 32.0;
+    let is_text = inv.text_preview.is_some() || inv.is_text_message;
+    let detail_h = estimated_wrapped_height(&inv.sender_detail, inner_w, 11.0);
+    let hint_h = estimated_wrapped_height(incoming_hint_text(inv, is_text), inner_w, 11.0);
+    let body_h = if is_text {
+        let preview_text = inv.text_preview.as_deref().unwrap_or("");
+        let preview_inner_w = (inner_w - 24.0).max(60.0);
+        let content_h = estimated_wrapped_height(preview_text, preview_inner_w, 11.5).max(16.0);
+        let preview_box_h = (content_h + 20.0).clamp(58.0, 180.0);
+        preview_box_h + 8.0 + 18.0
+    } else {
+        let files_shown = inv.files.len().min(5);
+        let more_h = if inv.total_files > files_shown { 20.0 } else { 0.0 };
+        8.0 + files_shown as f32 * 34.0 + more_h + 20.0 + 6.0
+    };
+    let card_h = 14.0
+        + 28.0
+        + 8.0
+        + 20.0
+        + 2.0
+        + detail_h
+        + 8.0
+        + hint_h
+        + 10.0
+        + body_h
+        + 12.0
+        + BUTTON_H
+        + 14.0;
+    (WIDTH, (card_h + MARGIN * 2.0).ceil())
+}
+
+fn mix_rgb(base: (u8, u8, u8), tint: [u8; 4], t: f32) -> (u8, u8, u8) {
+    let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8;
+    (f(base.0, tint[0]), f(base.1, tint[1]), f(base.2, tint[2]))
+}
+
+/// 接收确认对话框专用玻璃材质：深浅主题都用低不透明度的强调色着色底板 + 轻微投影/模糊，
+/// 不沿用常规主窗口较厚重的中性灰底板，避免紧缩小窗周围出现明显背景块。
+fn modal_glass_spec(p: &Palette, window: bool) -> MaterialSpec {
+    let dark = p.is_dark();
+    let a1 = p.accent.to_rgba8();
+    let a2 = p.accent2.to_rgba8();
+    let (base, mix, top_a, bottom_a) = if dark {
+        if window {
+            ((16, 22, 38), 0.34, 34, 50)
+        } else {
+            ((22, 29, 48), 0.30, 62, 86)
+        }
+    } else if window {
+        ((244, 248, 255), 0.18, 26, 40)
+    } else {
+        ((250, 252, 255), 0.14, 54, 74)
+    };
+    let top = mix_rgb(base, a1, mix);
+    let bottom = mix_rgb(base, a2, mix);
+    let factor = p.glass_opacity_factor();
+    let scaled = |a: u8, f: f32| (a as f32 * f).round().clamp(0.0, 255.0) as u8;
+    let top_a = scaled(top_a, factor);
+    let bottom_a = scaled(bottom_a, factor);
+    let mut spec = MaterialSpec {
+        top: Color::premul(top.0, top.1, top.2, top_a),
+        bottom: Color::premul(bottom.0, bottom.1, bottom.2, bottom_a),
+        specular: if dark { Color::white_a(10) } else { Color::white_a(18) },
+        rim_a: Color::premul(a1[0], a1[1], a1[2], if dark { 104 } else { 90 }),
+        rim_b: Color::premul(a2[0], a2[1], a2[2], if dark { 48 } else { 40 }),
+        inner_glow: Color::premul(a1[0], a1[1], a1[2], if dark { 10 } else { 12 }),
+        tint: Color::TRANSPARENT,
+        shadow: ShadowSpec {
+            offset: [0.0, if window { 0.0 } else { 2.0 }],
+            blur: if window { 0.0 } else { 6.0 },
+            spread: 0.0,
+            color: if dark {
+                Color::black_a(if window { 0 } else { 24 })
+            } else {
+                Color::black_a(if window { 0 } else { 16 })
+            },
+        },
+        bevel: 1.0,
+        sheen_frac: 0.12,
+        sheen_cap: if window { 14.0 } else { 18.0 },
+        inset: false,
+        glass: true,
+    };
+    p.apply_blur_veil(&mut spec);
+    spec
+}
+
+fn modal_recessed_spec(p: &Palette) -> MaterialSpec {
+    let dark = p.is_dark();
+    let a1 = p.accent.to_rgba8();
+    let base = if dark { (18, 25, 42) } else { (255, 255, 255) };
+    let top = mix_rgb(base, a1, if dark { 0.10 } else { 0.04 });
+    let bottom = mix_rgb(base, a1, if dark { 0.06 } else { 0.02 });
+    let factor = p.glass_opacity_factor();
+    let scaled = |a: u8, f: f32| (a as f32 * f).round().clamp(0.0, 255.0) as u8;
+    let (top_a, bottom_a) = if dark { (42, 32) } else { (88, 64) };
+    let top_a = scaled(top_a, factor);
+    let bottom_a = scaled(bottom_a, factor);
+    MaterialSpec {
+        top: Color::premul(top.0, top.1, top.2, top_a),
+        bottom: Color::premul(bottom.0, bottom.1, bottom.2, bottom_a),
+        specular: Color::TRANSPARENT,
+        rim_a: Color::premul(a1[0], a1[1], a1[2], if dark { 46 } else { 54 }),
+        rim_b: Color::white_a(if dark { 22 } else { 70 }),
+        inner_glow: Color::TRANSPARENT,
+        tint: Color::TRANSPARENT,
+        shadow: ShadowSpec::NONE,
+        bevel: 1.0,
+        sheen_frac: 0.0,
+        sheen_cap: 0.0,
+        inset: true,
+        glass: true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_drop_incoming_modal(
+    ui: &mut Ui<'_, '_>,
+    state: &mut SettingsState,
+    p: &Palette,
+    inv: &DropIncomingView,
+    width: f32,
+    height: f32,
+    esc_pressed: bool,
+) {
+    // 窗口已按内容收缩为紧凑小窗：使用低不透明度着色玻璃铺满全窗，内嵌面板填满窗口留白。
+    let margin = 10.0;
+    let card_w = (width - margin * 2.0).clamp(320.0, 620.0);
+    let inner_w = card_w - 32.0;
+    let is_text = inv.text_preview.is_some() || inv.is_text_message;
+    let title = if is_text { "收到文字消息" } else { "接收文件请求" };
+    let detail_h = wrapped_height(ui, &inv.sender_detail, inner_w, 11.0, NORMAL);
+    let hint = incoming_hint_text(inv, is_text);
+    let hint_h = wrapped_height(ui, hint, inner_w, 11.0, NORMAL);
+    let card_h = (height - margin * 2.0).max(160.0);
+    let x = ((width - card_w) * 0.5).max(margin);
+    let y = ((height - card_h) * 0.5).max(margin);
+    let card_spec = modal_glass_spec(p, false);
+    let recessed_spec = modal_recessed_spec(p);
+    ui.glass(Rect::new(x, y, card_w, card_h), 14.0, &card_spec);
+    let ix = x + 16.0;
+    let mut cy = y + 14.0;
+    let d = crate::icon::icon_def(IconSlot::SettingsNavDrop);
+    ui.glass(Rect::new(ix, cy, 28.0, 28.0), 8.0, &p.glass.control_active);
+    ui.icon(d.icon, ix + 14.0, cy + 14.0, d.draw_size(), p.accent);
+    let remain = if inv.remaining_secs == 0 {
+        "即将超时".to_string()
+    } else {
+        format!("剩余 {} 秒", inv.remaining_secs)
+    };
+    let remain_w = ui.measure(&remain, 11.0, NORMAL) + 18.0;
+    ui.text_row(
+        title,
+        ix + 36.0,
+        cy,
+        (inner_w - 36.0 - remain_w - 8.0).max(40.0),
+        28.0,
+        15.0,
+        SEMI,
+        p.text,
+        TextAlign::Leading,
+    );
+    let remain_tone = if inv.remaining_secs <= 10 {
+        BadgeTone::Danger
+    } else {
+        BadgeTone::Warning
+    };
+    ui.badge_at(ix + inner_w - remain_w, cy + 3.0, 22.0, &remain, remain_tone);
+    cy += 28.0 + 8.0;
+    let sender = elide(ui, &inv.sender_alias, 13.0, SEMI, inner_w);
+    ui.text_row(&sender, ix, cy, inner_w, 20.0, 13.0, SEMI, p.text, TextAlign::Leading);
+    cy += 20.0 + 2.0;
+    ui.text_wrapped(
+        &inv.sender_detail,
+        Rect::new(ix, cy, inner_w, detail_h),
+        11.0,
+        NORMAL,
+        p.text_secondary,
+        TextAlign::Leading,
+    );
+    cy += detail_h + 8.0;
+    ui.text_wrapped(
+        hint,
+        Rect::new(ix, cy, inner_w, hint_h),
+        11.0,
+        NORMAL,
+        p.text_secondary,
+        TextAlign::Leading,
+    );
+    cy += hint_h + 10.0;
+
+    let foot_y = y + card_h - 14.0 - BUTTON_H;
+    if is_text {
+        let preview_text = inv.text_preview.as_deref().unwrap_or("");
+        let preview_inner_w = (inner_w - 24.0).max(60.0);
+        let preview_content_h = wrapped_height(ui, preview_text, preview_inner_w, 11.5, NORMAL).max(16.0);
+        let meta_y = foot_y - 12.0 - 18.0;
+        let preview_box_h = (meta_y - 8.0 - cy).clamp(44.0, 180.0);
+        ui.glass(Rect::new(ix, cy, inner_w, preview_box_h), 10.0, &recessed_spec);
+        let viewport = Rect::new(ix + 12.0, cy + 8.0, inner_w - 24.0, (preview_box_h - 16.0).max(8.0));
+        ui.scroll_area(
+            WidgetId::new("drop_incoming_text_scroll"),
+            viewport,
+            preview_content_h,
+            |ui, rect| {
+                ui.text_wrapped(
+                    preview_text,
+                    Rect::new(rect.x, rect.y + 2.0, rect.w, preview_content_h),
+                    11.5,
+                    NORMAL,
+                    p.text,
+                    TextAlign::Leading,
+                );
+            },
+        );
+        cy += preview_box_h + 8.0;
+        let size_label = inv
+            .files
+            .first()
+            .map(|f| f.size_label.as_str())
+            .unwrap_or(inv.total_size.as_str());
+        let file_name = inv
+            .files
+            .first()
+            .map(|f| f.name.as_str())
+            .unwrap_or("message.txt");
+        let meta = format!("文字消息 · {size_label} · 保存为 {file_name}");
+        let meta = elide(ui, &meta, 10.5, NORMAL, inner_w);
+        ui.text_row(&meta, ix, cy, inner_w, 18.0, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
+    } else {
+        let file_row_h = 34.0;
+        let files_shown = inv.files.len().min(5);
+        let more_text = if inv.total_files > files_shown {
+            format!("… 以及另外 {} 个文件", inv.total_files - files_shown)
+        } else {
+            String::new()
+        };
+        let more_h = if more_text.is_empty() { 0.0 } else { 20.0 };
+        let summary = format!("共 {} 个文件 · {}", inv.total_files, inv.total_size);
+        let files_h = 8.0 + files_shown as f32 * file_row_h + more_h + 20.0 + 6.0;
+        ui.glass(Rect::new(ix, cy, inner_w, files_h), 10.0, &recessed_spec);
+        let mut fy = cy + 8.0;
+        for f in inv.files.iter().take(5) {
+            let name = elide(ui, &f.name, 12.0, NORMAL, inner_w - 24.0);
+            ui.text_row(&name, ix + 12.0, fy, inner_w - 24.0, 18.0, 12.0, NORMAL, p.text, TextAlign::Leading);
+            let meta = if f.kind.is_empty() {
+                f.size_label.clone()
+            } else {
+                format!("{} · {}", f.kind, f.size_label)
+            };
+            let meta = elide(ui, &meta, 10.5, NORMAL, inner_w - 24.0);
+            ui.text_row(&meta, ix + 12.0, fy + 17.0, inner_w - 24.0, 15.0, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
+            fy += file_row_h;
+        }
+        if !more_text.is_empty() {
+            ui.text_row(&more_text, ix + 12.0, fy, inner_w - 24.0, 20.0, 11.0, NORMAL, p.text_secondary, TextAlign::Leading);
+            fy += more_h;
+        }
+        ui.text_row(&summary, ix + 12.0, fy, inner_w - 24.0, 20.0, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
+        cy += files_h;
+    }
+    let button_y = (cy + 8.0).max(foot_y);
+    let reject_w = button_width(ui, "拒绝", None);
+    let accept_label = if is_text { "接收并复制" } else { "接受并保存" };
+    let accept_w = button_width(ui, accept_label, Some(IconSlot::ButtonDownloadText));
+    let hint_w = (inner_w - reject_w - accept_w - 24.0).max(20.0);
+    ui.text_row("Esc 拒绝", ix, button_y, hint_w, BUTTON_H, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
+    let reject_x = ix + inner_w - reject_w - 8.0 - accept_w;
+    let accept_x = ix + inner_w - accept_w;
+    let (reject_clicked, _) = draw_button(
+        ui,
+        action_id("drop_incoming_reject"),
+        reject_x,
+        button_y,
+        "拒绝",
+        ButtonStyle::Secondary,
+        None,
+        true,
+    );
+    let (accept_clicked, _) = draw_button(
+        ui,
+        action_id("drop_incoming_accept"),
+        accept_x,
+        button_y,
+        accept_label,
+        ButtonStyle::Primary,
+        Some(IconSlot::ButtonDownloadText),
+        true,
+    );
+    if accept_clicked {
+        state.push(SettingsCommand::DropAcceptIncoming {
+            session_id: inv.session_id.clone(),
+        });
+    } else if reject_clicked || esc_pressed {
+        state.push(SettingsCommand::DropRejectIncoming {
+            session_id: inv.session_id.clone(),
+        });
+    }
+}
+
+fn drop_badge_tone(tone: DropStatusTone) -> BadgeTone {
+    match tone {
+        DropStatusTone::Stopped => BadgeTone::Muted,
+        DropStatusTone::Starting => BadgeTone::Warning,
+        DropStatusTone::Active => BadgeTone::Success,
+        DropStatusTone::Warning => BadgeTone::Warning,
+        DropStatusTone::Error => BadgeTone::Danger,
+    }
+}
+
+fn drop_field_label(
+    ui: &Ui<'_, '_>,
+    p: &Palette,
+    label: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    ui.text_row(label, x, y, w, h, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drop_settings_card(
+    ui: &mut Ui<'_, '_>,
+    state: &mut SettingsState,
+    p: &Palette,
+    model: &SettingsModel,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let ix = x + CARD_PAD;
+    let iw = w - CARD_PAD * 2.0;
+    let desc = "兼容 LocalSend v2.2 · 局域网内互传文件与文字消息，点对点直连、不上传互联网；关闭后不监听端口。";
+    let desc_h = wrapped_height(ui, desc, iw, 11.5, NORMAL);
+    let h = CARD_PAD
+        + 28.0
+        + 6.0
+        + desc_h
+        + 8.0
+        + 28.0
+        + 10.0
+        + EDITOR_H
+        + 8.0
+        + EDITOR_H
+        + 8.0
+        + EDITOR_H
+        + 8.0
+        + 26.0
+        + 8.0
+        + BUTTON_H
+        + CARD_PAD;
+    card(ui, p, x, y, w, h);
+    let mut cy = y + CARD_PAD;
+    card_header(ui, p, SettingsTab::Drop.icon_slot(), "LocalSend", ix, cy);
+    cy += 28.0 + 6.0;
+    ui.text_wrapped(desc, Rect::new(ix, cy, iw, desc_h), 11.5, NORMAL, p.text_muted, TextAlign::Leading);
+    cy += desc_h + 8.0;
+
+    // 状态徽标与总开关共处一行，减少纵向占用；指纹在本行右侧展示。
+    let status_text = elide(ui, &model.drop.status_text, 11.0, NORMAL, (iw - 150.0).max(40.0));
+    let bw = ui.badge_at(ix, cy + 2.0, 22.0, &status_text, drop_badge_tone(model.drop.status_tone));
+    if model.drop.running && !model.drop.fingerprint.is_empty() {
+        let fp = format!("本机指纹 {}", model.drop.fingerprint);
+        let fx = ix + bw + 8.0;
+        let fw = (ix + iw - 56.0 - fx).max(20.0);
+        ui.text_row(
+            &elide(ui, &fp, 10.5, NORMAL, fw),
+            fx,
+            cy,
+            fw,
+            26.0,
+            10.5,
+            NORMAL,
+            p.text_muted,
+            TextAlign::Leading,
+        );
+    }
+    let mut enabled = model.drop.enabled;
+    let toggle_rect = Rect::new(ix + iw - 46.0, cy + 2.0, 46.0, 22.0);
+    if ui.toggle(item_id("drop_enabled", 0), toggle_rect, &mut enabled).changed {
+        state.push(SettingsCommand::DropSetEnabled(enabled));
+    }
+    cy += 28.0 + 10.0;
+
+    let label_w = 68.0;
+
+    // 设备名称与端口同处一行。
+    let port_label_w = 34.0;
+    let port_input_w = 84.0;
+    let row_gap = 14.0;
+    let port_x = ix + iw - port_label_w - port_input_w;
+    let name_w = (port_x - row_gap - (ix + label_w)).max(120.0);
+    drop_field_label(ui, p, "设备名称", ix, cy, label_w, EDITOR_H);
+    text_edit_line(
+        ui,
+        drop_device_name_id(),
+        &mut state.drop_device_name,
+        ix + label_w,
+        cy,
+        name_w,
+        "留空使用计算机名",
+    );
+    drop_field_label(ui, p, "端口", port_x, cy, port_label_w, EDITOR_H);
+    text_edit_line(ui, drop_port_id(), &mut state.drop_port, port_x + port_label_w, cy, port_input_w, "53317");
+    cy += EDITOR_H + 8.0;
+
+    drop_field_label(ui, p, "接收目录", ix, cy, label_w, EDITOR_H);
+    let pick_label = "选择…";
+    let pick_w = button_width(ui, pick_label, Some(IconSlot::ButtonFolderBrand));
+    let input_x = ix + label_w;
+    let dir_w = (ix + iw - pick_w - 8.0 - input_x).max(80.0);
+    text_edit_line(
+        ui,
+        drop_receive_dir_id(),
+        &mut state.drop_receive_dir,
+        input_x,
+        cy,
+        dir_w,
+        "留空使用默认目录",
+    );
+    let (pick_clicked, _) = draw_button(
+        ui,
+        action_id("drop_pick_dir"),
+        input_x + dir_w + 8.0,
+        cy,
+        pick_label,
+        ButtonStyle::Secondary,
+        Some(IconSlot::ButtonFolderBrand),
+        true,
+    );
+    if pick_clicked {
+        state.push(SettingsCommand::DropPickReceiveDir {
+            device_name: state.drop_device_name.text(),
+            port: state.drop_port.text(),
+            receive_dir: state.drop_receive_dir.text(),
+            pin: state.drop_pin.text(),
+        });
+    }
+    cy += EDITOR_H + 8.0;
+
+    // PIN 输入与「接收前确认」同处一行。
+    drop_field_label(ui, p, "PIN（可选）", ix, cy, label_w, EDITOR_H);
+    let pin_w = 140.0;
+    text_edit_line(
+        ui,
+        drop_pin_id(),
+        &mut state.drop_pin,
+        input_x,
+        cy,
+        pin_w,
+        "4–8 位数字，留空不启用",
+    );
+    let confirm_x = input_x + pin_w + 18.0;
+    let confirm_w = (ix + iw - confirm_x).max(120.0);
+    let mut confirm = model.drop.require_confirm;
+    if checkbox_row(
+        ui,
+        item_id("drop_require_confirm", 0),
+        confirm_x,
+        cy + (EDITOR_H - 26.0) * 0.5,
+        confirm_w,
+        &mut confirm,
+        "接收前确认（推荐）",
+    ) {
+        state.push(SettingsCommand::DropSetRequireConfirm(confirm));
+    }
+    cy += EDITOR_H + 8.0;
+
+    // 加密开关右侧直接给出关闭后的影响提示，不再额外占一整行。
+    let enc_label = "HTTPS 加密传输（自签证书 + 指纹校验）";
+    let mut encryption = model.drop.encryption;
+    if checkbox_row(
+        ui,
+        item_id("drop_encryption", 0),
+        ix,
+        cy,
+        iw,
+        &mut encryption,
+        enc_label,
+    ) {
+        state.push(SettingsCommand::DropSetEncryption(encryption));
+    }
+    let enc_used = (ui.measure(enc_label, 12.5, NORMAL) + 32.0).min(iw);
+    let enc_hint_x = ix + enc_used + 12.0;
+    let enc_hint_w = ix + iw - enc_hint_x;
+    if enc_hint_w > 90.0 {
+        let enc_hint = "关闭后为明文 HTTP，不校验对端指纹";
+        ui.text_row(
+            &elide(ui, enc_hint, 11.0, NORMAL, enc_hint_w),
+            enc_hint_x,
+            cy,
+            enc_hint_w,
+            26.0,
+            11.0,
+            NORMAL,
+            p.text_muted,
+            TextAlign::Leading,
+        );
+    }
+    cy += 26.0 + 8.0;
+
+    let (save_clicked, bx) = draw_button(
+        ui,
+        action_id("drop_save"),
+        ix,
+        cy,
+        "保存并应用",
+        ButtonStyle::Primary,
+        Some(IconSlot::ButtonSaveBrand),
+        true,
+    );
+    if save_clicked {
+        state.push(SettingsCommand::DropSave {
+            device_name: state.drop_device_name.text(),
+            port: state.drop_port.text(),
+            receive_dir: state.drop_receive_dir.text(),
+            pin: state.drop_pin.text(),
+        });
+    }
+    let save_note = "名称、端口、目录与 PIN 保存后自动重启服务";
+    let nx = bx + 10.0;
+    let nw = (ix + iw - nx).max(20.0);
+    ui.text_row(&elide(ui, save_note, 11.0, NORMAL, nw), nx, cy, nw, BUTTON_H, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+    y + h + GAP
+}
+
+fn drop_disabled_card(
+    ui: &mut Ui<'_, '_>,
+    p: &Palette,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let ix = x + CARD_PAD;
+    let iw = w - CARD_PAD * 2.0;
+    let msg = "LocalSend 已关闭。打开上方开关后即可发现局域网内的设备并收发文件与文字消息。";
+    let msg_h = wrapped_height(ui, msg, iw, 11.5, NORMAL);
+    let h = CARD_PAD + 28.0 + 6.0 + msg_h + CARD_PAD;
+    card(ui, p, x, y, w, h);
+    let mut cy = y + CARD_PAD;
+    card_header(ui, p, SettingsTab::Drop.icon_slot(), "附近设备与传输", ix, cy);
+    cy += 28.0 + 6.0;
+    ui.text_wrapped(msg, Rect::new(ix, cy, iw, msg_h), 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
+    y + h + GAP
+}
+
+fn drop_unavailable_card(
+    ui: &mut Ui<'_, '_>,
+    p: &Palette,
+    model: &SettingsModel,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let ix = x + CARD_PAD;
+    let iw = w - CARD_PAD * 2.0;
+    let (status, msg) = if model.drop.starting {
+        (
+            "正在启动LocalSend服务…",
+            "首次启动需生成自签证书并绑定端口，稍候自动显示附近设备与发送入口。",
+        )
+    } else {
+        (
+            model.drop.status_text.as_str(),
+            "附近设备与发送入口暂不可用。端口被占用时请关闭占用程序或修改端口后保存；连接失败时请检查 Windows 防火墙是否允许专用网络。",
+        )
+    };
+    let msg_h = wrapped_height(ui, msg, iw, 11.5, NORMAL);
+    let h = CARD_PAD + 28.0 + 6.0 + 22.0 + 8.0 + msg_h + CARD_PAD;
+    card(ui, p, x, y, w, h);
+    let mut cy = y + CARD_PAD;
+    card_header(ui, p, SettingsTab::Drop.icon_slot(), "服务状态", ix, cy);
+    cy += 28.0 + 6.0;
+    let tone = if model.drop.starting { DropStatusTone::Starting } else { model.drop.status_tone };
+    let badge = elide(ui, status, 11.0, NORMAL, iw);
+    ui.badge_at(ix, cy, 22.0, &badge, drop_badge_tone(tone));
+    cy += 22.0 + 8.0;
+    ui.text_wrapped(msg, Rect::new(ix, cy, iw, msg_h), 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
+    y + h + GAP
+}
+
+fn button_send_slot() -> IconSlot {
+    IconSlot::ButtonSendText
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drop_devices_card(
+    ui: &mut Ui<'_, '_>,
+    state: &mut SettingsState,
+    p: &Palette,
+    model: &SettingsModel,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let ix = x + CARD_PAD;
+    let iw = w - CARD_PAD * 2.0;
+    let sub = "同一局域网内的 LocalSend 设备；找不到时请刷新并检查 Windows 防火墙。";
+    let sub_h = wrapped_height(ui, sub, iw, 11.0, NORMAL);
+    let empty = "未发现附近设备。确认对方已打开 LocalSend，且本机防火墙允许专用网络。";
+    let row_h = 46.0;
+    let row_gap = 6.0;
+    let empty_h = wrapped_height(ui, empty, iw - 24.0, 11.5, NORMAL) + 20.0;
+    let n = model.drop.devices.len();
+    let content_h = if n == 0 {
+        empty_h
+    } else {
+        n as f32 * row_h + n.saturating_sub(1) as f32 * row_gap
+    };
+    let h = CARD_PAD + 30.0 + 6.0 + sub_h + 8.0 + content_h + CARD_PAD;
+    card(ui, p, x, y, w, h);
+    let mut cy = y + CARD_PAD;
+    card_header(ui, p, IconSlot::SettingsNavDrop, "附近设备", ix, cy);
+    let refresh_label = if model.drop.refreshing { "刷新中…" } else { "刷新" };
+    let refresh_w = button_width(ui, refresh_label, Some(IconSlot::ButtonRefreshText));
+    let (refresh_clicked, _) = draw_button(
+        ui,
+        action_id("drop_refresh"),
+        ix + iw - refresh_w,
+        cy,
+        refresh_label,
+        ButtonStyle::Secondary,
+        Some(IconSlot::ButtonRefreshText),
+        model.drop.running && !model.drop.refreshing,
+    );
+    if refresh_clicked {
+        state.push(SettingsCommand::DropRefreshDevices);
+    }
+    cy += 30.0 + 6.0;
+    ui.text_wrapped(sub, Rect::new(ix, cy, iw, sub_h), 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+    cy += sub_h + 8.0;
+    if n == 0 {
+        ui.glass(Rect::new(ix, cy, iw, empty_h), 8.0, p.material(Material::Recessed));
+        ui.text_wrapped(
+            empty,
+            Rect::new(ix + 12.0, cy + 10.0, iw - 24.0, empty_h - 20.0),
+            11.5,
+            NORMAL,
+            p.text_secondary,
+            TextAlign::Leading,
+        );
+    } else {
+        let send_label = "发送文件…";
+        let send_icon = button_send_slot();
+        let send_w = button_width(ui, send_label, Some(send_icon));
+        let text_w = (iw - 24.0 - send_w - 12.0).max(80.0);
+        for (i, d) in model.drop.devices.iter().enumerate() {
+            let r = Rect::new(ix, cy, iw, row_h);
+            ui.glass(r, 8.0, p.material(Material::Recessed));
+            let alias = elide(ui, &d.alias, 12.5, SEMI, text_w);
+            ui.text_row(&alias, ix + 12.0, cy + 4.0, text_w, 18.0, 12.5, SEMI, p.text, TextAlign::Leading);
+            let line2 = if d.detail.is_empty() {
+                d.meta.clone()
+            } else {
+                format!("{} · {}", d.detail, d.meta)
+            };
+            let line2 = elide(ui, &line2, 10.5, NORMAL, text_w);
+            ui.text_row(&line2, ix + 12.0, cy + 22.0, text_w, 16.0, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
+            let btn_x = ix + iw - 12.0 - send_w;
+            let can_send = model.drop.running && model.drop.pin_prompt.is_none();
+            let (clicked, _) = draw_button(
+                ui,
+                item_id("drop_send", i),
+                btn_x,
+                cy + (row_h - BUTTON_H) * 0.5,
+                send_label,
+                ButtonStyle::Secondary,
+                Some(send_icon),
+                can_send,
+            );
+            if clicked {
+                state.push(SettingsCommand::DropPickAndSend {
+                    fingerprint: d.fingerprint.clone(),
+                });
+            }
+            cy += row_h + if i + 1 < n { row_gap } else { 0.0 };
+        }
+    }
+    y + h + GAP
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drop_pin_prompt_card(
+    ui: &mut Ui<'_, '_>,
+    state: &mut SettingsState,
+    p: &Palette,
+    prompt: &DropPinPromptView,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let ix = x + CARD_PAD;
+    let iw = w - CARD_PAD * 2.0;
+    let target = format!("{} · {}", prompt.device_alias, prompt.files_label);
+    let target_h = wrapped_height(ui, &target, iw, 11.5, NORMAL);
+    let err = prompt.error.trim();
+    let err_h = if err.is_empty() { 0.0 } else { wrapped_height(ui, err, iw, 11.0, NORMAL) };
+    let err_block = if err.is_empty() { 0.0 } else { err_h + 4.0 };
+    let send_w = button_width(ui, "重新发送", Some(IconSlot::ButtonSendText));
+    let cancel_w = button_width(ui, "取消", None);
+    let editor_w = (iw - send_w - cancel_w - 16.0).max(100.0);
+    let h = CARD_PAD + 20.0 + 6.0 + target_h + err_block + 8.0 + EDITOR_H + CARD_PAD;
+    card(ui, p, x, y, w, h);
+    let mut cy = y + CARD_PAD;
+    ui.text_row("对方需要 PIN", ix, cy, iw, 20.0, 13.0, SEMI, p.accent, TextAlign::Leading);
+    cy += 20.0 + 6.0;
+    ui.text_wrapped(&target, Rect::new(ix, cy, iw, target_h), 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
+    cy += target_h;
+    if !err.is_empty() {
+        ui.text_wrapped(err, Rect::new(ix, cy, iw, err_h), 11.0, NORMAL, p.danger, TextAlign::Leading);
+        cy += err_block;
+    }
+    text_edit_line(
+        ui,
+        drop_pin_prompt_id(),
+        &mut state.drop_pin_prompt,
+        ix,
+        cy,
+        editor_w,
+        "输入对方要求的 PIN",
+    );
+    let pin = state.drop_pin_prompt.text();
+    let has_pin = !pin.trim().is_empty();
+    let (send_clicked, bx) = draw_button(
+        ui,
+        action_id("drop_pin_send"),
+        ix + editor_w + 8.0,
+        cy,
+        "重新发送",
+        ButtonStyle::Primary,
+        Some(IconSlot::ButtonSendText),
+        has_pin,
+    );
+    if send_clicked {
+        state.push(SettingsCommand::DropSubmitSendPin { pin });
+    }
+    let (cancel_clicked, _) = draw_button(
+        ui,
+        action_id("drop_pin_cancel"),
+        bx + 8.0,
+        cy,
+        "取消",
+        ButtonStyle::Secondary,
+        None,
+        true,
+    );
+    if cancel_clicked {
+        state.push(SettingsCommand::DropCancelSendPin);
+    }
+    y + h + GAP
+}
+
+struct DropResultMetrics {
+    panel_h: f32,
+    text_h: f32,
+    badge_w: f32,
+    reveal_w: f32,
+    copy_w: f32,
+    preview_h: f32,
+}
+
+fn drop_result_metrics(ui: &Ui<'_, '_>, iw: f32, r: &DropResultView) -> DropResultMetrics {
+    let badge_text = if r.ok { "成功" } else { "失败" };
+    let badge_w = ui.measure(badge_text, 11.0, NORMAL) + 18.0;
+    let reveal_w = if r.can_reveal {
+        button_width(ui, "打开所在文件夹", Some(IconSlot::ButtonFolderText))
+    } else {
+        0.0
+    };
+    let copy_w = if r.text_preview.is_some() {
+        button_width(ui, "复制文字", Some(IconSlot::ButtonCopyText))
+    } else {
+        0.0
+    };
+    let buttons_w = reveal_w + copy_w + if reveal_w > 0.0 && copy_w > 0.0 { 8.0 } else { 0.0 };
+    let right_reserve = if buttons_w > 0.0 { buttons_w + 8.0 } else { 0.0 };
+    let text_w = (iw - 24.0 - badge_w - 8.0 - right_reserve).max(40.0);
+    let text_h = wrapped_height(ui, &r.text, text_w, 11.5, NORMAL);
+    let preview_h = r
+        .text_preview
+        .as_deref()
+        .map(|t| (wrapped_height(ui, t, (iw - 24.0).max(40.0), 11.0, NORMAL) + 16.0).clamp(36.0, 132.0))
+        .unwrap_or(0.0);
+    let row_h = text_h.max(BUTTON_H);
+    let panel_h = 12.0 + row_h + if preview_h > 0.0 { 8.0 + preview_h } else { 0.0 } + 12.0;
+    DropResultMetrics {
+        panel_h,
+        text_h,
+        badge_w,
+        reveal_w,
+        copy_w,
+        preview_h,
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn drop_transfers_card(
+    ui: &mut Ui<'_, '_>,
+    state: &mut SettingsState,
+    p: &Palette,
+    model: &SettingsModel,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let ix = x + CARD_PAD;
+    let iw = w - CARD_PAD * 2.0;
+    let n_out = model.drop.outgoing.len();
+    let n_inc = model.drop.incoming_progress.len();
+    let mut results: Vec<&DropResultView> = Vec::new();
+    if let Some(r) = &model.drop.last_outgoing {
+        results.push(r);
+    }
+    if let Some(r) = &model.drop.last_incoming {
+        results.push(r);
+    }
+    let out_h = if n_out > 0 {
+        22.0 + n_out as f32 * 46.0 + n_out.saturating_sub(1) as f32 * 6.0
+    } else {
+        0.0
+    };
+    let inc_h = if n_inc > 0 {
+        22.0 + n_inc as f32 * 46.0 + n_inc.saturating_sub(1) as f32 * 6.0
+    } else {
+        0.0
+    };
+    let res_h = if results.is_empty() {
+        0.0
+    } else {
+        results
+            .iter()
+            .map(|r| drop_result_metrics(ui, iw, r).panel_h)
+            .sum::<f32>()
+            + results.len().saturating_sub(1) as f32 * 6.0
+    };
+    let blocks = usize::from(n_out > 0) + usize::from(n_inc > 0) + usize::from(!results.is_empty());
+    let content_h = out_h + inc_h + res_h + blocks.saturating_sub(1) as f32 * 8.0;
+    let h = CARD_PAD + 28.0 + 6.0 + content_h + CARD_PAD;
+    card(ui, p, x, y, w, h);
+    let mut cy = y + CARD_PAD;
+    card_header(ui, p, IconSlot::SettingsNavDrop, "传输进度与结果", ix, cy);
+    cy += 28.0 + 6.0;
+    let mut first_block = true;
+    if n_out > 0 {
+        first_block = false;
+        ui.text_row("正在发送", ix, cy, iw, 18.0, 12.5, SEMI, p.accent, TextAlign::Leading);
+        cy += 22.0;
+        for (i, row) in model.drop.outgoing.iter().enumerate() {
+            ui.glass(Rect::new(ix, cy, iw, 46.0), 8.0, p.material(Material::Recessed));
+            let cancel_w = button_width(ui, "取消", None);
+            let tw = (iw - 24.0 - cancel_w - 8.0).max(60.0);
+            let title = elide(ui, &row.title, 12.5, SEMI, tw);
+            ui.text_row(&title, ix + 12.0, cy + 4.0, tw, 18.0, 12.5, SEMI, p.text, TextAlign::Leading);
+            let detail = elide(ui, &row.detail, 10.5, NORMAL, tw);
+            ui.text_row(&detail, ix + 12.0, cy + 21.0, tw, 16.0, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
+            ui.progress_bar(Rect::new(ix + 12.0, cy + 37.0, iw - 24.0, 5.0), row.fraction);
+            let (clicked, _) = draw_button(
+                ui,
+                item_id("drop_cancel", i),
+                ix + iw - 12.0 - cancel_w,
+                cy + (46.0 - BUTTON_H) * 0.5,
+                "取消",
+                ButtonStyle::Secondary,
+                None,
+                true,
+            );
+            if clicked {
+                state.push(SettingsCommand::DropCancelTransfer {
+                    session_id: row.session_id.clone(),
+                });
+            }
+            cy += 46.0 + if i + 1 < n_out { 6.0 } else { 0.0 };
+        }
+    }
+    if n_inc > 0 {
+        if !first_block {
+            cy += 8.0;
+        }
+        first_block = false;
+        ui.text_row("正在接收", ix, cy, iw, 18.0, 12.5, SEMI, p.accent, TextAlign::Leading);
+        cy += 22.0;
+        for (i, row) in model.drop.incoming_progress.iter().enumerate() {
+            ui.glass(Rect::new(ix, cy, iw, 46.0), 8.0, p.material(Material::Recessed));
+            let tw = (iw - 24.0).max(60.0);
+            let title = elide(ui, &row.title, 12.5, SEMI, tw);
+            ui.text_row(&title, ix + 12.0, cy + 4.0, tw, 18.0, 12.5, SEMI, p.text, TextAlign::Leading);
+            let detail = elide(ui, &row.detail, 10.5, NORMAL, tw);
+            ui.text_row(&detail, ix + 12.0, cy + 21.0, tw, 16.0, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
+            ui.progress_bar(Rect::new(ix + 12.0, cy + 37.0, iw - 24.0, 5.0), row.fraction);
+            cy += 46.0 + if i + 1 < n_inc { 6.0 } else { 0.0 };
+        }
+    }
+    if !results.is_empty() {
+        if !first_block {
+            cy += 8.0;
+        }
+        let total = results.len();
+        for (i, r) in results.iter().enumerate() {
+            let m = drop_result_metrics(ui, iw, r);
+            ui.glass(Rect::new(ix, cy, iw, m.panel_h), 10.0, p.material(Material::Recessed));
+            let row_h = m.text_h.max(BUTTON_H);
+            let badge_text = if r.ok { "成功" } else { "失败" };
+            let tone = if r.ok { BadgeTone::Success } else { BadgeTone::Danger };
+            ui.badge_at(ix + 12.0, cy + 12.0 + (row_h - 22.0) * 0.5, 22.0, badge_text, tone);
+            let tx = ix + 12.0 + m.badge_w + 8.0;
+            let buttons_w = m.reveal_w + m.copy_w + if m.reveal_w > 0.0 && m.copy_w > 0.0 { 8.0 } else { 0.0 };
+            let right_reserve = if buttons_w > 0.0 { buttons_w + 8.0 } else { 0.0 };
+            let tw = (iw - 24.0 - m.badge_w - 8.0 - right_reserve).max(40.0);
+            ui.text_wrapped(
+                &r.text,
+                Rect::new(tx, cy + 12.0 + (row_h - m.text_h) * 0.5, tw, m.text_h),
+                11.5,
+                NORMAL,
+                if r.ok { p.text_secondary } else { p.danger },
+                TextAlign::Leading,
+            );
+            let mut bx = ix + iw - 12.0;
+            if m.copy_w > 0.0 {
+                bx -= m.copy_w;
+                let (clicked, _) = draw_button(
+                    ui,
+                    item_id("drop_copy_incoming_text", i),
+                    bx,
+                    cy + 12.0 + (row_h - BUTTON_H) * 0.5,
+                    "复制文字",
+                    ButtonStyle::Secondary,
+                    Some(IconSlot::ButtonCopyText),
+                    true,
+                );
+                if clicked {
+                    state.push(SettingsCommand::DropCopyLastIncomingText);
+                }
+                if m.reveal_w > 0.0 {
+                    bx -= 8.0;
+                }
+            }
+            if m.reveal_w > 0.0 {
+                bx -= m.reveal_w;
+                let (clicked, _) = draw_button(
+                    ui,
+                    action_id("drop_reveal_incoming"),
+                    bx,
+                    cy + 12.0 + (row_h - BUTTON_H) * 0.5,
+                    "打开所在文件夹",
+                    ButtonStyle::Secondary,
+                    Some(IconSlot::ButtonFolderText),
+                    true,
+                );
+                if clicked {
+                    state.push(SettingsCommand::DropRevealLastIncoming);
+                }
+            }
+            if let Some(preview) = &r.text_preview {
+                let box_y = cy + 12.0 + row_h + 8.0;
+                ui.glass(Rect::new(ix + 12.0, box_y, iw - 24.0, m.preview_h), 8.0, p.material(Material::Window));
+                let viewport = Rect::new(ix + 22.0, box_y + 8.0, iw - 44.0, m.preview_h - 16.0);
+                let content_h = wrapped_height(ui, preview, viewport.w, 11.0, NORMAL).max(1.0);
+                ui.scroll_area(
+                    item_id("drop_result_text_scroll", i),
+                    viewport,
+                    content_h,
+                    |ui, rect| {
+                        ui.text_wrapped(
+                            preview,
+                            Rect::new(rect.x, rect.y, rect.w, content_h),
+                            11.0,
+                            NORMAL,
+                            p.text,
+                            TextAlign::Leading,
+                        );
+                    },
+                );
+            }
+            cy += m.panel_h + if i + 1 < total { 6.0 } else { 0.0 };
+        }
+    }
+    y + h + GAP
+}
+
+fn tab_drop(
+    ui: &mut Ui<'_, '_>,
+    state: &mut SettingsState,
+    p: &Palette,
+    model: &SettingsModel,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let mut y = drop_settings_card(ui, state, p, model, x, y, w);
+    if !model.drop.enabled {
+        return drop_disabled_card(ui, p, x, y, w);
+    }
+    if !model.drop.running {
+        return drop_unavailable_card(ui, p, model, x, y, w);
+    }
+    y = drop_devices_card(ui, state, p, model, x, y, w);
+    if let Some(prompt) = &model.drop.pin_prompt {
+        y = drop_pin_prompt_card(ui, state, p, prompt, x, y, w);
+    }
+    let has_transfers = !model.drop.outgoing.is_empty()
+        || !model.drop.incoming_progress.is_empty()
+        || model.drop.last_outgoing.is_some()
+        || model.drop.last_incoming.is_some();
+    if has_transfers {
+        y = drop_transfers_card(ui, state, p, model, x, y, w);
+    }
+    y
+}
+
 fn tab_awake(
     ui: &mut Ui<'_, '_>,
     state: &mut SettingsState,
@@ -3406,6 +4681,9 @@ where
     let mut last_theme = snap;
     let mut last_gen = bridge.model_generation();
     let mut was_foreground = false;
+    let mut modal_active = false;
+    let mut modal_size: Option<(f32, f32)> = None;
+    let mut normal_bounds: Option<(i32, i32, i32, i32)> = None;
     let mut on_ready = Some(on_ready);
     while host.pump_messages() && !bridge.is_shutdown() {
         let want = bridge.visible_requested();
@@ -3435,7 +4713,7 @@ where
                 std::thread::sleep(Duration::from_millis(60));
                 let _ = host.pump_messages();
                 if !host.is_foreground() {
-                    if bridge.modal_active() {
+                    if bridge.modal_active() || bridge.incoming_modal_active() {
                         was_foreground = true;
                     } else {
                         was_foreground = false;
@@ -3457,6 +4735,48 @@ where
         let gen = bridge.model_generation();
         if gen != last_gen {
             last_gen = gen;
+            host.request_repaint();
+        }
+        // 接收确认模态使用独立小窗：出现时记住设置窗口原位置/尺寸并切到紧凑对话框，
+        // 确认结束后恢复；避免大尺寸空设置窗在收文件时抢占屏幕。
+        let model = bridge.model();
+        let incoming_size = model.drop.incoming.as_ref().map(incoming_dialog_size);
+        let want_modal = incoming_size.is_some();
+        let want_modal_size = incoming_size.unwrap_or((640.0, 420.0));
+        if want_modal != modal_active {
+            if want_modal {
+                let current = host.bounds_px();
+                if current.2 > 0 && current.3 > 0 {
+                    normal_bounds = Some(current);
+                }
+                // 设置页有 MIN_WIDTH×MIN_HEIGHT 的 WM_GETMINMAXINFO 限制；不先解除，
+                // SetWindowPos 会被夹回 760×520，而画面只画到 640×289，
+                // 剩余窗口区域露出 DWM 背景形成大块灰黑背景。
+                host.set_min_size(0.0, 0.0);
+                let b = host.centered_bounds_px(want_modal_size.0, want_modal_size.1);
+                host.set_bounds_px(b.0, b.1, b.2, b.3);
+                host.set_min_size(want_modal_size.0, want_modal_size.1);
+                modal_size = Some(want_modal_size);
+            } else {
+                host.set_min_size(MIN_WIDTH, MIN_HEIGHT);
+                if let Some(b) = normal_bounds.take() {
+                    host.set_bounds_px(b.0, b.1, b.2, b.3);
+                }
+                modal_size = None;
+            }
+            modal_active = want_modal;
+            host.request_repaint();
+        } else if want_modal && modal_size != Some(want_modal_size) {
+            // 模态期间内容高度变化（长文本/文件数变化）：重新贴合高度并保持居中。
+            host.set_min_size(0.0, 0.0);
+            let b = host.centered_bounds_px(want_modal_size.0, want_modal_size.1);
+            host.set_bounds_px(b.0, b.1, b.2, b.3);
+            host.set_min_size(want_modal_size.0, want_modal_size.1);
+            modal_size = Some(want_modal_size);
+            host.request_repaint();
+        }
+        drop(model);
+        if shown && host.wants_repaint() {
             host.request_repaint();
         }
         if !bridge.is_shutdown() && bridge.model_generation() == last_gen {
@@ -3509,6 +4829,10 @@ mod tests {
         assert!(bridge.modal_active());
         bridge.set_modal(false);
         assert!(!bridge.modal_active());
+        bridge.set_incoming_modal(true);
+        assert!(bridge.incoming_modal_active());
+        bridge.set_incoming_modal(false);
+        assert!(!bridge.incoming_modal_active());
         bridge.request_hide();
         assert!(!bridge.visible_requested());
         bridge.shutdown();

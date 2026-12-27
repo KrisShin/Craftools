@@ -4,6 +4,7 @@
 
 mod app;
 mod calc;
+mod drop;
 mod hotkeys;
 mod launcher;
 mod launcher_window;

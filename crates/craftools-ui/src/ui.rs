@@ -513,10 +513,12 @@ impl<'a, 'b> Ui<'a, 'b> {
         let mut prev_transform = Matrix3x2::default();
         unsafe {
             rt.GetTransform(&mut prev_transform);
-            let t = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: -offset };
-            rt.SetTransform(&t);
+            // 裁剪矩形必须在滚动位移变换之前压栈：D2D 会按压栈时的当前变换换算裁剪区域，
+            // 若先设置 -offset 变换再压栈，可视裁剪区会随滚动偏移上移，滚动后内容下半部被整块裁掉。
             let clip = viewport.d2d();
             rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let t = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: -offset };
+            rt.SetTransform(&t);
         }
         let content_rect = Rect::new(viewport.x, viewport.y, viewport.w, content_height.max(viewport.h));
         let result = draw(self, content_rect);

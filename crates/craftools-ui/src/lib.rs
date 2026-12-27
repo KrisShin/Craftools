@@ -62,7 +62,9 @@ pub use palette::{Palette, ThemeMode};
 pub use theme_sync::{ThemeSnapshot, ThemeSync};
 pub use settings::{
     draw_settings_window, run_settings_window, AwakeModeOption, AwakeOptionView, AwakeView, BookmarkView,
-    DirTarget, DurationChoice, FilmstripView, HotkeyRowView, IndexView, NoteEditView, PackStatusView, PackView,
+    DirTarget, DropDeviceView, DropFileView, DropIncomingView, DropPinPromptView, DropProgressView,
+    DropResultView, DropStatusTone, DropView, DurationChoice, FilmstripView, HotkeyRowView, IndexView,
+    NoteEditView, PackStatusView, PackView,
     RuleView, SettingsBridge, SettingsCommand, SettingsModel, SettingsNoteView, SettingsState, SettingsStatus,
     SettingsTab, ThemeOption, TrayChoiceView, TrayMenuOptionView, UpdateView, VideoClipView, VideoEditorView,
     VideoPathTarget,

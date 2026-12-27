@@ -134,6 +134,8 @@ pub struct CraftoolsApp {
     pub(crate) hotkey_capture: Option<&'static str>,
     /// 系统亚克力背景是否可用；不可用时液态玻璃自动降级为毛玻璃兜底。
     pub(crate) glass_supported: bool,
+    /// 局域网互传运行态（LocalSend v2.2 兼容）。
+    pub(crate) drop: crate::drop::DropState,
 }
 
 /// 搜索面板内嵌笔记编辑器状态：与 `note_edit_id/text/desc` 类似，但不离开启动器页面。
@@ -255,6 +257,7 @@ impl CraftoolsApp {
             memory_cache: None,
             hotkey_capture: None,
             glass_supported,
+            drop: crate::drop::DropState::default(),
         };
         app.sync_settings_buffers();
         app.restore_awake();
@@ -264,6 +267,7 @@ impl CraftoolsApp {
         }
         app.sync_launcher_model();
         app.launcher_dirty = false;
+        app.init_drop_runtime();
         app.sync_settings_model();
         app.settings_dirty = false;
         app
@@ -717,6 +721,7 @@ impl CraftoolsApp {
             .map(|o| o.minutes)
             .collect();
         state.menu_items = self.config.tray_menu_items.clone();
+        state.drop_enabled = self.config.drop_enabled;
     }
 
     /// 从托盘二级菜单设置保持唤醒时长（`None`=关闭，`Some(0)`=永久）。
@@ -1481,6 +1486,13 @@ impl CraftoolsApp {
                 self.open_settings();
                 self.show_window();
             }
+            AppEvent::ToggleDrop => self.toggle_drop_enabled(),
+            AppEvent::DropStarted { generation, outcome } => {
+                self.handle_drop_started(generation, outcome);
+            }
+            AppEvent::DropEvent { generation, event } => {
+                self.handle_drop_event(generation, event);
+            }
             AppEvent::Screenshot => {
                 let em_action = self.emitter.clone();
                 let opts = CaptureOptions {
@@ -1588,6 +1600,7 @@ impl CraftoolsApp {
                     control.request_tray_cleanup_and_wait(Duration::from_millis(300));
                 }
                 self.awake.shutdown();
+                self.shutdown_drop_blocking();
                 craftools_core::log_info!("Craftools 退出");
                 // 各原生窗口线程与托盘已清理完毕，直接退出进程。
                 std::process::exit(0);
@@ -2174,6 +2187,7 @@ impl CraftoolsApp {
             engine.shutdown_fast();
         }
         self.awake.shutdown();
+        self.shutdown_drop_blocking();
     }
 }
 
