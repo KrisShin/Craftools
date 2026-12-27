@@ -6,7 +6,8 @@
 //! - 每张图携带进程内唯一自增 id，原生窗口按 id 缓存 D2D 位图；预览帧每帧换新 id，
 //!   缩略图在多次模型同步间复用同一 id，因此静态时不会重复上传纹理。
 //! - 视频帧不透明，位图以 `D2D1_ALPHA_MODE_IGNORE` 创建，避免抽帧器未填满 alpha 通道时
-//!   画面意外透明；缓存上限 96 项，超出按插入顺序淘汰最旧位图，防止连续播放累积显存。
+//!   画面意外透明；缓存同时按条目数（96）与总像素字节（24 MiB）双重上限按 LRU 淘汰。
+//!   预览窗口切换文件、隐藏窗口或离开视频编辑页时会主动清空缓存，避免历史大图长期占用内存。
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -22,6 +23,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use crate::ui::Rect;
 
 const CACHE_CAP: usize = 96;
+/// D2D 位图缓存总字节预算；单张 1024×1024 BGRA 约 4 MiB，24 MiB 可保留当前预览与常用缩略图。
+const DEFAULT_BYTE_BUDGET: usize = 24 * 1024 * 1024;
 
 /// 不可变的 BGRA 视频帧/缩略图快照。
 #[derive(Clone, Debug)]
@@ -85,13 +88,18 @@ impl ImageUv {
 /// 单线程 D2D 位图缓存（每个窗口线程/离屏绘制各自持有）。
 #[derive(Default)]
 pub struct ImageCache {
-    entries: HashMap<u64, ID2D1Bitmap>,
+    entries: HashMap<u64, (ID2D1Bitmap, usize)>,
     order: VecDeque<u64>,
+    bytes: usize,
+    byte_budget: usize,
 }
 
 impl ImageCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            byte_budget: DEFAULT_BYTE_BUDGET,
+            ..Self::default()
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -102,13 +110,23 @@ impl ImageCache {
         self.entries.is_empty()
     }
 
+    /// 当前缓存位图的像素字节总数（按宽×高×4 估算）。
+    pub fn byte_len(&self) -> usize {
+        self.bytes
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.bytes = 0;
     }
 
     fn bitmap_for(&mut self, rt: &ID2D1RenderTarget, image: &BgraImage) -> Option<ID2D1Bitmap> {
-        if let Some(b) = self.entries.get(&image.id) {
+        if let Some((b, _)) = self.entries.get(&image.id) {
+            if let Some(pos) = self.order.iter().position(|id| *id == image.id) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(image.id);
             return Some(b.clone());
         }
         let props = D2D1_BITMAP_PROPERTIES {
@@ -128,13 +146,26 @@ impl ImageCache {
             )
         }
         .ok()?;
-        if self.order.len() >= CACHE_CAP {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
+        let bytes = image.width as usize * image.height as usize * 4;
+        let budget = if self.byte_budget == 0 {
+            DEFAULT_BYTE_BUDGET
+        } else {
+            self.byte_budget
+        };
+        if bytes <= budget {
+            while !self.order.is_empty()
+                && (self.order.len() >= CACHE_CAP || self.bytes.saturating_add(bytes) > budget)
+            {
+                if let Some(old) = self.order.pop_front() {
+                    if let Some((_, old_bytes)) = self.entries.remove(&old) {
+                        self.bytes = self.bytes.saturating_sub(old_bytes);
+                    }
+                }
             }
+            self.order.push_back(image.id);
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.entries.insert(image.id, (bmp.clone(), bytes));
         }
-        self.order.push_back(image.id);
-        self.entries.insert(image.id, bmp.clone());
         Some(bmp)
     }
 
@@ -175,6 +206,7 @@ impl ImageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::Color;
 
     #[test]
     fn bgra_image_rejects_zero_size_or_short_buffers() {
@@ -182,6 +214,38 @@ mod tests {
         assert!(BgraImage::new(1, 2, 2, vec![0; 15]).is_none());
         let img = BgraImage::new(7, 2, 2, vec![0; 16]).expect("缓冲区充足时应创建成功");
         assert_eq!((img.id, img.width, img.height, img.byte_len()), (7, 2, 2, 16));
+    }
+
+    #[test]
+    fn image_cache_evicts_old_bitmaps_when_byte_budget_is_exceeded() {
+        let gfx = crate::gfx::GfxDevice::new().expect("创建离屏图形设备");
+        let mut cache = ImageCache::new();
+        cache.byte_budget = 256 * 1024;
+        let mut inserted = Vec::new();
+        for id in 1..=8u64 {
+            let data = vec![255u8; 32 * 32 * 4];
+            inserted.push(BgraImage::new(id, 32, 32, data).expect("创建图像"));
+        }
+        gfx.render_offscreen(16.0, 16.0, 1.0, Color::TRANSPARENT, |canvas| {
+            for img in &inserted {
+                assert!(cache.bitmap_for(canvas.rt, img).is_some());
+            }
+        })
+        .expect("离屏渲染");
+        // 每张约 4 KiB，预算 256 KiB 可容纳全部 8 张；再加压缩小额预算验证淘汰。
+        assert_eq!(cache.len(), 8);
+        cache.byte_budget = 12 * 1024;
+        let extra = BgraImage::new(9, 32, 32, vec![255u8; 32 * 32 * 4]).expect("创建图像");
+        gfx.render_offscreen(16.0, 16.0, 1.0, Color::TRANSPARENT, |canvas| {
+            assert!(cache.bitmap_for(canvas.rt, &extra).is_some());
+        })
+        .expect("离屏渲染");
+        assert!(cache.byte_len() <= 12 * 1024);
+        assert!(cache.len() <= 3);
+        assert!(!cache.entries.contains_key(&1));
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.byte_len(), 0);
     }
 
     #[test]

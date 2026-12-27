@@ -184,6 +184,11 @@ impl UiState {
         self.focus == Some(id)
     }
 
+    /// 释放绑定到当前图形设备的 DWrite 文本格式缓存（窗口隐藏时调用）。
+    pub(crate) fn clear_graphics_cache(&mut self) {
+        self.formats.borrow_mut().clear();
+    }
+
     pub(crate) fn active_matches(&self, id: WidgetId) -> bool {
         self.active == Some(id)
     }

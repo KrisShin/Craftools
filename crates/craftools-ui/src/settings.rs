@@ -692,6 +692,11 @@ impl Default for SettingsState {
 }
 
 impl SettingsState {
+    /// 释放视频预览/缩略图 D2D 位图缓存（离开视频编辑页或窗口隐藏时调用）。
+    pub(crate) fn release_graphics(&mut self) {
+        self.images.clear();
+    }
+
     pub fn new() -> Self {
         Self {
             tab: SettingsTab::default(),
@@ -1086,11 +1091,19 @@ pub fn draw_settings_window(
         state.applied_tab_nonce = model.tab_nonce;
         state.tab = model.tab;
     }
+    if state.tab != SettingsTab::VideoEditor && !state.images.is_empty() {
+        state.release_graphics();
+    }
     if state.applied_awake_input_nonce != model.awake_input_nonce {
         state.applied_awake_input_nonce = model.awake_input_nonce;
         state.awake_days.set_text("");
         state.awake_hours.set_text("");
         state.awake_mins.set_text("");
+    }
+    let pin_prompt_open = model.drop.pin_prompt.is_some();
+    if state.drop_pin_prompt_open != pin_prompt_open {
+        state.drop_pin_prompt_open = pin_prompt_open;
+        state.drop_pin_prompt.set_text("");
     }
     if !model.packs.is_empty()
         && (state.local_import_pack.is_empty()

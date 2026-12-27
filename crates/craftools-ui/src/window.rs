@@ -584,6 +584,11 @@ impl WindowHost {
             unsafe {
                 let _ = ShowWindow(inner.hwnd, SW_HIDE);
             }
+            // 隐藏常驻窗口不再持有 D3D/D2D/DComp 交换链与位图缓存：先通知界面释放缓存，
+            // 再丢弃设备；下次显示时由 ensure_surface 按需重建，避免长期使用后内存不回收。
+            inner.handler.on_hidden();
+            inner.surface = None;
+            inner.gfx = None;
         }
     }
 
@@ -1048,6 +1053,13 @@ mod tests {
         unsafe { inner_ref(host.inner) }
             .ensure_surface()
             .expect("首次显示前创建设备与呈现目标");
+        assert!(host.size_px().0 > 0 && host.size_px().1 > 0);
+        host.hide();
+        assert_eq!(host.size_px(), (0, 0), "隐藏后应释放呈现目标");
+        assert!(unsafe { inner_ref(host.inner) }.gfx.is_none(), "隐藏后应释放 D3D/D2D 设备");
+        unsafe { inner_ref(host.inner) }
+            .ensure_surface()
+            .expect("再次显示时重建图形设备");
         assert!(host.size_px().0 > 0 && host.size_px().1 > 0);
     }
 }

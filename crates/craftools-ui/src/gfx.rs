@@ -41,7 +41,26 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 
+use std::cell::Cell;
+
 use crate::color::Color;
+
+thread_local! {
+    /// 每个窗口线程只做一次 COM 初始化：隐藏后重建 GfxDevice 时不再重复递增公寓计数。
+    static COM_INITIALIZED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn ensure_com_initialized() {
+    COM_INITIALIZED.with(|initialized| {
+        if !initialized.get() {
+            // WIC 激活需要 COM；已是其他公寓模式（例如 WinRT MTA）时忽略 RPC_E_CHANGED_MODE。
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            initialized.set(true);
+        }
+    });
+}
 
 /// 绘制上下文：窗口与离屏目标共用；坐标单位为 DIP，`dpi` 为缩放系数（96 DPI = 1.0）。
 /// `rt` 同时提供绘制、裁剪栈与变换（滚动区域、文本编辑滚动用）。
@@ -78,10 +97,7 @@ pub struct GfxDevice {
 
 impl GfxDevice {
     pub fn new() -> Result<Self> {
-        unsafe {
-            // WIC 激活需要 COM；已是其他公寓模式（例如 WinRT MTA）时忽略 RPC_E_CHANGED_MODE。
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        ensure_com_initialized();
         let d3d = create_d3d11_device()?;
         let dxgi: IDXGIDevice = d3d.cast().context("ID3D11Device → IDXGIDevice 失败")?;
         let dxgi_factory: IDXGIFactory2 =

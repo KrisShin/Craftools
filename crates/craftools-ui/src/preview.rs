@@ -253,6 +253,8 @@ struct TextCache {
 pub struct PreviewState {
     pub close_requested: bool,
     images: ImageCache,
+    /// 当前图片位图 id；预览换文件时立即清空旧缓存，避免历史大图长期占用内存。
+    last_image: Option<u64>,
     markdown: Option<MarkdownCache>,
     text: Option<TextCache>,
 }
@@ -268,9 +270,23 @@ impl PreviewState {
         Self {
             close_requested: false,
             images: ImageCache::new(),
+            last_image: None,
             markdown: None,
             text: None,
         }
+    }
+
+    /// 清空所有绑定到图形设备的缓存（窗口隐藏或离开预览时调用）。
+    pub(crate) fn release_graphics(&mut self) {
+        self.images.clear();
+        self.last_image = None;
+        self.markdown = None;
+        self.text = None;
+    }
+
+    /// 当前图片位图缓存条目数（测试诊断用）。
+    pub fn image_cache_len(&self) -> usize {
+        self.images.len()
     }
 }
 
@@ -571,6 +587,20 @@ pub fn draw_preview_window(
         glass::draw_glass_rect(canvas.rt, 0.0, 0.0, width, height, win_radius, &palette.glass.window);
     }
     let p = palette;
+    let current_image = match &model.content {
+        PreviewContent::Image { image: Some(img), .. } => Some(img.id),
+        _ => None,
+    };
+    if current_image != state.last_image {
+        state.images.clear();
+        state.last_image = current_image;
+    }
+    if !matches!(&model.content, PreviewContent::Text { .. }) {
+        state.text = None;
+    }
+    if !matches!(&model.content, PreviewContent::Markdown { .. }) {
+        state.markdown = None;
+    }
     let mut ui = Ui::new(canvas, p, icons, input, ui_state);
     let mut command: Option<PreviewCommand> = None;
 
