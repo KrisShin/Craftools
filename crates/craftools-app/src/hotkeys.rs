@@ -44,12 +44,17 @@ use windows::Win32::UI::Shell::{
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, HMENU, LoadIconW, NONCLIENTMETRICSW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SystemParametersInfoW,
-    TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MENU_ITEM_FLAGS, MF_CHECKED, MF_OWNERDRAW,
-    MF_POPUP, MSG, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    TRACK_POPUP_MENU_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    AppendMenuW, CallNextHookEx, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EnumThreadWindows, GetClassNameW, GetClientRect,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HMENU, LoadIconW,
+    NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetMenuInfo, SetWindowLongPtrW, SetWindowsHookExW, SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, UnhookWindowsHookEx, IDI_APPLICATION, MENU_ITEM_FLAGS, MENUINFO, MF_CHECKED,
+    MF_OWNERDRAW, MF_POPUP, MIM_APPLYTOSUBMENUS, MIM_BACKGROUND, MSG, SPI_GETNONCLIENTMETRICS,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TRACK_POPUP_MENU_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WNDCLASSW, WNDPROC, GWLP_WNDPROC, HCBT_CREATEWND, HHOOK, WH_CBT, WM_ENTERMENULOOP,
+    WM_INITMENUPOPUP, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SIZE,
+    WM_WINDOWPOSCHANGED,
 };
 
 #[link(name = "user32")]
@@ -244,7 +249,7 @@ impl TrayAwakeState {
     #[allow(dead_code)]
     pub fn summary(&self) -> String {
         if !self.on {
-            return "关闭".to_string();
+            return "不启用".to_string();
         }
         awake_option_label(self.minutes)
     }
@@ -338,6 +343,310 @@ thread_local! {
     static TRAY_MENU_ITEMS: RefCell<Vec<Box<TrayMenuDrawItem>>> = const { RefCell::new(Vec::new()) };
     static TRAY_MENU_FONT: Cell<isize> = const { Cell::new(0) };
     static TRAY_MENU_DPI: Cell<u32> = const { Cell::new(96) };
+    /// 当前托盘菜单配色快照：每次弹出菜单时读取系统浅/深色与强调色。
+    static TRAY_MENU_LIGHT: Cell<bool> = const { Cell::new(true) };
+    static TRAY_MENU_ACCENT: Cell<Option<[u8; 3]>> = const { Cell::new(None) };
+    /// 当前托盘菜单背景色（COLORREF），用于覆盖系统经典菜单默认绘制的 1px 浅灰外框。
+    static TRAY_MENU_BG_COLOR: Cell<u32> = const { Cell::new(0) };
+    /// 已接管的 #32768 菜单弹窗及其原始窗口过程。
+    static TRAY_MENU_SUBCLASSES: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
+    /// 每个菜单弹窗最近一次设置的圆角区域尺寸 (hwnd, width, height)，避免重复创建。
+    static TRAY_MENU_REGION_SIZES: RefCell<Vec<(isize, i32, i32)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// 托盘自绘菜单配色（跟随系统浅色/深色应用主题）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrayMenuColors {
+    pub bg: [u8; 3],
+    pub fg: [u8; 3],
+    pub disabled: [u8; 3],
+    pub highlight_bg: [u8; 3],
+    pub highlight_fg: [u8; 3],
+    pub check: [u8; 3],
+}
+
+fn blend_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])]
+}
+
+/// 系统浅色时使用浅灰底深色字，系统深色时使用深灰底浅色字；勾选/高亮色结合系统强调色。
+pub(crate) fn tray_menu_colors(light: bool, accent: Option<[u8; 3]>) -> TrayMenuColors {
+    if light {
+        let accent = accent.unwrap_or([0, 120, 212]);
+        // 浅色强调色（如淡黄）上用深色文字，避免白字对比度不足。
+        let luma = 0.299 * accent[0] as f32 + 0.587 * accent[1] as f32 + 0.114 * accent[2] as f32;
+        TrayMenuColors {
+            bg: [243, 243, 243],
+            fg: [26, 26, 26],
+            disabled: [128, 128, 128],
+            highlight_bg: accent,
+            highlight_fg: if luma > 160.0 { [26, 26, 26] } else { [255, 255, 255] },
+            check: accent,
+        }
+    } else {
+        let accent = accent.unwrap_or([96, 205, 255]);
+        TrayMenuColors {
+            bg: [43, 43, 43],
+            fg: [255, 255, 255],
+            disabled: [150, 150, 150],
+            highlight_bg: [61, 61, 61],
+            highlight_fg: [255, 255, 255],
+            check: blend_rgb(accent, [255, 255, 255], 0.25),
+        }
+    }
+}
+
+fn colorref_rgb(rgb: [u8; 3]) -> COLORREF {
+    COLORREF(rgb[0] as u32 | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16))
+}
+
+/// 在 uxtheme 可用时启用 AllowDark 模式并刷新菜单主题，让系统绘制的菜单外框/二级菜单
+/// 也跟随系统的浅色/深色应用模式（Win10 1903+ 的未文档化序号 135/136，失败时静默忽略）。
+fn sync_tray_menu_theme(light: bool) {
+    use std::sync::OnceLock;
+    type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemesFn = unsafe extern "system" fn();
+    static APIS: OnceLock<Option<(SetPreferredAppModeFn, FlushMenuThemesFn)>> = OnceLock::new();
+    let api = APIS.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(w!("uxtheme.dll")).ok()?;
+        let set = GetProcAddress(module, PCSTR(135 as *const u8))?;
+        let flush = GetProcAddress(module, PCSTR(136 as *const u8))?;
+        Some((
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppModeFn>(set),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, FlushMenuThemesFn>(flush),
+        ))
+    });
+    if let Some((set_mode, flush)) = api {
+        static INIT: AtomicBool = AtomicBool::new(false);
+        if !INIT.swap(true, Ordering::SeqCst) {
+            // 1 = AllowDark：允许系统按浅色/深色应用模式绘制菜单框体。
+            unsafe {
+                let _ = set_mode(1);
+            }
+        }
+        static LAST_LIGHT: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+        let cur = if light { 1 } else { 0 };
+        if LAST_LIGHT.swap(cur, Ordering::SeqCst) != cur {
+            unsafe {
+                flush();
+            }
+        }
+    }
+}
+
+/// Windows 11 的 #32768 弹出菜单外框由 DWM / 系统描绘；写入深色模式与边框色，
+/// 让主菜单与二级菜单的窗口外框跟随浅色/深色主题。
+unsafe fn apply_tray_menu_frame_theme(menu_hwnd: HWND, light: bool) {
+    let dark: i32 = if light { 0 } else { 1 };
+    let _ = DwmSetWindowAttribute(
+        menu_hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark as *const i32 as *const core::ffi::c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let border = colorref_rgb(if light { [204, 204, 204] } else { [70, 70, 70] });
+    let _ = DwmSetWindowAttribute(
+        menu_hwnd,
+        DWMWA_BORDER_COLOR,
+        &border as *const COLORREF as *const core::ffi::c_void,
+        std::mem::size_of::<COLORREF>() as u32,
+    );
+}
+
+/// 经典 `#32768` 菜单弹窗不会接受 DWM 圆角属性（实测仍为直角），因此用窗口区域
+/// 强制裁剪出圆角；尺寸变化时重新设置。区域由系统在 SetWindowRgn 成功后接管，
+/// 失败时自行删除避免泄漏。
+unsafe fn apply_tray_menu_rounded_region(hwnd: HWND) {
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc).is_err() {
+        return;
+    }
+    let width = rc.right - rc.left;
+    let height = rc.bottom - rc.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    let same_size = TRAY_MENU_REGION_SIZES.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|&(h, w, ht)| h == raw && w == width && ht == height)
+    });
+    if same_size {
+        return;
+    }
+    // 先记录尺寸，防止 SetWindowRgn 触发重绘时重入再次创建区域。
+    TRAY_MENU_REGION_SIZES.with(|cell| {
+        let mut entries = cell.borrow_mut();
+        entries.retain(|&(h, _, _)| h != raw);
+        entries.push((raw, width, height));
+    });
+    let dpi = TRAY_MENU_DPI.get().max(96);
+    let radius = scale_dip(8.0, dpi).max(6);
+    let diameter = radius * 2;
+    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+    if region.0.is_null() {
+        TRAY_MENU_REGION_SIZES.with(|cell| cell.borrow_mut().retain(|&(h, _, _)| h != raw));
+        return;
+    }
+    if SetWindowRgn(hwnd, region, true) == 0 {
+        let _ = DeleteObject(HGDIOBJ(region.0));
+        TRAY_MENU_REGION_SIZES.with(|cell| cell.borrow_mut().retain(|&(h, _, _)| h != raw));
+    }
+}
+
+/// 把菜单边沿 1px 系统经典边框重绘为菜单背景色。Windows 11 上经典 `#32768` 菜单
+/// 仍会用 `COLOR_3DSHADOW`（RGB 160,160,160）画一圈浅灰外框，AllowDark 与 DWM 属性
+/// 都覆盖不到它；自绘菜单项时这圈亮边会像白边一样明显。
+unsafe fn paint_menu_frame_on_dc(hwnd: HWND, hdc: HDC, window_coords: bool) {
+    let bg = TRAY_MENU_BG_COLOR.get();
+    if hdc.0.is_null() || bg == 0 {
+        return;
+    }
+    let mut rc = RECT::default();
+    let ok = if window_coords {
+        GetWindowRect(hwnd, &mut rc).is_ok()
+    } else {
+        GetClientRect(hwnd, &mut rc).is_ok()
+    };
+    if !ok {
+        return;
+    }
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: rc.right - rc.left,
+        bottom: rc.bottom - rc.top,
+    };
+    let brush = CreateSolidBrush(COLORREF(bg));
+    if brush.0.is_null() {
+        return;
+    }
+    let _ = FrameRect(hdc, &rect, brush);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+}
+
+unsafe fn overpaint_tray_menu_frame(hwnd: HWND) {
+    let dc = GetDC(hwnd);
+    if !dc.0.is_null() {
+        paint_menu_frame_on_dc(hwnd, dc, false);
+        let _ = ReleaseDC(hwnd, dc);
+    }
+    let wdc = GetWindowDC(hwnd);
+    if !wdc.0.is_null() {
+        paint_menu_frame_on_dc(hwnd, wdc, true);
+        let _ = ReleaseDC(hwnd, wdc);
+    }
+}
+
+unsafe extern "system" fn tray_menu_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let original = TRAY_MENU_SUBCLASSES.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(h, _)| *h == hwnd.0 as isize)
+            .map(|(_, p)| *p)
+            .unwrap_or(0)
+    });
+    let original_proc = std::mem::transmute::<isize, WNDPROC>(original);
+    let result = if original_proc.is_some() {
+        CallWindowProcW(original_proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    };
+    match msg {
+        WM_SIZE | WM_WINDOWPOSCHANGED => apply_tray_menu_rounded_region(hwnd),
+        WM_NCPAINT | WM_PAINT => {
+            apply_tray_menu_rounded_region(hwnd);
+            overpaint_tray_menu_frame(hwnd);
+        }
+        WM_PRINT | WM_PRINTCLIENT => {
+            if wparam.0 != 0 {
+                paint_menu_frame_on_dc(
+                    hwnd,
+                    HDC(wparam.0 as *mut core::ffi::c_void),
+                    true,
+                );
+            }
+        }
+        WM_NCDESTROY => {
+            TRAY_MENU_SUBCLASSES.with(|cell| {
+                cell.borrow_mut()
+                    .retain(|(h, _)| *h != hwnd.0 as isize);
+            });
+            TRAY_MENU_REGION_SIZES.with(|cell| {
+                cell.borrow_mut()
+                    .retain(|&(h, _, _)| h != hwnd.0 as isize);
+            });
+        }
+        _ => {}
+    }
+    result
+}
+
+unsafe fn subclass_tray_menu_window(window: HWND) {
+    let raw = window.0 as isize;
+    let our_proc = tray_menu_window_proc as *const () as isize;
+    let original = GetWindowLongPtrW(window, GWLP_WNDPROC);
+    if original == 0 || original == our_proc {
+        return;
+    }
+    // 用 SetWindowLongPtrW 接管原过程；若系统在创建后重写了 WndProc，
+    // 下次消息触发时会重新接管并把当时的 WndProc 记为原始过程。
+    TRAY_MENU_SUBCLASSES.with(|cell| {
+        cell.borrow_mut()
+            .retain(|(h, _)| *h != raw);
+    });
+    SetWindowLongPtrW(window, GWLP_WNDPROC, our_proc);
+    TRAY_MENU_SUBCLASSES.with(|cell| {
+        cell.borrow_mut().push((raw, original));
+    });
+    apply_tray_menu_rounded_region(window);
+}
+
+fn is_menu_window_class(class: &[u16]) -> bool {
+    const MENU_CLASS: [u16; 6] = [
+        b'#' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'7' as u16,
+        b'6' as u16,
+        b'8' as u16,
+    ];
+    class.len() == MENU_CLASS.len() && class == MENU_CLASS
+}
+
+unsafe extern "system" fn tray_menu_cbt_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HCBT_CREATEWND as i32 && wparam.0 != 0 {
+        let window = HWND(wparam.0 as *mut core::ffi::c_void);
+        let mut class = [0u16; 16];
+        let len = GetClassNameW(window, &mut class).max(0) as usize;
+        if len <= class.len() && is_menu_window_class(&class[..len]) {
+            apply_tray_menu_frame_theme(window, TRAY_MENU_LIGHT.get());
+            subclass_tray_menu_window(window);
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+unsafe extern "system" fn theme_tray_menu_window(window: HWND, lparam: LPARAM) -> BOOL {
+    let mut class = [0u16; 16];
+    let len = GetClassNameW(window, &mut class).max(0) as usize;
+    if len <= class.len() && is_menu_window_class(&class[..len]) {
+        apply_tray_menu_frame_theme(window, lparam.0 != 0);
+        subclass_tray_menu_window(window);
+    }
+    BOOL(1)
 }
 
 /// 处理托盘气泡回调事件：用户点击气泡时取出待定位的文件路径（只消费一次）；
@@ -981,14 +1290,15 @@ unsafe fn draw_tray_menu_item(ds: &DRAWITEMSTRUCT) {
     let dpi = TRAY_MENU_DPI.get().max(96);
     let selected = (ds.itemState.0 & ODS_SELECTED.0) != 0;
     let disabled = (ds.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0)) != 0;
-    let bg = COLORREF(GetSysColor(if selected { COLOR_HIGHLIGHT } else { COLOR_MENU }));
-    let fg = if disabled {
-        COLORREF(GetSysColor(COLOR_GRAYTEXT))
+    let colors = tray_menu_colors(TRAY_MENU_LIGHT.get(), TRAY_MENU_ACCENT.get());
+    let bg = colorref_rgb(if selected { colors.highlight_bg } else { colors.bg });
+    let fg = colorref_rgb(if disabled {
+        colors.disabled
     } else if selected {
-        COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT))
+        colors.highlight_fg
     } else {
-        COLORREF(GetSysColor(COLOR_MENUTEXT))
-    };
+        colors.fg
+    });
     let hdc = ds.hDC;
     let brush = CreateSolidBrush(bg);
     if !brush.0.is_null() {
@@ -1010,7 +1320,7 @@ unsafe fn draw_tray_menu_item(ds: &DRAWITEMSTRUCT) {
         let check_color = if selected {
             fg
         } else {
-            COLORREF(GetSysColor(COLOR_HIGHLIGHT))
+            colorref_rgb(colors.check)
         };
         let cx = ds.rcItem.left + scale_dip(11.0, dpi);
         draw_tray_menu_stroke(
@@ -1056,19 +1366,7 @@ unsafe fn draw_tray_menu_item(ds: &DRAWITEMSTRUCT) {
             DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
         );
     }
-    if item.submenu {
-        let ax = ds.rcItem.right - scale_dip(12.0, dpi);
-        draw_tray_menu_stroke(
-            hdc,
-            fg,
-            scale_dip(1.4, dpi).max(1),
-            &[
-                (ax - scale_dip(2.0, dpi), mid_y - scale_dip(4.0, dpi)),
-                (ax + scale_dip(2.0, dpi), mid_y),
-                (ax - scale_dip(2.0, dpi), mid_y + scale_dip(4.0, dpi)),
-            ],
-        );
-    }
+    // 带 MF_POPUP 的自绘子菜单项由系统自动绘制右侧三角箭头，这里不再重复自绘箭头。
 
     if !font.0.is_null() {
         SelectObject(hdc, old_font);
@@ -1079,6 +1377,9 @@ unsafe fn draw_tray_menu_item(ds: &DRAWITEMSTRUCT) {
 
 unsafe fn cleanup_tray_menu_resources() {
     TRAY_MENU_ITEMS.with(|cell| cell.borrow_mut().clear());
+    TRAY_MENU_SUBCLASSES.with(|cell| cell.borrow_mut().clear());
+    TRAY_MENU_REGION_SIZES.with(|cell| cell.borrow_mut().clear());
+    TRAY_MENU_BG_COLOR.set(0);
     let raw_font = TRAY_MENU_FONT.replace(0);
     if raw_font != 0 {
         let _ = DeleteObject(HGDIOBJ(raw_font as *mut core::ffi::c_void));
@@ -1105,6 +1406,24 @@ fn show_tray_menu(hwnd: HWND) {
         });
         let dpi = crate::winutil::dpi_for_window(hwnd).max(96);
         TRAY_MENU_DPI.set(dpi);
+        let light = craftools_core::system_theme::system_uses_light_theme();
+        TRAY_MENU_LIGHT.set(light);
+        let accent = craftools_core::system_theme::read_system_accent_rgb();
+        TRAY_MENU_ACCENT.set(accent);
+        sync_tray_menu_theme(light);
+        let colors = tray_menu_colors(light, accent);
+        TRAY_MENU_BG_COLOR.set(colorref_rgb(colors.bg).0);
+        // 用菜单背景刷填满自绘项之外的项目外框，避免系统浅色菜单底色从 1px 缝隙透出。
+        let menu_brush = CreateSolidBrush(colorref_rgb(colors.bg));
+        if !menu_brush.0.is_null() {
+            let info = MENUINFO {
+                cbSize: std::mem::size_of::<MENUINFO>() as u32,
+                fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS,
+                hbrBack: menu_brush,
+                ..Default::default()
+            };
+            let _ = SetMenuInfo(menu, &info);
+        }
         TRAY_MENU_ITEMS.with(|cell| cell.borrow_mut().clear());
         let font = make_tray_menu_font(dpi);
         TRAY_MENU_FONT.set(if font.0.is_null() { 0 } else { font.0 as isize });
@@ -1147,6 +1466,15 @@ fn show_tray_menu(hwnd: HWND) {
         let awake_menu = CreatePopupMenu();
         let mut awake_choices: Vec<(usize, Option<u32>)> = vec![(MENU_AWAKE_OFF, None)];
         if let Ok(sub) = awake_menu {
+            if !menu_brush.0.is_null() {
+                let info = MENUINFO {
+                    cbSize: std::mem::size_of::<MENUINFO>() as u32,
+                    fMask: MIM_BACKGROUND,
+                    hbrBack: menu_brush,
+                    ..Default::default()
+                };
+                let _ = SetMenuInfo(sub, &info);
+            }
             for minutes in tray_awake_duration_items(&state.options) {
                 let id = MENU_AWAKE_OPTION_BASE + awake_choices.len();
                 awake_choices.push((id, Some(minutes)));
@@ -1155,7 +1483,7 @@ fn show_tray_menu(hwnd: HWND) {
             for &(id, minutes) in &awake_choices {
                 let checked = tray_awake_item_checked(&state, minutes);
                 let label = if id == MENU_AWAKE_OFF {
-                    "关闭".to_string()
+                    "不启用".to_string()
                 } else if id == MENU_AWAKE_ALWAYS {
                     "永久".to_string()
                 } else {
@@ -1175,11 +1503,26 @@ fn show_tray_menu(hwnd: HWND) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let flags = TRACK_POPUP_MENU_FLAGS(TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY);
+        // 线程级 CBT 钩子同步捕获主菜单与后续二级菜单的 #32768 窗口创建，
+        // 避免首次显示前系统已经按经典浅灰边框完成绘制。
+        let menu_hook = SetWindowsHookExW(
+            WH_CBT,
+            Some(tray_menu_cbt_hook),
+            HINSTANCE::default(),
+            GetCurrentThreadId(),
+        )
+        .ok();
         let cmd = TrackPopupMenu(menu, flags, pt.x, pt.y, 0, hwnd, None);
+        if let Some(hook) = menu_hook {
+            let _ = UnhookWindowsHookEx(hook);
+        }
         if let Ok(sub) = awake_menu {
             let _ = DestroyMenu(sub);
         }
         let _ = DestroyMenu(menu);
+        if !menu_brush.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(menu_brush.0));
+        }
         cleanup_tray_menu_resources();
         let id = cmd.0 as usize;
         let ev = if let Some(&(_, minutes)) =
@@ -1257,6 +1600,14 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_ENTERMENULOOP | WM_INITMENUPOPUP => {
+            let _ = EnumThreadWindows(
+                GetCurrentThreadId(),
+                Some(theme_tray_menu_window),
+                LPARAM(if TRAY_MENU_LIGHT.get() { 1 } else { 0 }),
+            );
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_TRAY_CLEANUP => {
             PostQuitMessage(0);
             LRESULT(0)
@@ -1321,9 +1672,40 @@ mod tests {
     }
 
     #[test]
+    fn tray_menu_colors_follow_system_theme_and_accent() {
+        let light = tray_menu_colors(true, Some([12, 34, 56]));
+        assert_eq!(light.bg, [243, 243, 243]);
+        assert_eq!(light.fg, [26, 26, 26]);
+        assert_eq!(light.highlight_bg, [12, 34, 56]);
+        assert_eq!(light.highlight_fg, [255, 255, 255]);
+        assert_eq!(light.check, [12, 34, 56]);
+        // 亮色强调色上改用深色文字保证可读性。
+        let pale = tray_menu_colors(true, Some([250, 230, 120]));
+        assert_eq!(pale.highlight_fg, [26, 26, 26]);
+
+        let dark = tray_menu_colors(false, Some([12, 34, 56]));
+        assert_eq!(dark.bg, [43, 43, 43]);
+        assert_eq!(dark.fg, [255, 255, 255]);
+        assert_eq!(dark.highlight_bg, [61, 61, 61]);
+        assert_eq!(dark.highlight_fg, [255, 255, 255]);
+        assert_eq!(dark.check, blend_rgb([12, 34, 56], [255, 255, 255], 0.25));
+
+        // 读不到系统强调色时回退各自的默认强调色，且浅/深色底色明显不同。
+        let light_default = tray_menu_colors(true, None);
+        let dark_default = tray_menu_colors(false, None);
+        assert_eq!(light_default.highlight_bg, [0, 120, 212]);
+        assert_eq!(
+            dark_default.check,
+            blend_rgb([96, 205, 255], [255, 255, 255], 0.25)
+        );
+        assert_ne!(light_default.bg, dark_default.bg);
+        assert_ne!(light_default.fg, dark_default.fg);
+    }
+
+    #[test]
     fn awake_state_summary() {
         let mut s = TrayAwakeState::default();
-        assert_eq!(s.summary(), "关闭");
+        assert_eq!(s.summary(), "不启用");
         s.on = true;
         s.mode_label = "保持系统与屏幕唤醒".into();
         s.minutes = Some(30);
