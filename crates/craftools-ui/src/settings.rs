@@ -4233,10 +4233,6 @@ fn section_header(
     }
 }
 
-fn hotkey_scroll_id() -> WidgetId {
-    WidgetId::new("settings_hotkey_scroll")
-}
-
 fn small_btn(ui: &mut Ui<'_, '_>, id: WidgetId, x: f32, y: f32, label: &str, style: ButtonStyle) -> bool {
     let w = ui.measure(label, 11.5, NORMAL) + 18.0;
     ui.button(id, Rect::new(x, y, w.max(42.0), 26.0), label, style, None, true).clicked
@@ -4265,7 +4261,7 @@ fn tab_shortcuts(
     let h3 = 20.0 + 4.0 + wrapped_height(ui, d_keys, iw, 11.5, NORMAL);
     let opt_rows = model.tray_menu_options.len() as f32 * 28.0;
     let hot_rows = model.hotkeys.len() as f32 * 30.0;
-    let hot_view_h = hot_rows.clamp(1.0, 300.0);
+    let hot_view_h = hot_rows.max(1.0);
     let built = [
         ("Enter", "打开选中项 / 执行内置命令"),
         ("Ctrl + Enter", "打开所在文件夹并选中"),
@@ -4321,75 +4317,72 @@ fn tab_shortcuts(
         cy += 28.0;
     }
     cy += 16.0;
-    cy += section_header(ui, p, IconSlot::SettingsNavShortcuts, "全局快捷键（全部功能可自定义）", d_keys, ix, cy, iw);
+    cy += section_header(ui, p, IconSlot::SettingsNavShortcuts, "全局快捷键（可自定义）", d_keys, ix, cy, iw);
     cy += 8.0;
     let mut clear_action: Option<String> = None;
     let mut reset_action: Option<String> = None;
-    let viewport = Rect::new(ix, cy, iw, hot_view_h);
-    ui.scroll_area(hotkey_scroll_id(), viewport, hot_rows.max(1.0), |ui, vp| {
-        for (i, row) in model.hotkeys.iter().enumerate() {
-            let ry = vp.y + i as f32 * 30.0;
-            let chip = Rect::new(vp.x, ry + 2.0, 148.0, 26.0);
-            let spec = if row.recording {
-                let mut s = p.glass.control_active.clone();
-                s.rim_a = Color::premul(p.accent.r, p.accent.g, p.accent.b, 220);
-                s.inner_glow = Color::premul(p.accent.r, p.accent.g, p.accent.b, 42);
-                s
-            } else {
-                p.glass.recessed.clone()
-            };
-            ui.glass(chip, 7.0, &spec);
-            let key_text = if row.recording {
-                "请按下快捷键…".to_string()
-            } else if row.binding.is_empty() {
-                "未设置".to_string()
-            } else {
-                row.binding.clone()
-            };
-            let kc = if row.recording {
-                p.accent
-            } else if row.binding.is_empty() {
-                p.text_muted
-            } else {
-                p.text
-            };
-            ui.text_row(&key_text, chip.x + 10.0, chip.y, chip.w - 16.0, chip.h, 11.5, NORMAL, kc, TextAlign::Leading);
-            let mut bx = vp.x + vp.w;
-            let btn_y = ry + 2.0;
-            if row.recording {
-                let lw = small_btn_w(ui, "取消");
-                bx -= lw;
-                if small_btn(ui, item_id("hk_cancel", i), bx, btn_y, "取消", ButtonStyle::Ghost) {
-                    state.push(SettingsCommand::HotkeyCancelRecord);
-                }
-            } else {
-                let lw = small_btn_w(ui, "录制");
-                bx -= lw;
-                if small_btn(ui, item_id("hk_record", i), bx, btn_y, "录制", ButtonStyle::Secondary) {
-                    state.push(SettingsCommand::HotkeyStartRecord(row.action.clone()));
+    for (i, row) in model.hotkeys.iter().enumerate() {
+        let ry = cy + i as f32 * 30.0;
+        let chip = Rect::new(ix, ry + 2.0, 148.0, 26.0);
+        let spec = if row.recording {
+            let mut s = p.glass.control_active.clone();
+            s.rim_a = Color::premul(p.accent.r, p.accent.g, p.accent.b, 220);
+            s.inner_glow = Color::premul(p.accent.r, p.accent.g, p.accent.b, 42);
+            s
+        } else {
+            p.glass.recessed.clone()
+        };
+        ui.glass(chip, 7.0, &spec);
+        let key_text = if row.recording {
+            "请按下快捷键…".to_string()
+        } else if row.binding.is_empty() {
+            "未设置".to_string()
+        } else {
+            row.binding.clone()
+        };
+        let kc = if row.recording {
+            p.accent
+        } else if row.binding.is_empty() {
+            p.text_muted
+        } else {
+            p.text
+        };
+        ui.text_row(&key_text, chip.x + 10.0, chip.y, chip.w - 16.0, chip.h, 11.5, NORMAL, kc, TextAlign::Leading);
+        let mut bx = ix + iw;
+        let btn_y = ry + 2.0;
+        if row.recording {
+            let lw = small_btn_w(ui, "取消");
+            bx -= lw;
+            if small_btn(ui, item_id("hk_cancel", i), bx, btn_y, "取消", ButtonStyle::Ghost) {
+                state.push(SettingsCommand::HotkeyCancelRecord);
+            }
+        } else {
+            let lw = small_btn_w(ui, "录制");
+            bx -= lw;
+            if small_btn(ui, item_id("hk_record", i), bx, btn_y, "录制", ButtonStyle::Secondary) {
+                state.push(SettingsCommand::HotkeyStartRecord(row.action.clone()));
+            }
+            bx -= 4.0;
+            if !row.binding.is_empty() {
+                let cw = small_btn_w(ui, "清除");
+                bx -= cw;
+                if small_btn(ui, item_id("hk_clear", i), bx, btn_y, "清除", ButtonStyle::Ghost) {
+                    clear_action = Some(row.action.clone());
                 }
                 bx -= 4.0;
-                if !row.binding.is_empty() {
-                    let cw = small_btn_w(ui, "清除");
-                    bx -= cw;
-                    if small_btn(ui, item_id("hk_clear", i), bx, btn_y, "清除", ButtonStyle::Ghost) {
-                        clear_action = Some(row.action.clone());
-                    }
-                    bx -= 4.0;
-                }
-                let rw = small_btn_w(ui, "恢复默认");
-                bx -= rw;
-                if small_btn(ui, item_id("hk_reset", i), bx, btn_y, "恢复默认", ButtonStyle::Ghost) {
-                    reset_action = Some(row.action.clone());
-                }
-                bx -= 8.0;
             }
-            let desc_x = chip.right() + 12.0;
-            let desc_w = (bx - 8.0 - desc_x).max(30.0);
-            let d = elide(ui, &row.label, 12.0, NORMAL, desc_w);
-            ui.text_row(&d, desc_x, ry, desc_w, 30.0, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
+            let rw = small_btn_w(ui, "恢复默认");
+            bx -= rw;
+            if small_btn(ui, item_id("hk_reset", i), bx, btn_y, "恢复默认", ButtonStyle::Ghost) {
+                reset_action = Some(row.action.clone());
+            }
+            bx -= 8.0;
         }
-    });
+        let desc_x = chip.right() + 12.0;
+        let desc_w = (bx - 8.0 - desc_x).max(30.0);
+        let d = elide(ui, &row.label, 12.0, NORMAL, desc_w);
+        ui.text_row(&d, desc_x, ry, desc_w, 30.0, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
+    }
     if let Some(action) = clear_action {
         state.push(SettingsCommand::HotkeyClear(action));
     }
