@@ -40,7 +40,7 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, COMPOSITIONFORM,
     CFS_POINT, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW, IME_COMPOSITION_STRING,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_F4, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GetSystemMetrics,
@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_GETDLGCODE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUIT,
-    WM_MOUSEACTIVATE, WM_SETFOCUS,
+    WM_MOUSEACTIVATE, WM_SETFOCUS, WM_SYSKEYDOWN,
     WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
@@ -957,8 +957,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }
-            WM_KEYDOWN => {
-                inner.input.push(InputEvent::KeyDown { vk: wp.0 as u32, modifiers: current_modifiers() });
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = wp.0 as u32;
+                // 按住 Alt 的任何按键（如 Alt+F1 录制快捷键）由系统投递 WM_SYSKEYDOWN 而非
+                // WM_KEYDOWN；除 Alt+F4 保留关闭窗口语义外，与普通按键一样作为 KeyDown 消费。
+                if msg == WM_SYSKEYDOWN && vk == VK_F4.0 as u32 && current_modifiers().alt {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                inner.input.push(InputEvent::KeyDown { vk, modifiers: current_modifiers() });
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }

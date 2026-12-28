@@ -1214,4 +1214,12 @@ mod tests {
         assert_eq!(mods, Some(craftools_core::hotkeys::MOD_CONTROL | craftools_core::hotkeys::MOD_ALT));
         assert!(hotkey_from_vk(false, false, false, 0x1B).is_none(), "Esc 不可绑定");
     }
+
+    #[test]
+    fn alt_function_key_is_recorded_as_alt_combo_binding() {
+        // Alt+F1 的按键经 WM_SYSKEYDOWN 进入录制，应规范化为 Alt+F1 并可被热键解析。
+        let binding = hotkey_from_vk(false, true, false, 0x70).expect("Alt+F1 可映射");
+        assert_eq!(binding, "Alt+F1");
+        assert_eq!(craftools_core::hotkeys::HotkeyConfig::normalize(&binding).as_deref(), Some("Alt+F1"));
+    }
 }

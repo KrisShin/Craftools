@@ -319,7 +319,8 @@ impl WindowHandler for PreviewHandler {
         if input.events.iter().any(|ev| {
             matches!(
                 ev,
-                InputEvent::KeyDown { vk, .. } if *vk == VK_ESCAPE || *vk == VK_TAB || *vk == VK_SPACE
+                InputEvent::KeyDown { vk, modifiers }
+                    if (*vk == VK_ESCAPE || *vk == VK_TAB || *vk == VK_SPACE) && !modifiers.alt
             )
         }) {
             self.state.close_requested = true;
