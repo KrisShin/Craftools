@@ -21,7 +21,7 @@
 ```
 
 - 六个功能 crate（`craftools-index` / `craftools-capture` / `craftools-record` / `craftools-packs` / `craftools-drop` / `craftools-icons`）相互独立、可单独 `cargo test -p <crate>`；其中 `craftools-capture` 依赖 `craftools-icons` 复用截图工具条 SVG 图标，并依赖 `craftools-core` 读取组件包目录与写日志；`craftools-drop` 仅依赖 `rustls`/`rcgen`/`ureq`/`windows` 等外部库，提供 LocalSend v2.2 兼容的文件互传能力层（M1），由 `craftools-app` 接入配置、托盘与设置窗口；其余不互相依赖。
-- `craftools-core` 提供配置、路径、日志、单实例、热键解析、保持唤醒与更新器等通用能力，被 `craftools-app` 使用；其他 crate 通过参数接收路径/配置，不直接依赖 `craftools-core`。
+- `craftools-core` 提供配置、路径、日志、单实例、热键解析、保持唤醒、界面语言/翻译与更新器等通用能力，被 `craftools-app` 使用；`craftools-ui`、`craftools-capture`、`craftools-record` 在界面展示边界调用 `craftools-core::i18n` 翻译中文源文案，其余 crate 通过参数接收路径/配置，不直接依赖 `craftools-core`。
 - `craftools-ui` 提供原生 Direct2D/DirectComposition 无边框窗口宿主（`WindowHost`）、即时模式控件、`IconSlot`/`IconCache`（系统 Shell 图标经独立 STA 工作线程异步提取）、`BgraImage`/`ImageCache`、`ThemeSync`、轻量 Markdown 解析与排版，以及启动器、设置/视频编辑、独立预览、OCR/二维码识别四个窗口的模型/命令/桥与 `draw_*`/`run_*` 入口；全部原生窗口只依赖 Windows 系统 API（D3D11/D2D/DComp/DirectWrite/Imaging/Shell），不使用 WebView2/Electron/.NET 或 eframe/egui。
 - 新代码全部 MIT。
 
