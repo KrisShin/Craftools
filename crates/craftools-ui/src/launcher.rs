@@ -1788,7 +1788,7 @@ mod tests {
 
     fn base_model() -> LauncherModel {
         LauncherModel {
-            version: "0.9.3".to_string(),
+            version: "0.9.4".to_string(),
             query: "report".to_string(),
             category: LauncherCategory::All,
             items: vec![

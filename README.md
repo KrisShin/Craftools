@@ -34,7 +34,7 @@ Craftools 是 **TopUtils · 顶尖工具**（[https://toputils.top](https://topu
 
 > 只保留线上最新版与当前待发布版；完整历史见 [docs/release-notes.md](docs/release-notes.md)。
 
-### 未发布
+### v0.9.4 (2026-12-28)
 
 - 启动器搜索支持拼音、多关键字与模糊匹配：文件、应用、内置命令、书签与笔记均可按拼音全拼、首字母、首字母/全拼混合与多音字（如 `cq`→重庆、`lvse`→绿色）命中；空格分隔的多个关键字按 AND 匹配且顺序无关；支持单个 ASCII 单词内的缩略子序列（如 `pwsh`→PowerShell、`chn`→changelog）与长词的单字符错漏/替换/相邻换位（如 `reprot`→report）。结果按字面量 > 拼音 > 模糊分层排序，引号短语、路径与通配符仍按字面量匹配；不改变索引缓存格式与体积。
 
@@ -99,7 +99,7 @@ pwsh -NoProfile -File .\scripts\package-release.ps1
 pwsh -NoProfile -File .\scripts\package-release.ps1 -Mirror
 ```
 
-生成 `Output\Craftools-v0.9.3-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
+生成 `Output\Craftools-v0.9.4-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
 `-Mirror` 只对本次 cargo 命令生效，不写入任何配置文件。
 
 ### NSIS 安装包（单用户，无需管理员权限）
@@ -112,7 +112,7 @@ pwsh -NoProfile -File .\scripts\build-installer.ps1
 pwsh -NoProfile -File .\scripts\build-installer.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.9.3-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
+生成 `Output\Craftools-v0.9.4-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
 
 ### MSI 安装包（单用户，无需管理员权限）
 
@@ -130,7 +130,7 @@ pwsh -NoProfile -File .\scripts\build-msi.ps1
 pwsh -NoProfile -File .\scripts\build-msi.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.9.3-win-x64.msi`（并写入 `Output\SHA256SUMS.txt`）：采用 `Scope="perUser"` 的纯当前用户安装，默认目录同为 `%LOCALAPPDATA%\Programs\Craftools`，不请求管理员权限、不写 HKLM、不注册服务；创建开始菜单/桌面快捷方式与当前用户卸载项，安装/卸载前结束运行中的 `Craftools.exe`，安装完成后自动启动（`msiexec /i ... AUTOLAUNCH=0` 可关闭自动启动）。静默安装示例：`msiexec /i Craftools-v0.9.3-win-x64.msi /qn /norestart AUTOLAUNCH=0`。卸载只移除程序、快捷方式、卸载项与 HKCU Run 自启值，始终保留 `%LOCALAPPDATA%\Craftools` 下的配置、笔记、索引与组件包；从旧 NSIS 默认安装覆盖升级时会清理旧版 `Uninstall.exe`、开始菜单旧快捷方式与 HKCU 卸载项（自定义安装目录请先卸载旧版再安装 MSI）。可选参数 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 供 CI 尝试 ARM64 包（本机默认仍为 x64）。
+生成 `Output\Craftools-v0.9.4-win-x64.msi`（并写入 `Output\SHA256SUMS.txt`）：采用 `Scope="perUser"` 的纯当前用户安装，默认目录同为 `%LOCALAPPDATA%\Programs\Craftools`，不请求管理员权限、不写 HKLM、不注册服务；创建开始菜单/桌面快捷方式与当前用户卸载项，安装/卸载前结束运行中的 `Craftools.exe`，安装完成后自动启动（`msiexec /i ... AUTOLAUNCH=0` 可关闭自动启动）。静默安装示例：`msiexec /i Craftools-v0.9.4-win-x64.msi /qn /norestart AUTOLAUNCH=0`。卸载只移除程序、快捷方式、卸载项与 HKCU Run 自启值，始终保留 `%LOCALAPPDATA%\Craftools` 下的配置、笔记、索引与组件包；从旧 NSIS 默认安装覆盖升级时会清理旧版 `Uninstall.exe`、开始菜单旧快捷方式与 HKCU 卸载项（自定义安装目录请先卸载旧版再安装 MSI）。可选参数 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 供 CI 尝试 ARM64 包（本机默认仍为 x64）。
 
 ### MSIX 安装包（Microsoft Store）
 
@@ -147,7 +147,7 @@ pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild -PacksDir "$env:LOCALA
 pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild -SkipRuntime
 ```
 
-生成 `Output\Craftools-v0.9.3-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`；可选 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 仅供 CI 尝试，本机默认仍是 x64）。**x64 与 ARM64 MSIX 默认都把运行时组件包（ONNX Runtime 1.20.1、PP-OCRv6 模型、MI-GAN 模型）打进包内 `Packs\<id>\<version>\`**：未传 `-PacksDir` 时从魔搭社区 `KrisShin/Craftools-Packs` 下载 3 个 zip 到 `target\packs-cache`，按内嵌 SHA-256 校验后解压，产物体积约 56 MB（解压后约 68 MB）；包内不再需要联网下载可执行 DLL，设置页组件包显示“已内置”且不提供卸载/导入入口，截图 OCR 直接加载包内 `onnxruntime.dll` 与模型。其他安装包（ZIP / NSIS / MSI）保持现有行为（按需安装到 `%LOCALAPPDATA%\Craftools\packs`，或本地 zip 导入）。魔搭 onnxruntime-cpu 组件包只有 x64 DLL，因此 **ARM64 MSIX 的 ONNX Runtime 改用 NuGet 官方 `Microsoft.ML.OnnxRuntime` 1.20.1 的 win-arm64 二进制**（同样按 `Packs\onnxruntime-cpu\1.20.1\` 摊平并附许可证，打包时校验 PE Machine 为 ARM64），PP-OCRv6 与 MI-GAN 模型沿用同一组件包。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；启动时只回读系统真实状态，不覆盖用户在系统「启动应用」里的开关；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。商店提交时需在描述开头披露内置的第三方运行时/模型及其许可证（ONNX Runtime MIT + ThirdPartyNotices、RapidOCR Apache-2.0、MI-GAN MIT；许可证文件已随 `Packs\` 内置于包）。
+生成 `Output\Craftools-v0.9.4-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`；可选 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 仅供 CI 尝试，本机默认仍是 x64）。**x64 与 ARM64 MSIX 默认都把运行时组件包（ONNX Runtime 1.20.1、PP-OCRv6 模型、MI-GAN 模型）打进包内 `Packs\<id>\<version>\`**：未传 `-PacksDir` 时从魔搭社区 `KrisShin/Craftools-Packs` 下载 3 个 zip 到 `target\packs-cache`，按内嵌 SHA-256 校验后解压，产物体积约 56 MB（解压后约 68 MB）；包内不再需要联网下载可执行 DLL，设置页组件包显示“已内置”且不提供卸载/导入入口，截图 OCR 直接加载包内 `onnxruntime.dll` 与模型。其他安装包（ZIP / NSIS / MSI）保持现有行为（按需安装到 `%LOCALAPPDATA%\Craftools\packs`，或本地 zip 导入）。魔搭 onnxruntime-cpu 组件包只有 x64 DLL，因此 **ARM64 MSIX 的 ONNX Runtime 改用 NuGet 官方 `Microsoft.ML.OnnxRuntime` 1.20.1 的 win-arm64 二进制**（同样按 `Packs\onnxruntime-cpu\1.20.1\` 摊平并附许可证，打包时校验 PE Machine 为 ARM64），PP-OCRv6 与 MI-GAN 模型沿用同一组件包。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；启动时只回读系统真实状态，不覆盖用户在系统「启动应用」里的开关；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。商店提交时需在描述开头披露内置的第三方运行时/模型及其许可证（ONNX Runtime MIT + ThirdPartyNotices、RapidOCR Apache-2.0、MI-GAN MIT；许可证文件已随 `Packs\` 内置于包）。
 
 本地侧载测试（参照 StatViewer 的 `install-msix-local.ps1`；未签名 MSIX 需管理员 PowerShell 写入本机信任存储，或开启开发者模式；脚本会校验清单 Identity Name/Publisher 是否与预占一致）：
 
@@ -196,7 +196,7 @@ push、pull_request 与手动触发均不会运行该工作流。MSIX 默认包�
 
 `GITHUB_TOKEN` 由 Actions 自动注入，无需手动添加；未配置 `ZOHO_MAIL_USER` / `ZOHO_MAIL_SECRET` 时邮件步骤只给出 warning 并跳过，不影响发布。邮件收件人固定为 `krisshin@qq.com`（脚本为根目录 `send-release-summary.ps1`）。
 
-## 当前实现与实测（v0.9.3 + 未发布）
+## 当前实现与实测（v0.9.4）
 
 > 用户可感知的版本变更见「近期更新」与 `docs/release-notes.md`；以下为各模块实现状态与实测数据汇总。
 
