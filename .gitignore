@@ -10,3 +10,14 @@ deploy_dist/
 Output/
 dist/
 /site_images/
+
+# 本地凭证与工作树（绝不入库）
+.secrets/
+.worktrees/
+
+# 本地探针与测试产物（demo/glow_probe 已跟踪，其余不入库）
+demo/
+crates/craftools-ui/demo/
+
+# 本地 IDE / 助手状态
+.claude/

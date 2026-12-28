@@ -14,6 +14,9 @@
 //! # 行为概览
 //!
 //! - [`PackManager::new`] 幂等地创建 `root_dir` 并读取 `state.json` 恢复安装状态；目录缺失的记录会被丢弃。
+//! - [`PackManager::new_with_bundled`] 额外接收一个只读的内置组件包目录（MSIX 包内的
+//!   `Packs/`）：其中与清单版本一致的 `<id>/<version>/` 视为已安装、优先于用户目录，
+//!   不能在应用内卸载或覆盖，也不会写入 `state.json`。非 MSIX 安装包不传该目录，行为不变。
 //! - [`PackManager::install_blocking`] / [`PackManager::install_async`] / [`PackManager::install_from_file`]
 //!   共享同一套安装逻辑：检查 `requires_elevation` → 递归安装 `depends_on`（检测循环依赖）→
 //!   获取 zip（按 `urls` 顺序尝试 http/https、file://、本地路径，或离线导入文件）→
@@ -106,6 +109,8 @@ struct Inner {
 struct ManagerState {
     /// 已安装记录（与 state.json 的 `installed` 对应）。
     installed: BTreeMap<String, InstalledRecord>,
+    /// 安装包内置的只读组件包记录（来自 MSIX 包内 `Packs/`，不写入 state.json）。
+    bundled: BTreeMap<String, InstalledRecord>,
     /// 当前进行中或最近失败的临时状态（Downloading / Failed），成功后移除。
     transient: BTreeMap<String, InstallStatus>,
     /// 正在安装或卸载中的组件包 id，防止并发操作同一目录。
@@ -133,20 +138,40 @@ impl PackManager {
     ///
     /// 该方法不会失败：目录不可创建或 `state.json` 损坏时保持空状态，具体错误会在安装/卸载时暴露。
     pub fn new(root_dir: PathBuf, manifest: PackManifest) -> Self {
+        Self::new_with_bundled(root_dir, manifest, None)
+    }
+
+    /// 与 [`PackManager::new`] 相同，但把 `bundled_dir`（MSIX 安装包内的 `Packs/`）中
+    /// 清单版本齐全的组件包视为只读的内置组件：状态显示已安装、不可卸载、不会再次下载。
+    pub fn new_with_bundled(
+        root_dir: PathBuf,
+        manifest: PackManifest,
+        bundled_dir: Option<PathBuf>,
+    ) -> Self {
         let root_dir = absolutize(root_dir);
         let _ = fs::create_dir_all(&root_dir);
         let loaded = state::load(&root_dir);
+        let bundled = match bundled_dir {
+            Some(dir) => scan_bundled(&absolutize(dir), &manifest),
+            None => BTreeMap::new(),
+        };
         Self {
             inner: Arc::new(Inner {
                 root_dir,
                 manifest,
                 state: Mutex::new(ManagerState {
                     installed: loaded.installed,
+                    bundled,
                     transient: BTreeMap::new(),
                     active: BTreeSet::new(),
                 }),
             }),
         }
+    }
+
+    /// 组件包是否随安装包内置（只读，跨更新由安装包整体替换）。
+    pub fn is_bundled(&self, id: &str) -> bool {
+        lock_state(&self.inner).bundled.contains_key(id)
     }
 
     /// 当前使用的清单。
@@ -167,9 +192,17 @@ impl PackManager {
     /// 查询组件包状态。未知 id 返回 [`InstallStatus::NotInstalled`]。
     ///
     /// 正在安装或最近安装失败时返回 [`InstallStatus::Downloading`] / [`InstallStatus::Failed`]；
+    /// 内置组件包（见 [`PackManager::new_with_bundled`]）优先返回已安装；
     /// 否则根据 `state.json` 记录返回 [`InstallStatus::Installed`] 或 [`InstallStatus::NotInstalled`]。
     pub fn status(&self, id: &str) -> InstallStatus {
         let st = lock_state(&self.inner);
+        if let Some(rec) = st.bundled.get(id) {
+            return InstallStatus::Installed {
+                version: rec.version.clone(),
+                path: rec.path.clone(),
+                size_bytes: rec.size_bytes,
+            };
+        }
         if let Some(t) = st.transient.get(id) {
             if matches!(t, InstallStatus::Downloading { .. } | InstallStatus::Failed { .. }) {
                 return t.clone();
@@ -198,6 +231,11 @@ impl PackManager {
             .cloned()
             .ok_or_else(|| anyhow!("未知的组件包: {id}"))?;
         validate_entry(&entry)?;
+
+        // 内置组件包已随安装包提供：幂等返回，不启动下载线程。
+        if bundled_pack_path(&self.inner, &entry.id).is_some() {
+            return Ok(());
+        }
 
         // 已安装相同版本且依赖完整：无需启动线程。
         if is_currently_installed(&self.inner, &entry) && deps_satisfied(&self.inner, &entry) {
@@ -264,8 +302,11 @@ impl PackManager {
 
     /// 从本地 zip 离线导入组件包，校验方式与在线安装一致（SHA-256、安全解压、原子切换）。
     ///
-    /// 依赖仍按清单解析并安装；相同版本已安装时幂等返回现有路径。
+    /// 依赖仍按清单解析并安装；相同版本已安装时幂等返回现有路径；内置组件包直接返回包内路径。
     pub fn install_from_file(&self, id: &str, archive: &Path) -> Result<PathBuf> {
+        if let Some(path) = bundled_pack_path(&self.inner, id) {
+            return Ok(path);
+        }
         // 显式导入时先确认用户选择的文件存在（即使该包已安装，也不静默忽略无效路径）。
         let meta = fs::metadata(archive)
             .with_context(|| format!("无法读取本地安装包 {}", archive.display()))?;
@@ -279,10 +320,14 @@ impl PackManager {
 
     /// 卸载组件包：删除 `<root_dir>/<id>/` 目录并更新 `state.json`。
     ///
-    /// 幂等：未安装的 id（合法路径名）返回 `Ok(())`。正在安装中的组件包返回 `Err`。
+    /// 幂等：未安装的 id（合法路径名）返回 `Ok(())`。正在安装中的组件包返回 `Err`；
+    /// 随安装包内置的只读组件包返回 `Err`，不触碰包内文件。
     pub fn uninstall(&self, id: &str) -> Result<()> {
         if !is_safe_segment(id) {
             bail!("组件包 id 非法（不能包含路径分隔符或 ..）: {id:?}");
+        }
+        if self.is_bundled(id) {
+            bail!("组件包 {id} 已内置在安装包中，无法卸载");
         }
         {
             let mut st = lock_state(&self.inner);
@@ -448,9 +493,66 @@ fn install_dir(inner: &Inner, entry: &PackManifestEntry) -> PathBuf {
     inner.root_dir.join(&entry.id).join(&entry.version)
 }
 
-/// 清单中的版本是否已安装且目录存在。
+/// 查找内置组件包路径（只读，来自安装包 `Packs/`）。
+fn bundled_pack_path(inner: &Inner, id: &str) -> Option<PathBuf> {
+    let st = lock_state(inner);
+    st.bundled.get(id).map(|r| r.path.clone())
+}
+
+/// 扫描安装包内置组件目录：只接受清单中完全匹配的 `<id>/<version>/` 且目录非空。
+fn scan_bundled(dir: &Path, manifest: &PackManifest) -> BTreeMap<String, InstalledRecord> {
+    let mut bundled = BTreeMap::new();
+    if !dir.is_dir() {
+        return bundled;
+    }
+    for entry in &manifest.packs {
+        if !is_safe_segment(&entry.id) || !is_safe_segment(&entry.version) {
+            continue;
+        }
+        let pack_dir = dir.join(&entry.id).join(&entry.version);
+        if !pack_dir.is_dir() {
+            continue;
+        }
+        let size_bytes = directory_size(&pack_dir);
+        if size_bytes == 0 {
+            continue;
+        }
+        bundled.insert(
+            entry.id.clone(),
+            InstalledRecord {
+                id: entry.id.clone(),
+                version: entry.version.clone(),
+                path: pack_dir,
+                size_bytes,
+                installed_at: 0,
+            },
+        );
+    }
+    bundled
+}
+
+fn directory_size(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            total = total.saturating_add(directory_size(&entry.path()));
+        } else if ft.is_file() {
+            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    total
+}
+
+/// 清单中的版本是否已安装且目录存在（内置组件包视为已安装）。
 fn is_currently_installed(inner: &Inner, entry: &PackManifestEntry) -> bool {
     let st = lock_state(inner);
+    if st.bundled.contains_key(&entry.id) {
+        return true;
+    }
     match st.installed.get(&entry.id) {
         Some(rec) => rec.version == entry.version && install_dir(inner, entry).is_dir(),
         None => false,
@@ -485,6 +587,7 @@ fn installed_size_of(inner: &Inner, entry: &PackManifestEntry) -> u64 {
     let st = lock_state(inner);
     st.installed
         .get(&entry.id)
+        .or_else(|| st.bundled.get(&entry.id))
         .map(|r| r.size_bytes)
         .unwrap_or(0)
 }
@@ -536,6 +639,11 @@ fn install_inner(
         .cloned()
         .ok_or_else(|| anyhow!("未知的组件包: {id}"))?;
     validate_entry(&entry)?;
+
+    // 内置组件包已随安装包提供：直接返回只读包内路径，不下载、不解压、不写 state.json。
+    if let Some(path) = bundled_pack_path(inner, &entry.id) {
+        return Ok(path);
+    }
 
     // 幂等快速路径：相同版本已安装且依赖完整 → 直接返回现有路径。
     if !already_claimed && is_currently_installed(inner, &entry) && deps_satisfied(inner, &entry) {

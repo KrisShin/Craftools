@@ -37,7 +37,7 @@ pub fn packaged() -> bool {
     }
 }
 
-fn path_is_packaged(path: &Path) -> bool {
+pub(crate) fn path_is_packaged(path: &Path) -> bool {
     let text = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
     text.contains("\\windowsapps\\")
 }
@@ -299,6 +299,16 @@ mod tests {
         assert!(!path_is_packaged(Path::new(
             r"C:\Users\Kris\AppData\Local\Programs\Craftools\Craftools.exe"
         )));
+    }
+
+    #[test]
+    fn msix_startup_task_only_counts_enabled_and_policy_enabled_as_on() {
+        use windows::ApplicationModel::StartupTaskState;
+        assert!(state_is_enabled(StartupTaskState::Enabled));
+        assert!(state_is_enabled(StartupTaskState::EnabledByPolicy));
+        assert!(!state_is_enabled(StartupTaskState::Disabled));
+        assert!(!state_is_enabled(StartupTaskState::DisabledByUser));
+        assert!(!state_is_enabled(StartupTaskState::DisabledByPolicy));
     }
 
     #[test]

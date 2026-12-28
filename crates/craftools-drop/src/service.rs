@@ -213,6 +213,7 @@ impl Inner {
                 files: Vec::new(),
                 ok: false,
                 error: Some("接收会话已取消".to_string()),
+                inline_text: None,
             });
             self.incoming_cv.notify_all();
         }
@@ -310,6 +311,7 @@ impl Inner {
                 files: Vec::new(),
                 ok: false,
                 error: Some("服务正在关闭".to_string()),
+                inline_text: None,
             });
         }
         self.incoming_cv.notify_all();

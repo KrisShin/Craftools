@@ -20,7 +20,17 @@ try {
     $zipName = "Craftools-v$version-win-x64.zip"
     $zipPath = Join-Path $out $zipName
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-    Compress-Archive -Path (Join-Path $dist "*") -DestinationPath $zipPath -Force
+    # 只打包三个发布文件，避免 dist 里历史残留（例如 dist\Tools10.exe）被带进 zip。
+    foreach ($name in @("Craftools.exe", "LICENSE", "README.md")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $dist $name))) {
+            throw "dist\$name not found; release build did not produce it"
+        }
+    }
+    Compress-Archive -Path @(
+        (Join-Path $dist "Craftools.exe"),
+        (Join-Path $dist "LICENSE"),
+        (Join-Path $dist "README.md")
+    ) -DestinationPath $zipPath -Force
 
     $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
     $sumsName = "SHA256SUMS.txt"

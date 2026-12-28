@@ -1,18 +1,33 @@
 # install-msix-local.ps1 — 本地侧载（或卸载）Craftools 的 MSIX，仅用于测试。
 #
-# 商店上架由 Microsoft Store 签名；本地侧载未签名 MSIX 需要自签名证书信任
-# （管理员时可写入本机信任存储）或开启开发者模式后直接安装。
+# 参照 StatViewer 的 install-msix-local.ps1。包标识已与合作伙伴中心预占一致：
+#   Identity Name        : KrisLyu.Craftools
+#   Publisher            : CN=D44F6A28-BCAA-40EF-93B9-FBAE1E05C929
+#   PublisherDisplayName : Kris Lyu
+#   Package Family Name  : KrisLyu.Craftools_d4vhe0bzxpxjg
+#   Store ID             : 9PLV1LQT52HN
+#
+# 商店上架由 Microsoft Store 重新签名；本地侧载未签名 MSIX 需要自签名证书信任
+# （管理员 PowerShell 写入本机信任存储）或开启开发者模式后直接安装。
 #
 # 用法：
 #   .\scripts\install-msix-local.ps1                 # 签名并安装 Output\ 下最新的 MSIX
+#   .\scripts\install-msix-local.ps1 -Build          # 先构建当前代码的 MSIX 再安装
 #   .\scripts\install-msix-local.ps1 -Path D:\a.msix # 安装指定包
 #   .\scripts\install-msix-local.ps1 -DeveloperMode  # 不签名直接安装（需开发者模式）
+#   .\scripts\install-msix-local.ps1 -Launch         # 安装后启动（AUMID 激活）
 #   .\scripts\install-msix-local.ps1 -Uninstall      # 移除已安装的 Craftools 包
 param(
     [string] $Path = '',
     [switch] $DeveloperMode,
     [switch] $Uninstall,
-    [string] $PackageName = 'KrisLyu.Craftools'
+    [switch] $Build,
+    [switch] $Launch,
+    [switch] $Mirror,
+    [string] $PackageName = 'KrisLyu.Craftools',
+    [string] $ExpectedPublisher = 'CN=D44F6A28-BCAA-40EF-93B9-FBAE1E05C929',
+    [string] $ExpectedPublisherDisplayName = 'Kris Lyu',
+    [string] $ExpectedPackageFamilyName = 'KrisLyu.Craftools_d4vhe0bzxpxjg'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -39,8 +54,8 @@ function Find-SignTool {
     return $null
 }
 
-function Get-ManifestField {
-    param([string]$MsixPath, [string]$Field)
+function Get-ManifestInfo {
+    param([string]$MsixPath)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::OpenRead($MsixPath)
     try {
@@ -48,7 +63,13 @@ function Get-ManifestField {
         if (-not $entry) { throw "not an MSIX (no AppxManifest.xml): $MsixPath" }
         $reader = New-Object System.IO.StreamReader($entry.Open())
         try { $xml = [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
-        return $xml.Package.Identity.$Field
+        $app = @($xml.Package.Applications.Application) | Select-Object -First 1
+        return [pscustomobject]@{
+            Name                 = [string]$xml.Package.Identity.Name
+            Publisher            = [string]$xml.Package.Identity.Publisher
+            PublisherDisplayName = [string]$xml.Package.Properties.PublisherDisplayName
+            ApplicationId        = if ($app) { [string]$app.Id } else { '' }
+        }
     } finally { $zip.Dispose() }
 }
 
@@ -70,6 +91,14 @@ if ($Uninstall) {
     exit 0
 }
 
+if ($Build) {
+    Write-Host 'Building the MSIX from the current source...' -ForegroundColor Cyan
+    $buildParams = @{}
+    if ($Mirror) { $buildParams.Mirror = $true }
+    & (Join-Path $PSScriptRoot 'build-msix.ps1') @buildParams
+    if ($LASTEXITCODE -ne 0) { throw "build-msix failed ($LASTEXITCODE)" }
+}
+
 if (-not $Path) {
     foreach ($dir in @((Join-Path $root 'Output'), (Join-Path $root 'target'))) {
         if (-not (Test-Path -LiteralPath $dir)) { continue }
@@ -77,17 +106,26 @@ if (-not $Path) {
             Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
         if ($Path) { break }
     }
-    if (-not $Path) { throw 'No MSIX found; run .\scripts\build-msix.ps1 first, or pass -Path.' }
+    if (-not $Path) {
+        throw 'No MSIX found; run .\scripts\build-msix.ps1 first, pass -Build, or pass -Path.'
+    }
 }
 $Path = [System.IO.Path]::GetFullPath($Path)
 if (-not (Test-Path -LiteralPath $Path)) { throw "MSIX not found: $Path" }
 Write-Host "MSIX: $Path" -ForegroundColor Cyan
 
-$name = Get-ManifestField $Path 'Name'
-$publisher = Get-ManifestField $Path 'Publisher'
-if ($PackageName -eq 'KrisLyu.Craftools') { $PackageName = $name }
+$info = Get-ManifestInfo $Path
+if ($PackageName -and $info.Name -ne $PackageName) {
+    throw "Identity Name mismatch: manifest '$($info.Name)', expected '$PackageName'. Rebuild with scripts\build-msix.ps1 or pass -PackageName '' to skip."
+}
+if ($ExpectedPublisher -and $info.Publisher -ne $ExpectedPublisher) {
+    throw "Publisher mismatch: manifest '$($info.Publisher)', expected '$ExpectedPublisher'. Rebuild with scripts\build-msix.ps1 -Publisher '<CN=...>' or pass -ExpectedPublisher '' to skip."
+}
+if ($ExpectedPublisherDisplayName -and $info.PublisherDisplayName -ne $ExpectedPublisherDisplayName) {
+    Write-Host "Warning: PublisherDisplayName is '$($info.PublisherDisplayName)', Partner Center reserved '$ExpectedPublisherDisplayName'." -ForegroundColor Yellow
+}
 
-$existing = Get-AppxPackage -Name $PackageName -ErrorAction SilentlyContinue
+$existing = Get-AppxPackage -Name $info.Name -ErrorAction SilentlyContinue
 if ($existing) {
     Write-Host "Removing the installed $($existing.PackageFullName) first ..." -ForegroundColor Yellow
     Remove-AppxPackage -Package $existing.PackageFullName
@@ -100,13 +138,17 @@ if ($DeveloperMode) {
     $signTool = Find-SignTool
     if (-not $signTool) { throw 'signtool.exe not found (install the Windows SDK), or use -DeveloperMode.' }
 
-    Write-Host "Identity: $name  Publisher: $publisher" -ForegroundColor Cyan
+    Write-Host "Identity: $($info.Name)  Publisher: $($info.Publisher)" -ForegroundColor Cyan
 
     $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
-        Where-Object { $_.Subject -eq $publisher } | Select-Object -First 1
+        Where-Object {
+            $_.Subject -eq $info.Publisher -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date)
+        } |
+        Sort-Object NotAfter -Descending |
+        Select-Object -First 1
     if (-not $cert) {
-        Write-Host "Creating a self-signed code-signing certificate for $publisher ..." -ForegroundColor Cyan
-        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $publisher `
+        Write-Host "Creating a self-signed code-signing certificate for $($info.Publisher) ..." -ForegroundColor Cyan
+        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $info.Publisher `
             -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddMonths(24)
     }
     Write-Host "Using certificate $($cert.Thumbprint)" -ForegroundColor DarkGray
@@ -126,7 +168,7 @@ if ($DeveloperMode) {
     }
     Remove-Item -LiteralPath $cer -Force -ErrorAction SilentlyContinue
     if (-not $isAdmin) {
-        Write-Host 'Hint: deployment usually wants the machine trust store; run this as administrator.' -ForegroundColor Yellow
+        Write-Host 'Hint: deployment usually wants the machine trust store; run this script as administrator.' -ForegroundColor Yellow
     }
 
     & $signTool verify /pa $Path 2>&1 | Out-Null
@@ -152,12 +194,27 @@ if ($DeveloperMode) {
     }
 }
 
-$installed = Get-AppxPackage -Name $PackageName -ErrorAction SilentlyContinue
+$installed = Get-AppxPackage -Name $info.Name -ErrorAction SilentlyContinue
 if ($installed) {
+    $aumid = if ($info.ApplicationId) { "$($installed.PackageFamilyName)!$($info.ApplicationId)" } else { '' }
     Write-Host ''
     Write-Host "Installed: $($installed.PackageFullName)" -ForegroundColor Green
     Write-Host "  location: $($installed.InstallLocation)" -ForegroundColor DarkGray
-    Write-Host '  remove with -Uninstall, or from Settings > Apps' -ForegroundColor DarkGray
+    if ($aumid) { Write-Host "  AUMID:    $aumid" -ForegroundColor DarkGray }
+    if ($ExpectedPackageFamilyName -and $installed.PackageFamilyName -ne $ExpectedPackageFamilyName) {
+        Write-Host "Warning: PackageFamilyName is '$($installed.PackageFamilyName)', expected '$ExpectedPackageFamilyName'." -ForegroundColor Yellow
+    }
+    Write-Host "  remove with -Uninstall, or from Settings > Apps" -ForegroundColor DarkGray
+
+    $running = Get-Process -Name 'Craftools' -ErrorAction SilentlyContinue
+    if ($running) {
+        Write-Host 'Note: Craftools.exe is already running. The MSIX and unpackaged builds share the same single-instance mutex; exit the existing tray instance before launching the MSIX build.' -ForegroundColor Yellow
+    }
+
+    if ($Launch -and $aumid) {
+        Write-Host "Launching $aumid ..." -ForegroundColor Cyan
+        Start-Process "shell:AppsFolder\$aumid"
+    }
 } else {
     Write-Host 'No package found after installing; see the output above.' -ForegroundColor Yellow
     exit 1

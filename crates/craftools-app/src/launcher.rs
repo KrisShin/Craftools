@@ -1,23 +1,23 @@
 //! 启动器数据模型与查询：文件、应用、内置命令、书签与全文内容检索。
 
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use eframe::egui;
 use craftools_core::Bookmark;
 use crate::notes::{self, Note};
 use craftools_icons::Icon;
 use craftools_index::{SearchEngine, SearchResult};
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHCreateItemInKnownFolder,
-    KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW, SHCreateItemInKnownFolder,
+    ShellLink, KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SLGP_RAWPATH,
 };
 
-use crate::theme::{self, Palette};
 use crate::util;
 
 /// 打包应用（UWP/MSIX）在 `AppEntry::path` 中的前缀，后面紧跟 AUMID（`包族名!AppId`）。
@@ -136,13 +136,9 @@ pub struct LauncherItem {
     pub size: u64,
     pub modified: u32,
     pub icon: Icon,
-    pub tint: egui::Color32,
     pub command: Option<CommandId>,
     pub previewable: bool,
     /// 可用系统 Shell 图标渲染的路径（文件按扩展名取默认应用图标，应用取快捷方式/自身图标）。
-    pub shell_icon_path: Option<PathBuf>,
-    pub shell_is_dir: bool,
-    pub shell_is_app: bool,
     /// 快捷笔记动作（复制已有笔记 / 新建笔记）。
     pub note_action: Option<NoteAction>,
     /// 置顶笔记：在搜索结果中始终排在顶部。
@@ -151,9 +147,33 @@ pub struct LauncherItem {
     pub clipboard_text: Option<String>,
 }
 
+/// 按路径/目录选择结果行文件类型图标（与旧调色板 file_icon 分类一致，不含着色）。
+fn file_icon_for_path(path: &std::path::Path, is_dir: bool) -> Icon {
+    if is_dir {
+        return Icon::Folder;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico" | "webp" | "tif" | "tiff" | "avif" | "svg" => Icon::Image,
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" => Icon::Video,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "iso" => Icon::Archive,
+        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "cpp" | "c" | "h" | "hpp" | "cs" | "java"
+        | "go" | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "sql" | "sh"
+        | "ps1" | "bat" => Icon::Code,
+        "txt" | "md" | "doc" | "docx" | "pdf" | "xls" | "xlsx" | "ppt" | "pptx" | "csv" | "log"
+        | "ini" | "cfg" => Icon::Doc,
+        "exe" | "msi" | "lnk" | "app" | "url" => Icon::App,
+        _ => Icon::File,
+    }
+}
+
 impl LauncherItem {
-    pub fn from_result(r: &SearchResult, p: &Palette) -> Self {
-        let (icon, tint) = theme::file_icon(&r.path, r.is_dir, p);
+    pub fn from_result(r: &SearchResult) -> Self {
+        let icon = file_icon_for_path(&r.path, r.is_dir);
         Self {
             kind: ItemKind::File,
             name: r.name.clone(),
@@ -163,12 +183,8 @@ impl LauncherItem {
             size: r.size,
             modified: r.modified,
             icon,
-            tint,
             command: None,
             previewable: !r.is_dir,
-            shell_icon_path: Some(r.path.clone()),
-            shell_is_dir: r.is_dir,
-            shell_is_app: false,
             note_action: None,
             pinned: false,
             clipboard_text: None,
@@ -200,39 +216,6 @@ pub enum Category {
     Commands,
     Bookmarks,
     Notes,
-}
-
-impl Category {
-    pub const ALL: &'static [Category] = &[
-        Category::All,
-        Category::Files,
-        Category::Apps,
-        Category::Commands,
-        Category::Bookmarks,
-        Category::Notes,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Category::All => "全部",
-            Category::Files => "文件",
-            Category::Apps => "应用",
-            Category::Commands => "命令",
-            Category::Bookmarks => "书签",
-            Category::Notes => "笔记",
-        }
-    }
-
-    pub fn icon(self) -> Icon {
-        match self {
-            Category::All => Icon::Sparkles,
-            Category::Files => Icon::File,
-            Category::Apps => Icon::App,
-            Category::Commands => Icon::Command,
-            Category::Bookmarks => Icon::Bookmark,
-            Category::Notes => Icon::Doc,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -350,6 +333,9 @@ fn matches_primary_and_aux(primary: &str, aux: &str, needle: &str) -> bool {
 /// 别名搜索。AppsFolder 中与 WindowsApps 执行别名指向同一包族的条目会合并，避免出现
 /// “Wt”和“终端”两个重复结果。
 pub fn load_app_entries() -> Vec<AppEntry> {
+    // 整轮扫描只初始化一次 COM：逐快捷方式 CoInitializeEx/CoUninitialize 会在冷启动时
+    // 反复创建销毁 OLE 套间，数百个 .lnk 累计可拖慢托盘与界面数秒到十几秒。
+    let _com = ComInitGuard::new();
     let mut dirs = Vec::new();
     if let Ok(appdata) = std::env::var("APPDATA") {
         dirs.push(PathBuf::from(appdata).join("Microsoft/Windows/Start Menu/Programs"));
@@ -383,6 +369,28 @@ pub fn load_app_entries() -> Vec<AppEntry> {
     });
     out.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
     out
+}
+
+/// 作用域内初始化 COM（STA）；Drop 时按调用是否成功配对 CoUninitialize。
+struct ComInitGuard {
+    initialized: bool,
+}
+
+impl ComInitGuard {
+    fn new() -> Self {
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        Self { initialized }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
 }
 
 /// 如果 WindowsApps 执行别名在某个已收录打包应用的包族镜像目录中存在同名文件，
@@ -475,15 +483,7 @@ fn collect_packaged_apps(out: &mut Vec<AppEntry>) {
 }
 
 fn collect_apps_folder_items() -> windows::core::Result<Vec<AppEntry>> {
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let need_uninit = init.is_ok();
-        let result = collect_apps_folder_inner();
-        if need_uninit {
-            CoUninitialize();
-        }
-        result
-    }
+    unsafe { collect_apps_folder_inner() }
 }
 
 unsafe fn collect_apps_folder_inner() -> windows::core::Result<Vec<AppEntry>> {
@@ -573,16 +573,75 @@ fn collect_apps(dir: &Path, group: Option<&str>, out: &mut Vec<AppEntry>, depth:
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if !name.is_empty() {
+                    let keywords = shortcut_search_keywords_in_com(&path);
                     out.push(AppEntry {
                         name,
                         path,
                         group: group.unwrap_or("开始菜单").to_string(),
-                        keywords: String::new(),
+                        keywords,
                     });
                 }
             }
         }
     }
+}
+
+/// 解析 .lnk 快捷方式指向的目标路径；只处理扩展名为 lnk 的普通文件。
+/// 调用方必须已初始化 COM。
+fn resolve_lnk_target(path: &Path) -> Option<PathBuf> {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    {
+        return None;
+    }
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        let mut buf = vec![0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
+    }
+}
+
+/// 从快捷方式目标路径提取搜索别名：目标文件名与父目录名（如微信 -> Weixin.exe 所在
+/// 的 Weixin 目录），让中文显示名的应用也能用英文/拼音目录名搜到。
+fn target_search_keywords(target: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for value in [
+        target.file_stem(),
+        target.parent().and_then(|p| p.file_name()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|s| s.to_str())
+    {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+            continue;
+        }
+        parts.push(trimmed.to_string());
+    }
+    parts.join(" ")
+}
+
+#[cfg(test)]
+fn shortcut_search_keywords(path: &Path) -> String {
+    let _com = ComInitGuard::new();
+    shortcut_search_keywords_in_com(path)
+}
+
+fn shortcut_search_keywords_in_com(path: &Path) -> String {
+    resolve_lnk_target(path)
+        .map(|target| target_search_keywords(&target))
+        .unwrap_or_default()
 }
 
 const TEXT_EXT_QUERY: &str = "ext:txt|md|rs|py|js|ts|tsx|jsx|json|toml|yaml|yml|html|css|cpp|c|h|hpp|cs|java|go|sh|ps1|bat|sql|csv|log|ini|cfg";
@@ -625,7 +684,6 @@ fn find_case_insensitive(text: &str, needle: &str) -> Option<usize> {
 fn content_search(
     engine: &SearchEngine,
     needle: &str,
-    p: &Palette,
     limit: usize,
 ) -> Vec<LauncherItem> {
     use rayon::prelude::*;
@@ -655,10 +713,9 @@ fn content_search(
                 .unwrap_or(&text);
             let line = line.split('\n').next().unwrap_or("").trim();
             let snippet: String = line.chars().take(100).collect();
-            let mut item = LauncherItem::from_result(&r, p);
+            let mut item = LauncherItem::from_result(&r);
             item.detail = format!("第 {line_no} 行：{snippet}");
             item.icon = Icon::Text;
-            item.tint = p.accent;
             Some(item)
         })
         .collect();
@@ -675,7 +732,6 @@ pub fn query_items(
     apps: &[AppEntry],
     bookmarks: &[Bookmark],
     notes: &[Note],
-    p: &Palette,
     limit: usize,
 ) -> Vec<LauncherItem> {
     let q = query.trim();
@@ -688,7 +744,7 @@ pub fn query_items(
 
     if let Some(rest) = lower.strip_prefix("content:") {
         if let Some(engine) = engine {
-            return content_search(engine, rest.trim(), p, limit);
+            return content_search(engine, rest.trim(), limit);
         }
         return Vec::new();
     }
@@ -719,12 +775,8 @@ pub fn query_items(
             size: 0,
             modified: 0,
             icon: Icon::Command,
-            tint: p.accent,
             command: None,
             previewable: false,
-            shell_icon_path: None,
-            shell_is_dir: false,
-            shell_is_app: false,
             note_action: None,
             pinned: false,
             clipboard_text: Some(result),
@@ -747,12 +799,8 @@ pub fn query_items(
                     size: 0,
                     modified: 0,
                     icon: spec.icon,
-                    tint: p.accent,
                     command: Some(spec.id),
                     previewable: false,
-                    shell_icon_path: None,
-                    shell_is_dir: false,
-                    shell_is_app: false,
                     note_action: None,
                     pinned: false,
                     clipboard_text: None,
@@ -778,12 +826,8 @@ pub fn query_items(
                     size: 0,
                     modified: 0,
                     icon: Icon::App,
-                    tint: p.icon_app,
                     command: None,
                     previewable: false,
-                    shell_icon_path: Some(app.path.clone()),
-                    shell_is_dir: false,
-                    shell_is_app: true,
                     note_action: None,
                     pinned: false,
                     clipboard_text: None,
@@ -809,12 +853,8 @@ pub fn query_items(
                     size: 0,
                     modified: 0,
                     icon: Icon::Bookmark,
-                    tint: p.warning,
                     command: None,
                     previewable: false,
-                    shell_icon_path: None,
-                    shell_is_dir: false,
-                    shell_is_app: false,
                     note_action: None,
                     pinned: false,
                     clipboard_text: None,
@@ -838,6 +878,7 @@ pub fn query_items(
                 || (matched && (prefix_mode == Some("note:") || !needle.is_empty()));
             if visible {
                 let tag = if note.pinned { "置顶笔记" } else { "快捷笔记" };
+                let tag = craftools_core::i18n::translate(tag);
                 items.push(LauncherItem {
                     kind: ItemKind::Note,
                     name: notes::note_summary(note, 42),
@@ -847,12 +888,8 @@ pub fn query_items(
                     size: 0,
                     modified: note.created_at as u32,
                     icon: if note.pinned { Icon::Pin } else { Icon::Doc },
-                    tint: if note.pinned { p.accent } else { p.warning },
                     command: None,
                     previewable: false,
-                    shell_icon_path: None,
-                    shell_is_dir: false,
-                    shell_is_app: false,
                     note_action: Some(NoteAction::Copy(note.id)),
                     pinned: note.pinned,
                     clipboard_text: Some(note.text.clone()),
@@ -869,12 +906,8 @@ pub fn query_items(
                 size: 0,
                 modified: 0,
                 icon: Icon::Plus,
-                tint: p.warning,
                 command: None,
                 previewable: false,
-                shell_icon_path: None,
-                shell_is_dir: false,
-                shell_is_app: false,
                 note_action: Some(NoteAction::Create(needle.to_string())),
                 pinned: false,
                 clipboard_text: None,
@@ -886,7 +919,7 @@ pub fn query_items(
         if let Some(engine) = engine {
             let file_limit = limit.saturating_sub(items.len()).max(40);
             for r in engine.search(q, file_limit) {
-                items.push(LauncherItem::from_result(&r, p));
+                items.push(LauncherItem::from_result(&r));
             }
         }
     }
@@ -906,8 +939,8 @@ pub fn query_items(
     items.sort_by_key(|it| {
         let rank = craftools_index::match_text_query(&[&it.name], needle).unwrap_or(7);
         let kind_order = match it.kind {
-            ItemKind::Command => 0,
-            ItemKind::App => 1,
+            ItemKind::App => 0,
+            ItemKind::Command => 1,
             ItemKind::Bookmark => 2,
             ItemKind::Note => 3,
             ItemKind::Calculator => 0,
@@ -975,12 +1008,43 @@ mod tests {
             group: "Windows 应用".into(),
             keywords: String::new(),
         }];
-        let p = Palette::dark();
-        let all = query_items("claude", Category::All, None, &apps, &[], &[], &p, 50);
+        let all = query_items("claude", Category::All, None, &apps, &[], &[], 50);
         assert!(all.iter().any(|it| it.name == "Claude Desktop" && it.kind == ItemKind::App));
-        let only_apps = query_items("claude", Category::Apps, None, &apps, &[], &[], &p, 50);
+        let only_apps = query_items("claude", Category::Apps, None, &apps, &[], &[], 50);
         assert_eq!(only_apps.len(), 1);
         assert_eq!(only_apps[0].name, "Claude Desktop");
+    }
+
+    #[test]
+    fn shortcut_target_folder_and_stem_contribute_ascii_keywords() {
+        let target = Path::new(r"C:\Program Files\Tencent\Weixin\Weixin.exe");
+        let keywords = target_search_keywords(target);
+        assert!(keywords.to_ascii_lowercase().contains("weixin"));
+        let apps = vec![AppEntry {
+            name: "微信".into(),
+            path: PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\微信\微信.lnk"),
+            group: "微信".into(),
+            keywords,
+        }];
+        let items = query_items("weixin", Category::All, None, &apps, &[], &[], 50);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, ItemKind::App);
+        assert_eq!(items[0].name, "微信");
+    }
+
+    #[test]
+    fn real_start_menu_wechat_shortcut_resolves_weixin_keyword_when_present() {
+        let shortcut = PathBuf::from(
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\微信\微信.lnk",
+        );
+        if !shortcut.is_file() {
+            return;
+        }
+        let keywords = shortcut_search_keywords(&shortcut);
+        assert!(
+            keywords.to_ascii_lowercase().contains("weixin"),
+            "微信快捷方式目标应提供 weixin 搜索别名，实际: {keywords:?}"
+        );
     }
 
     #[test]
@@ -997,35 +1061,32 @@ mod tests {
     }
     #[test]
     fn calculator_result_is_first_and_enter_copies_formatted_value() {
-        let p = Palette::dark();
-        let items = query_items("1+2*3", Category::All, None, &[], &[], &[], &p, 50);
+        let items = query_items("1+2*3", Category::All, None, &[], &[], &[], 50);
         assert!(!items.is_empty());
         assert_eq!(items[0].kind, ItemKind::Calculator);
         assert_eq!(items[0].name, "7");
         assert_eq!(items[0].clipboard_text.as_deref(), Some("7"));
-        assert!(query_items("1+2*3", Category::Files, None, &[], &[], &[], &p, 50).is_empty());
-        assert!(query_items("claude", Category::All, None, &[], &[], &[], &p, 50).is_empty());
+        assert!(query_items("1+2*3", Category::Files, None, &[], &[], &[], 50).is_empty());
+        assert!(query_items("claude", Category::All, None, &[], &[], &[], 50).is_empty());
     }
 
     #[test]
     fn quick_notes_are_searchable_and_filtered_by_notes_category() {
-        let p = Palette::dark();
         let notes = vec![
             Note { id: 2, text: "下午三点开会".into(), created_at: 200, pinned: false, pin_explicit: true, description: String::new() },
             Note { id: 1, text: "Release checklist".into(), created_at: 100, pinned: false, pin_explicit: true, description: String::new() },
         ];
-        let all = query_items("开会", Category::All, None, &[], &[], &notes, &p, 50);
+        let all = query_items("开会", Category::All, None, &[], &[], &notes, 50);
         assert!(all.iter().any(|i| i.kind == ItemKind::Note && i.name.contains("下午三点开会")));
         assert!(all[0].clipboard_text.as_deref().is_some_and(|t| t.contains("下午三点开会")));
-        let only_notes = query_items("release", Category::Notes, None, &[], &[], &notes, &p, 50);
+        let only_notes = query_items("release", Category::Notes, None, &[], &[], &notes, 50);
         assert_eq!(only_notes.len(), 1);
         assert_eq!(only_notes[0].kind, ItemKind::Note);
-        assert!(query_items("release", Category::Apps, None, &[], &[], &notes, &p, 50).is_empty());
+        assert!(query_items("release", Category::Apps, None, &[], &[], &notes, 50).is_empty());
     }
 
     #[test]
     fn note_prefix_lists_notes_and_offers_save_action() {
-        let p = Palette::dark();
         let notes = vec![Note {
             id: 1,
             text: "买牛奶".into(),
@@ -1033,42 +1094,41 @@ mod tests {
             pinned: false,
             pin_explicit: true, description: String::new(),
         }];
-        let list = query_items("note:", Category::All, None, &[], &[], &notes, &p, 50);
+        let list = query_items("note:", Category::All, None, &[], &[], &notes, 50);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].note_action, Some(NoteAction::Copy(1)));
-        let create = query_items("note: 明天体检", Category::All, None, &[], &[], &notes, &p, 50);
+        let create = query_items("note: 明天体检", Category::All, None, &[], &[], &notes, 50);
         assert!(create.iter().any(|i| i.note_action == Some(NoteAction::Create("明天体检".into()))));
-        let filtered = query_items("note: 牛奶", Category::All, None, &[], &[], &notes, &p, 50);
+        let filtered = query_items("note: 牛奶", Category::All, None, &[], &[], &notes, 50);
         assert!(filtered.iter().any(|i| i.note_action == Some(NoteAction::Copy(1))));
         assert!(filtered.iter().any(|i| matches!(i.note_action, Some(NoteAction::Create(_)))));
     }
 
     #[test]
     fn pinned_note_is_not_injected_into_unrelated_search_results_but_matching_note_is_found() {
-        let p = Palette::dark();
         let notes = vec![
             Note { id: 2, text: "普通会议记录".into(), created_at: 200, pinned: false, pin_explicit: true, description: String::new() },
             Note { id: 1, text: "置顶口令".into(), created_at: 100, pinned: true, pin_explicit: true, description: String::new() },
         ];
         // 搜索「会议」只应命中匹配的普通笔记，置顶但无关的笔记不得占据结果首项。
-        let all = query_items("会议", Category::All, None, &[], &[], &notes, &p, 50);
+        let all = query_items("会议", Category::All, None, &[], &[], &notes, 50);
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].clipboard_text.as_deref(), Some("普通会议记录"));
         assert!(!all[0].pinned);
         // 「全部」与「笔记」分类搜索无关关键词时，不再强行显示未命中的置顶笔记。
-        let all_pdf = query_items("pdf", Category::All, None, &[], &[], &notes, &p, 50);
+        let all_pdf = query_items("pdf", Category::All, None, &[], &[], &notes, 50);
         assert!(all_pdf.is_empty(), "unrelated pinned note must not hijack search: {all_pdf:?}");
-        let notes_pdf = query_items("pdf", Category::Notes, None, &[], &[], &notes, &p, 50);
+        let notes_pdf = query_items("pdf", Category::Notes, None, &[], &[], &notes, 50);
         assert!(notes_pdf.is_empty());
         // 命中关键词时置顶笔记仍正常出现并排在前面。
-        let matched = query_items("口令", Category::All, None, &[], &[], &notes, &p, 50);
+        let matched = query_items("口令", Category::All, None, &[], &[], &notes, 50);
         assert_eq!(matched.len(), 1);
         assert!(matched[0].pinned);
         // 空查询的「笔记」分类仍列出全部笔记且置顶在前。
-        let listed = query_items("", Category::Notes, None, &[], &[], &notes, &p, 50);
+        let listed = query_items("", Category::Notes, None, &[], &[], &notes, 50);
         assert_eq!(listed.len(), 2);
         assert!(listed[0].pinned);
-        assert!(query_items("pdf", Category::Files, None, &[], &[], &notes, &p, 50).is_empty());
+        assert!(query_items("pdf", Category::Files, None, &[], &[], &notes, 50).is_empty());
     }
 
     #[test]
@@ -1089,16 +1149,15 @@ mod tests {
                 keywords: app_keywords_for_aumid(terminal_id),
             },
         ];
-        let p = Palette::dark();
         for query in ["sticky", "Sticky Notes", "便笺", "便签"] {
-            let items = query_items(query, Category::Apps, None, &apps, &[], &[], &p, 50);
+            let items = query_items(query, Category::Apps, None, &apps, &[], &[], 50);
             assert!(
                 items.iter().any(|i| i.name == "便笺" && i.kind == ItemKind::App),
                 "query {query:?} should find 便笺: {items:?}"
             );
         }
         for query in ["terminal", "Windows Terminal", "wt", "终端"] {
-            let items = query_items(query, Category::Apps, None, &apps, &[], &[], &p, 50);
+            let items = query_items(query, Category::Apps, None, &apps, &[], &[], 50);
             assert!(
                 items.iter().any(|i| i.name == "终端" && i.kind == ItemKind::App),
                 "query {query:?} should find 终端: {items:?}"
@@ -1122,7 +1181,6 @@ mod tests {
 
     #[test]
     fn app_prefix_lists_only_apps_without_commands_or_notes() {
-        let p = Palette::dark();
         let apps = vec![AppEntry {
             name: "Claude Desktop".into(),
             path: PathBuf::from("C:/fake/Claude.exe"),
@@ -1136,14 +1194,13 @@ mod tests {
             pinned: true,
             pin_explicit: true, description: String::new(),
         }];
-        let items = query_items("app:", Category::All, None, &apps, &[], &notes, &p, 50);
+        let items = query_items("app:", Category::All, None, &apps, &[], &notes, 50);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, ItemKind::App);
     }
 
     #[test]
     fn apps_commands_and_bookmarks_match_pinyin_and_space_separated_keywords() {
-        let p = Palette::dark();
         let terminal_id = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
         let apps = vec![AppEntry {
             name: "终端".into(),
@@ -1152,21 +1209,21 @@ mod tests {
             keywords: app_keywords_for_aumid(terminal_id),
         }];
         for query in ["zd", "zhongduan", "zhong duan", "terminal 终端"] {
-            let items = query_items(query, Category::Apps, None, &apps, &[], &[], &p, 50);
+            let items = query_items(query, Category::Apps, None, &apps, &[], &[], 50);
             assert!(
                 items.iter().any(|i| i.name == "终端" && i.kind == ItemKind::App),
                 "query {query:?} should find 终端: {items:?}"
             );
         }
         // 多关键字 AND：任一关键字不命中即不返回
-        assert!(query_items("zd pdf", Category::Apps, None, &apps, &[], &[], &p, 50).is_empty());
+        assert!(query_items("zd pdf", Category::Apps, None, &apps, &[], &[], 50).is_empty());
 
-        let cmd = query_items("sz", Category::Commands, None, &[], &[], &[], &p, 50);
+        let cmd = query_items("sz", Category::Commands, None, &[], &[], &[], 50);
         assert!(
             cmd.iter().any(|i| i.kind == ItemKind::Command && i.name == "打开设置"),
             "pinyin initials should find command: {cmd:?}"
         );
-        let cmd_typo = query_items("shezhi daka", Category::Commands, None, &[], &[], &[], &p, 50);
+        let cmd_typo = query_items("shezhi daka", Category::Commands, None, &[], &[], &[], 50);
         assert!(
             cmd_typo.iter().any(|i| i.kind == ItemKind::Command && i.name == "打开设置"),
             "multi-keyword pinyin should find command: {cmd_typo:?}"
@@ -1176,14 +1233,13 @@ mod tests {
             name: "哔哩哔哩".into(),
             url: "https://www.bilibili.com".into(),
         }];
-        let bm = query_items("bilibili 哔哩", Category::Bookmarks, None, &[], &bookmarks, &[], &p, 50);
+        let bm = query_items("bilibili 哔哩", Category::Bookmarks, None, &[], &bookmarks, &[], 50);
         assert_eq!(bm.len(), 1, "bookmark pinyin + keyword should match: {bm:?}");
         assert_eq!(bm[0].name, "哔哩哔哩");
     }
 
     #[test]
     fn fuzzy_matches_are_ranked_below_exact_and_literal_results() {
-        let p = Palette::dark();
         let apps = vec![
             AppEntry {
                 name: "report".into(),
@@ -1198,27 +1254,26 @@ mod tests {
                 keywords: String::new(),
             },
         ];
-        let exact = query_items("report", Category::Apps, None, &apps, &[], &[], &p, 50);
+        let exact = query_items("report", Category::Apps, None, &apps, &[], &[], 50);
         assert_eq!(exact[0].name, "report");
-        let fuzzy = query_items("pwsh", Category::Apps, None, &apps, &[], &[], &p, 50);
+        let fuzzy = query_items("pwsh", Category::Apps, None, &apps, &[], &[], 50);
         assert_eq!(fuzzy.len(), 1);
         assert_eq!(fuzzy[0].name, "Windows PowerShell");
     }
 
     #[test]
     fn notes_category_with_empty_query_lists_all_notes_with_pinned_first() {
-        let p = Palette::dark();
         let notes = vec![
             Note { id: 2, text: "普通笔记".into(), created_at: 200, pinned: false, pin_explicit: true, description: String::new() },
             Note { id: 1, text: "固定笔记".into(), created_at: 100, pinned: true, pin_explicit: true, description: String::new() },
         ];
-        let listed = query_items("", Category::Notes, None, &[], &[], &notes, &p, 50);
+        let listed = query_items("", Category::Notes, None, &[], &[], &notes, 50);
         assert_eq!(listed.len(), 2);
         assert!(listed[0].pinned, "pinned note should be listed first");
         assert_eq!(listed[0].clipboard_text.as_deref(), Some("固定笔记"));
         assert!(!listed[1].pinned);
-        assert!(query_items("", Category::All, None, &[], &[], &notes, &p, 50).is_empty());
-        assert!(query_items("", Category::Files, None, &[], &[], &notes, &p, 50).is_empty());
+        assert!(query_items("", Category::All, None, &[], &[], &notes, 50).is_empty());
+        assert!(query_items("", Category::Files, None, &[], &[], &notes, 50).is_empty());
     }
 
 }

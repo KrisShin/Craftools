@@ -26,14 +26,13 @@ pub struct HotkeyConfig {
     pub awake: String,
     #[serde(default)]
     pub settings: String,
+    /// 开启/关闭 LocalSend 局域网互传服务（默认未绑定，避免占用既有组合键）。
     #[serde(default)]
-    pub theme: String,
+    pub drop: String,
     #[serde(default)]
     pub rebuild: String,
     #[serde(default)]
     pub update: String,
-    #[serde(default)]
-    pub quit: String,
 }
 
 fn default_search() -> String {
@@ -50,17 +49,17 @@ fn default_record() -> String {
 }
 
 /// 全部可自定义动作的 id 列表（用于 UI 与托盘线程注册顺序保持一致）。
-pub const HOTKEY_ACTIONS: [&str; 10] = [
+/// 深色/浅色主题切换与退出 Craftools 已移出可自定义快捷键范围。
+pub const HOTKEY_ACTIONS: [&str; 9] = [
     "search",
     "screenshot",
     "pin",
     "record",
     "awake",
     "settings",
-    "theme",
+    "drop",
     "rebuild",
     "update",
-    "quit",
 ];
 
 impl Default for HotkeyConfig {
@@ -72,10 +71,9 @@ impl Default for HotkeyConfig {
             record: default_record(),
             awake: String::new(),
             settings: String::new(),
-            theme: String::new(),
+            drop: String::new(),
             rebuild: String::new(),
             update: String::new(),
-            quit: String::new(),
         }
     }
 }
@@ -99,10 +97,9 @@ impl HotkeyConfig {
             "record" => &self.record,
             "awake" => &self.awake,
             "settings" => &self.settings,
-            "theme" => &self.theme,
+            "drop" => &self.drop,
             "rebuild" => &self.rebuild,
             "update" => &self.update,
-            "quit" => &self.quit,
             _ => "",
         }
     }
@@ -116,10 +113,9 @@ impl HotkeyConfig {
             "record" => self.record = binding,
             "awake" => self.awake = binding,
             "settings" => self.settings = binding,
-            "theme" => self.theme = binding,
+            "drop" => self.drop = binding,
             "rebuild" => self.rebuild = binding,
             "update" => self.update = binding,
-            "quit" => self.quit = binding,
             _ => return false,
         }
         true
@@ -339,9 +335,11 @@ mod tests {
             assert_eq!(cfg.binding(id), binding);
         }
         assert!(!cfg.set_binding("missing", "F2".into()));
+        assert!(!cfg.set_binding("theme", "F2".into()), "主题切换不再是可自定义动作");
+        assert!(!cfg.set_binding("quit", "F2".into()), "退出不再是可自定义动作");
         assert_eq!(cfg.active_bindings().len(), HOTKEY_ACTIONS.len());
-        cfg.set_binding("quit", String::new());
-        assert!(cfg.active_bindings().iter().all(|(id, _)| *id != "quit"));
+        cfg.set_binding("update", String::new());
+        assert!(cfg.active_bindings().iter().all(|(id, _)| *id != "update"));
     }
 
     #[test]
@@ -350,7 +348,20 @@ mod tests {
         let cfg: HotkeyConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.search, "Alt+Space");
         assert_eq!(cfg.awake, "");
-        assert_eq!(cfg.quit, "");
+        assert_eq!(cfg.drop, "");
+        assert_eq!(cfg.update, "");
         assert_eq!(cfg.active_bindings().len(), 4);
+    }
+
+    #[test]
+    fn removed_theme_and_quit_hotkey_fields_are_ignored_on_load() {
+        let json = r#"{"search":"Alt+Space","theme":"Ctrl+T","quit":"Ctrl+Q"}"#;
+        let cfg: HotkeyConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.search, "Alt+Space");
+        assert!(!HOTKEY_ACTIONS.contains(&"theme"));
+        assert!(!HOTKEY_ACTIONS.contains(&"quit"));
+        let active = cfg.active_bindings();
+        assert_eq!(active.len(), 4);
+        assert!(active.iter().all(|(id, _)| *id != "theme" && *id != "quit"));
     }
 }

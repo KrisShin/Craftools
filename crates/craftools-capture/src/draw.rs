@@ -226,12 +226,15 @@ pub unsafe fn measure_text(hdc: HDC, font: HFONT, text: &str) -> (i32, i32) {
 
 /// 在当前 DC 上用指定字体、颜色和标志绘制文本（用于工具条/提示）。
 ///
+/// 仅用于界面文案：绘制前按当前界面语言翻译；标注正文等用户文本走 `draw_text_line`。
+///
 /// # Safety
 /// `hdc` 必须是有效的 DC。
 pub unsafe fn draw_text_in_rect(hdc: HDC, font: HFONT, color: COLORREF, mut rc: RECT, text: &str, format: DRAW_TEXT_FORMAT) {
     if text.is_empty() {
         return;
     }
+    let text = craftools_core::i18n::translate(text);
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     let old_font = if !font.0.is_null() {
         SelectObject(hdc, HGDIOBJ(font.0))

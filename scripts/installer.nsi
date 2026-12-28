@@ -8,6 +8,9 @@ Unicode true
 !ifndef VERSION
   !define VERSION "0.1.0"
 !endif
+!ifndef ARCH
+  !define ARCH "x64"
+!endif
 
 !define APPNAME "Craftools"
 !define APPNAMEWITHVERSION "Craftools v${VERSION}"
@@ -15,9 +18,15 @@ Unicode true
 !define REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Craftools"
 !define DEFAULT_DIR "$LOCALAPPDATA\Programs\Craftools"
 !define PROJECT_ROOT "${__FILEDIR__}\.."
+!ifndef EXE_SOURCE
+  !define EXE_SOURCE "${PROJECT_ROOT}\dist\${EXE_NAME}"
+!endif
+!ifndef OUT_DIR
+  !define OUT_DIR "${PROJECT_ROOT}\Output"
+!endif
 
 Name "${APPNAMEWITHVERSION}"
-OutFile "${PROJECT_ROOT}\Output\Craftools-v${VERSION}-win-x64-setup.exe"
+OutFile "${OUT_DIR}\Craftools-v${VERSION}-win-${ARCH}-setup.exe"
 InstallDir "${DEFAULT_DIR}"
 InstallDirRegKey HKCU "${REG_KEY}" "InstallLocation"
 RequestExecutionLevel user
@@ -80,7 +89,7 @@ Section "安装 ${APPNAME}" SecInstall
   Call KillRunning
   SetOutPath "$INSTDIR"
 
-  File "${PROJECT_ROOT}\dist\${EXE_NAME}"
+  File "${EXE_SOURCE}"
   File "${PROJECT_ROOT}\README.md"
   File "${PROJECT_ROOT}\LICENSE"
 

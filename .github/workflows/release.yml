@@ -1,12 +1,16 @@
-# GitHub Actions — 发布 Release 时自动测试与打包（Windows x64）
+# GitHub Actions — 发布 Release 时自动测试与打包（Windows x64；ARM64 尽力而为）
 #
 # 触发：仅发布 GitHub Release（release: published）时触发；push / pull_request / 手动触发均不运行。
-# 流程：测试 → 校验 tag vX.Y.Z 与 Cargo.toml 版本一致 → Release 构建并打包 ZIP + NSIS + MSIX
-#       → 生成并校验 SHA256SUMS.txt → 上传全部资产到该 Release。
+# 流程：测试（tag 与 Cargo.toml 版本一致）→ x64 打包 ZIP + NSIS + MSI + MSIX → publish 上传全部 x64 资产；
+#       同时并行尝试 ARM64 打包（package-arm64 → publish-arm64），任一格式/编译失败只记录并跳过，
+#       不阻塞、不中断 x64 打包与发布。
+#       notify-email 在流程结束后发邮件摘要（SMTP 凭据来自 Secrets ZOHO_MAIL_USER / ZOHO_MAIL_SECRET）。
 # 版本：以 Cargo.toml 的 workspace.package.version 为准；Release tag 必须为 vX.Y.Z 且与之一致。
-# 校验和：SHA256SUMS.txt 包含 zip / setup.exe / msix 三个资产的 SHA-256（更新器按 zip 名查找）。
-# MSIX 包标识默认使用 scripts/build-msix.ps1 的占位值；可在仓库 Variables 配置
-# CRAFTOOLS_MSIX_IDENTITY / CRAFTOOLS_MSIX_PUBLISHER 覆盖为合作伙伴中心预占值。
+# 校验和：SHA256SUMS.txt 包含 x64 zip / setup.exe / msi / msix 四个资产；
+#         ARM64 若有产物则另有 SHA256SUMS-arm64.txt（仅列实际生成的格式）。
+# 可选仓库 Variables：
+#   CRAFTOOLS_MSIX_IDENTITY / CRAFTOOLS_MSIX_PUBLISHER / CRAFTOOLS_MSIX_PUBLISHER_DISPLAY_NAME
+#   邮件收件人固定为 krisshin@qq.com（send-release-summary.ps1 默认值）。
 name: Build and Release
 
 on:
@@ -65,7 +69,7 @@ jobs:
           exit $LASTEXITCODE
 
   package:
-    name: Package (ZIP + NSIS + MSIX)
+    name: Package (ZIP + NSIS + MSI + MSIX)
     needs: test
     runs-on: windows-latest
     steps:
@@ -107,6 +111,17 @@ jobs:
         shell: pwsh
         run: choco install nsis --no-progress -y
 
+      - name: Install WiX 7 (MSI toolchain)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 7.0.0
+          if ($LASTEXITCODE -ne 0) { throw "wix install failed ($LASTEXITCODE)" }
+          $wix = Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe'
+          & $wix eula accept wix7 2>$null | Out-Null
+          & $wix extension add --global WixToolset.Util.wixext/7.0.0
+          if ($LASTEXITCODE -ne 0) { throw "wix util extension install failed ($LASTEXITCODE)" }
+
       - name: Build release zip and SHA256SUMS
         shell: pwsh
         run: |
@@ -119,16 +134,24 @@ jobs:
           pwsh -NoProfile -File .\scripts\build-installer.ps1 -SkipBuild
           exit $LASTEXITCODE
 
+      - name: Build MSI installer (per-user)
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File .\scripts\build-msi.ps1 -SkipBuild
+          exit $LASTEXITCODE
+
       - name: Build MSIX (Microsoft Store package)
         shell: pwsh
         env:
           MSIX_IDENTITY: ${{ vars.CRAFTOOLS_MSIX_IDENTITY }}
           MSIX_PUBLISHER: ${{ vars.CRAFTOOLS_MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.CRAFTOOLS_MSIX_PUBLISHER_DISPLAY_NAME }}
         run: |
           $ErrorActionPreference = 'Stop'
           $params = @{ SkipBuild = $true }
           if ($env:MSIX_IDENTITY) { $params.IdentityName = $env:MSIX_IDENTITY }
           if ($env:MSIX_PUBLISHER) { $params.Publisher = $env:MSIX_PUBLISHER }
+          if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $params.PublisherDisplayName = $env:MSIX_PUBLISHER_DISPLAY_NAME }
           & .\scripts\build-msix.ps1 @params
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -142,19 +165,20 @@ jobs:
           $out = 'Output'
           $zipName = "Craftools-v$version-win-x64.zip"
           $setupName = "Craftools-v$version-win-x64-setup.exe"
+          $msiName = "Craftools-v$version-win-x64.msi"
           $msixName = "Craftools-v$version-win-x64.msix"
           $sumsPath = Join-Path $out 'SHA256SUMS.txt'
-          foreach ($name in @($zipName, $setupName, $msixName, 'SHA256SUMS.txt')) {
+          foreach ($name in @($zipName, $setupName, $msiName, $msixName, 'SHA256SUMS.txt')) {
             $path = if ($name -eq 'SHA256SUMS.txt') { $sumsPath } else { Join-Path $out $name }
             if (-not (Test-Path -LiteralPath $path)) { throw "missing package: $path" }
             if ((Get-Item -LiteralPath $path).Length -le 0) { throw "empty package: $path" }
           }
-          # 把安装包校验和补进 SHA256SUMS.txt（package-release 写 zip，build-msix 追加 msix）。
+          # 把 NSIS 安装包校验和补进 SHA256SUMS.txt（package-release 写 zip，build-msi/build-msix 各自追加）。
           $existing = @(Get-Content -LiteralPath $sumsPath | Where-Object { $_ -notmatch [regex]::Escape($setupName) })
           $setupHash = (Get-FileHash -LiteralPath (Join-Path $out $setupName) -Algorithm SHA256).Hash.ToLower()
           Set-Content -LiteralPath $sumsPath -Value (@($existing) + @("$setupHash  $setupName")) -Encoding ASCII
           $sums = Get-Content -LiteralPath $sumsPath
-          foreach ($name in @($zipName, $setupName, $msixName)) {
+          foreach ($name in @($zipName, $setupName, $msiName, $msixName)) {
             $pattern = '\s+' + [regex]::Escape($name) + '$'
             $line = $sums | Where-Object { $_ -match $pattern } | Select-Object -First 1
             if (-not $line) { throw "SHA256SUMS.txt missing entry for $name" }
@@ -172,6 +196,7 @@ jobs:
           path: |
             Output/Craftools-v*-win-x64.zip
             Output/Craftools-v*-win-x64-setup.exe
+            Output/Craftools-v*-win-x64.msi
             Output/Craftools-v*-win-x64.msix
             Output/SHA256SUMS.txt
 
@@ -198,6 +223,7 @@ jobs:
           $expected = @(
             "Output/Craftools-v$version-win-x64.zip",
             "Output/Craftools-v$version-win-x64-setup.exe",
+            "Output/Craftools-v$version-win-x64.msi",
             "Output/Craftools-v$version-win-x64.msix",
             "Output/SHA256SUMS.txt"
           )
@@ -213,5 +239,187 @@ jobs:
           files: |
             Output/Craftools-v*-win-x64.zip
             Output/Craftools-v*-win-x64-setup.exe
+            Output/Craftools-v*-win-x64.msi
             Output/Craftools-v*-win-x64.msix
             Output/SHA256SUMS.txt
+
+  package-arm64:
+    name: Attempt ARM64 packaging (best effort)
+    needs: test
+    continue-on-error: true
+    runs-on: windows-latest
+    outputs:
+      has_arm64: ${{ steps.arm.outputs.has_arm64 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain (with ARM64 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache cargo target
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-arm64-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-arm64-
+
+      - name: Install NSIS (best effort)
+        continue-on-error: true
+        shell: pwsh
+        run: choco install nsis --no-progress -y
+
+      - name: Install WiX 7 (best effort)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 7.0.0
+          if ($LASTEXITCODE -ne 0) { throw "wix install failed ($LASTEXITCODE)" }
+          $wix = Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe'
+          & $wix eula accept wix7 2>$null | Out-Null
+          & $wix extension add --global WixToolset.Util.wixext/7.0.0
+          if ($LASTEXITCODE -ne 0) { throw "wix util extension install failed ($LASTEXITCODE)" }
+
+      - name: Build ARM64 executable (best effort)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target aarch64-pc-windows-msvc -p craftools-app
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::ARM64 cargo build failed ($LASTEXITCODE); ARM64 packaging will be skipped"
+          }
+          exit 0
+
+      - name: Package ARM64 formats (best effort, never fails)
+        id: arm
+        shell: pwsh
+        env:
+          CRAFTOOLS_MSIX_IDENTITY: ${{ vars.CRAFTOOLS_MSIX_IDENTITY }}
+          CRAFTOOLS_MSIX_PUBLISHER: ${{ vars.CRAFTOOLS_MSIX_PUBLISHER }}
+          CRAFTOOLS_MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.CRAFTOOLS_MSIX_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try {
+            & .\scripts\package-arm64.ps1 -OutDir Output -SkipBuild
+          } catch {
+            Write-Host "::warning::ARM64 packaging threw: $($_.Exception.Message)"
+          }
+          New-Item -ItemType Directory -Force -Path Output | Out-Null
+          if (-not (Test-Path -LiteralPath Output/ARM64-REPORT.txt)) {
+            Set-Content -LiteralPath Output/ARM64-REPORT.txt -Encoding UTF8 -Value @(
+              'Craftools ARM64 best-effort packaging report',
+              'ARM64 packaging step did not produce a report; skipped'
+            )
+          }
+          $has = @(Get-ChildItem Output -Filter 'Craftools-v*-win-arm64.*' -ErrorAction SilentlyContinue).Count -gt 0
+          "has_arm64=$($has.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          exit 0
+
+      - name: Keep ARM64 artifacts (if any)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: craftools-packages-arm64
+          if-no-files-found: ignore
+          path: |
+            Output/Craftools-v*-win-arm64.zip
+            Output/Craftools-v*-win-arm64-setup.exe
+            Output/Craftools-v*-win-arm64.msi
+            Output/Craftools-v*-win-arm64.msix
+            Output/SHA256SUMS-arm64.txt
+            Output/ARM64-REPORT.txt
+
+  publish-arm64:
+    name: Publish ARM64 packages when available
+    needs: [test, package, package-arm64]
+    if: ${{ needs.package-arm64.outputs.has_arm64 == 'true' }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the ARM64 packages
+        uses: actions/download-artifact@v4
+        with:
+          name: craftools-packages-arm64
+          path: Output
+
+      - name: Verify the ARM64 packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ github.ref_name }}'
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw "Release tag must match vX.Y.Z: $tag" }
+          $version = $tag -replace '^[vV]', ''
+          $assets = @(Get-ChildItem Output -Filter "Craftools-v$version-win-arm64.*" -File -ErrorAction SilentlyContinue)
+          if ($assets.Count -eq 0) { throw "no ARM64 packages were produced" }
+          $sumsPath = Join-Path Output 'SHA256SUMS-arm64.txt'
+          if (-not (Test-Path -LiteralPath $sumsPath)) { throw "missing SHA256SUMS-arm64.txt" }
+          $sums = Get-Content -LiteralPath $sumsPath
+          foreach ($file in $assets) {
+            $pattern = '\s+' + [regex]::Escape($file.Name) + '$'
+            $line = $sums | Where-Object { $_ -match $pattern } | Select-Object -First 1
+            if (-not $line) { throw "SHA256SUMS-arm64.txt missing entry for $($file.Name)" }
+            $recorded = ($line -split '\s+')[0]
+            $actual = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLower()
+            if ($recorded -ne $actual) { throw "checksum mismatch for $($file.Name): recorded $recorded, actual $actual" }
+          }
+          Get-ChildItem Output | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload ARM64 packages to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          # ARM64 是尽力而为产物，允许只生成其中部分格式。
+          fail_on_unmatched_files: false
+          overwrite_files: true
+          files: |
+            Output/Craftools-v*-win-arm64.zip
+            Output/Craftools-v*-win-arm64-setup.exe
+            Output/Craftools-v*-win-arm64.msi
+            Output/Craftools-v*-win-arm64.msix
+            Output/SHA256SUMS-arm64.txt
+
+  notify-email:
+    name: Mail the release summary
+    needs: [test, package, publish, package-arm64, publish-arm64]
+    if: ${{ always() && !cancelled() && github.event_name == 'release' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      ZOHO_MAIL_USER: ${{ secrets.ZOHO_MAIL_USER }}
+      ZOHO_MAIL_SECRET: ${{ secrets.ZOHO_MAIL_SECRET }}
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_URL: https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      REPOSITORY: ${{ github.repository }}
+      TEST_RESULT: ${{ needs.test.result }}
+      PACKAGE_RESULT: ${{ needs.package.result }}
+      PUBLISH_RESULT: ${{ needs.publish.result }}
+      ARM_HAS_ARTIFACTS: ${{ needs.package-arm64.outputs.has_arm64 }}
+      ARM_PACKAGE_RESULT: ${{ needs.package-arm64.result }}
+      ARM_PUBLISH_RESULT: ${{ needs.publish-arm64.result }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Send the summary
+        continue-on-error: true
+        shell: pwsh
+        run: ./send-release-summary.ps1

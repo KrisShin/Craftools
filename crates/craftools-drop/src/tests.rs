@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::client::{self, Timeouts};
 use crate::model::{
-    DropEvent, DropOptions, FileMetadata, PrepareUploadResponse, WireInfo, PROTOCOL_VERSION,
+    DeviceInfo, DropCommand, DropEvent, DropOptions, FileMetadata, IncomingFile, IncomingRequest,
+    PrepareUploadResponse, WireInfo, MAX_INLINE_TEXT_PREVIEW_BYTES, PROTOCOL_VERSION,
 };
 use crate::server::expire_idle_session;
 use crate::util::{lock, sha256_hex, unix_now_secs};
@@ -496,6 +497,176 @@ fn prepare_rejects_excessive_file_count_and_invalid_names() {
         );
     }
     assert!(node.svc.snapshot().active_incoming.is_none());
+}
+
+fn wait_incoming_request(rx: &Receiver<DropEvent>, timeout: Duration) -> IncomingRequest {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!("等待 IncomingRequest 超时");
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(DropEvent::IncomingRequest(req)) => return req,
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => panic!("等待 IncomingRequest 超时"),
+            Err(RecvTimeoutError::Disconnected) => panic!("事件通道已关闭"),
+        }
+    }
+}
+
+#[test]
+fn inline_text_detection_requires_single_plain_text_preview_within_limit() {
+    let sender = DeviceInfo {
+        alias: "Peer".to_string(),
+        device_model: None,
+        device_type: "desktop".to_string(),
+        version: PROTOCOL_VERSION.to_string(),
+        fingerprint: "fp".to_string(),
+        port: 53317,
+        protocol: "https".to_string(),
+        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        last_seen: 0,
+    };
+    let file = |name: &str, mime: Option<&str>, preview: Option<String>| IncomingFile {
+        id: "f1".to_string(),
+        file_name: name.to_string(),
+        size: 5,
+        file_type: mime.map(str::to_string),
+        sha256: None,
+        preview,
+    };
+    let request = |files: Vec<IncomingFile>| IncomingRequest {
+        session_id: "s".to_string(),
+        sender: sender.clone(),
+        files,
+        pin_required: false,
+        deadline_unix: 0,
+    };
+    assert_eq!(
+        request(vec![file("uuid.txt", Some("text/plain"), Some("hello".into()))]).inline_text_preview(),
+        Some("hello")
+    );
+    assert_eq!(
+        request(vec![file("uuid.txt", Some("text/plain; charset=utf-8"), Some("hi".into()))]).inline_text_preview(),
+        Some("hi")
+    );
+    assert_eq!(
+        request(vec![file("note.txt", None, Some("plain".into()))]).inline_text_preview(),
+        Some("plain")
+    );
+    assert!(request(vec![file("uuid.txt", Some("text/plain"), None)]).inline_text_preview().is_none());
+    assert!(request(vec![file("uuid.txt", Some("text/plain"), Some(String::new()))])
+        .inline_text_preview()
+        .is_none());
+    assert!(request(vec![file("pic.png", Some("image/png"), Some("base64".into()))])
+        .inline_text_preview()
+        .is_none());
+    assert!(request(vec![
+        file("a.txt", Some("text/plain"), Some("a".into())),
+        file("b.txt", Some("text/plain"), Some("b".into())),
+    ])
+    .inline_text_preview()
+    .is_none());
+    let too_long = "x".repeat(MAX_INLINE_TEXT_PREVIEW_BYTES + 1);
+    assert!(request(vec![file("uuid.txt", Some("text/plain"), Some(too_long))])
+        .inline_text_preview()
+        .is_none());
+}
+
+#[test]
+fn inline_text_message_is_saved_without_upload_and_returns_204() {
+    let node = Node::start("inline-auto", |_| {});
+    let fp = node.fingerprint();
+    let text = "你好，LocalSend 文字消息\n第二行";
+    let mut files = BTreeMap::new();
+    files.insert(
+        "m1".to_string(),
+        FileMetadata {
+            id: "m1".to_string(),
+            file_name: "582d636e-0000-4000-8000-000000000000.txt".to_string(),
+            size: text.len() as u64,
+            file_type: Some("text/plain".to_string()),
+            sha256: None,
+            preview: Some(text.to_string()),
+            metadata: None,
+        },
+    );
+    let resp = prepare(node.port, &fp, files, None);
+    assert_eq!(resp.status, 204, "文字消息应返回 204 无需上传");
+    assert!(resp.body.is_empty());
+    let saved = node
+        .receive_dir
+        .join("582d636e-0000-4000-8000-000000000000.txt");
+    assert_eq!(fs::read(&saved).unwrap(), text.as_bytes());
+    assert!(dir_has_no_part_files(&node.receive_dir));
+    assert!(node.svc.snapshot().active_incoming.is_none());
+    let (ok, err) = wait_incoming_finished(&node.rx, Duration::from_secs(5));
+    assert!(ok);
+    assert!(err.is_none());
+}
+
+#[test]
+fn inline_text_message_shows_preview_before_accept_and_copies_content_after_accept() {
+    let node = Node::start("inline-confirm", |opts| opts.require_confirm = true);
+    let fp = node.fingerprint();
+    let text = "待确认的文字消息";
+    let files = {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "m2".to_string(),
+            FileMetadata {
+                id: "m2".to_string(),
+                file_name: "message.txt".to_string(),
+                size: text.len() as u64,
+                file_type: Some("text/plain".to_string()),
+                sha256: None,
+                preview: Some(text.to_string()),
+                metadata: None,
+            },
+        );
+        files
+    };
+    let port = node.port;
+    let handle = std::thread::spawn(move || prepare(port, &fp, files, None));
+    let request = wait_incoming_request(&node.rx, Duration::from_secs(5));
+    assert_eq!(request.files[0].preview.as_deref(), Some(text));
+    assert_eq!(request.inline_text_preview(), Some(text));
+    assert_eq!(request.files[0].file_type.as_deref(), Some("text/plain"));
+    assert!(!node.receive_dir.join("message.txt").exists());
+
+    node.svc.command(DropCommand::AcceptIncoming(request.session_id.clone()));
+    let resp = handle.join().expect("prepare 线程结束");
+    assert_eq!(resp.status, 204);
+    assert_eq!(fs::read(node.receive_dir.join("message.txt")).unwrap(), text.as_bytes());
+    match wait_for_inline_finished(&node.rx, Duration::from_secs(5)) {
+        (ok, error, inline) => {
+            assert!(ok);
+            assert!(error.is_none());
+            assert_eq!(inline.as_deref(), Some(text));
+        }
+    }
+}
+
+fn wait_for_inline_finished(
+    rx: &Receiver<DropEvent>,
+    timeout: Duration,
+) -> (bool, Option<String>, Option<String>) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!("等待 IncomingFinished 超时");
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(DropEvent::IncomingFinished { ok, error, inline_text, .. }) => {
+                return (ok, error, inline_text)
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => panic!("等待 IncomingFinished 超时"),
+            Err(RecvTimeoutError::Disconnected) => panic!("事件通道已关闭"),
+        }
+    }
 }
 
 #[test]

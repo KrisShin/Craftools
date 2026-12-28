@@ -165,6 +165,7 @@ fn wait_incoming_finished(
             files,
             ok,
             error,
+            ..
         } => (session_id, files, ok, error),
         _ => unreachable!(),
     }

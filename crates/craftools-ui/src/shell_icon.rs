@@ -1,30 +1,43 @@
 //! Windows Shell 图标提取：文件类型（默认打开应用）图标与应用快捷方式/可执行文件图标。
 //!
-//! 通过 `SHGetFileInfoW` 获取系统关联图标（`HICON`），再用 `GetIconInfo` + `GetDIBits`
-//! 转成 32x32 RGBA 供 egui 作为纹理显示。文件按扩展名使用 `SHGFI_USEFILEATTRIBUTES`
-//! 查询关联图标，不访问真实文件/网络；应用按真实路径查询以解析 `.lnk` 与 `.exe` 图标，
-//! 对 WindowsApps 执行别名先解引用符号链接指向真实 exe，避免落到通用可执行文件图标。
+//! 通过 `SHGetFileInfoW` 获取系统关联图标索引，再用系统图标列表 `SHIL_EXTRALARGE`（48px）
+//! 取出 `HICON`，经 `GetIconInfo` + `GetDIBits` 转成 RGBA 供原生位图缓存上传；失败时回退
+//! 到 `SHGFI_ICON | SHGFI_LARGEICON`。文件按扩展名使用 `SHGFI_USEFILEATTRIBUTES` 查询关联
+//! 图标，不访问真实文件/网络；应用按真实路径查询以解析 `.lnk` 与 `.exe` 图标，对 WindowsApps
+//! 执行别名先解引用指向真实 exe，或直接读取打包应用清单中的徽标 PNG 资产。
 //! 提取失败时调用方回退到内置单色 SVG 图标。
+//!
+//! 为什么提取放在全局后台线程而不是 UI 绘制线程：`SHGetFileInfoW` 会进入 Shell/COM，
+//! 遇到慢速图标处理器、网络路径或正在更新的目标程序时可能阻塞数百毫秒甚至更久；把它放在
+//! `paint` 里会冻结整个原生窗口（搜索 `weixin` 命中微信快捷方式时即触发该路径）。同时
+//! `SHGetImageList` 返回的是进程共享的系统图像列表，多线程并发提取并不安全，因此统一由
+//! 单个 STA 工作线程串行执行，UI 线程只投递请求并轮询已完成结果，首帧先显示 SVG 字形。
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::Storage::Packaging::Appx::{
     FindPackagesByPackageFamily, GetPackagePathByFullName, PACKAGE_FILTER_HEAD,
 };
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    SHGetFileInfoW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
+    SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
-pub const SHELL_ICON_SIZE: u32 = 32;
-
+/// Shell 图标位图（RGBA 未预乘）：HICON 提取为 48×48，打包应用徽标保留资产原始尺寸。
 #[derive(Clone, Debug)]
 pub struct ShellIcon {
-    pub size: u32,
+    pub width: u32,
+    pub height: u32,
     pub rgba: Vec<u8>,
 }
 
@@ -61,6 +74,43 @@ fn resolve_app_target(path: &Path) -> PathBuf {
     }
 }
 
+/// 解码 PNG 为 RGBA（8 位直通 alpha）；供打包应用徽标与品牌 Logo 共用。
+pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width, info.height);
+    let pixels = (w as usize).checked_mul(h as usize)?;
+    let raw = &buf[..info.buffer_size()];
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(raw),
+        png::ColorType::Rgb => {
+            for px in raw.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in raw.chunks_exact(2) {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in raw {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        _ => return None,
+    }
+    if rgba.len() < pixels * 4 {
+        return None;
+    }
+    rgba.truncate(pixels * 4);
+    Some((w, h, rgba))
+}
+
 /// 打包应用（MSIX/Store）的 exe 通常没有图标资源，徽标在包清单的
 /// `Square44x44Logo` 资产中；从 exe 向上或直接给定包目录找到 `AppxManifest.xml` 并读取资产。
 fn load_packaged_app_icon(target: &Path) -> Option<ShellIcon> {
@@ -78,14 +128,8 @@ fn load_packaged_app_icon(target: &Path) -> Option<ShellIcon> {
     let asset_root = manifest_dir.join(logo_rel.replace('\\', "/"));
     let file = pick_packaged_logo_variant(&asset_root)?;
     let bytes = std::fs::read(&file).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let size = SHELL_ICON_SIZE;
-    let rgba = if img.width() == size && img.height() == size {
-        img.into_raw()
-    } else {
-        image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3).into_raw()
-    };
-    Some(ShellIcon { size, rgba })
+    let (width, height, rgba) = decode_png_rgba(&bytes)?;
+    Some(ShellIcon { width, height, rgba })
 }
 
 /// WindowsApps 下的执行别名是 `AppExecLink` 重解析点（不是普通符号链接，`read_link`
@@ -180,10 +224,8 @@ fn manifest_logo_path(manifest: &str) -> Option<String> {
     None
 }
 
-/// 选择徽标资产中适合 32px 显示的变体：应用清单里的 `Square44x44Logo.png` 往往没有
-/// 裸文件，而是只提供 `Square44x44Logo.targetsize-48_altform-unplated.png` 这类变体。
-/// 优先无底板/浅色无底板（透明背景）且尺寸接近 48px 的 targetsize 变体，其次普通
-/// targetsize、scale 变体与裸文件。
+/// 选择徽标资产中适合图标显示显示的变体：优先无底板（透明背景）且尺寸接近 48px 的
+/// targetsize 变体，其次普通 targetsize、scale 变体与裸文件。
 fn pick_packaged_logo_variant(asset: &Path) -> Option<PathBuf> {
     let dir = asset.parent()?;
     let stem = asset.file_stem()?.to_string_lossy().to_ascii_lowercase();
@@ -237,10 +279,92 @@ fn pick_packaged_logo_variant(asset: &Path) -> Option<PathBuf> {
     asset.is_file().then(|| asset.to_path_buf())
 }
 
-/// 获取路径的默认 Shell 图标（32x32 RGBA，未预乘）。必须在拥有桌面会话的线程调用。
+fn aumid_from_path(path: &Path) -> Option<&str> {
+    path.to_str().and_then(|s| s.strip_prefix("aumid:"))
+}
+
+/// 异步图标请求：由 UI 线程投递，单线程工作线程按顺序提取。
+struct ShellIconRequest {
+    key: String,
+    path: PathBuf,
+    is_dir: bool,
+    is_app: bool,
+}
+
+#[derive(Default)]
+struct ShellIconServiceState {
+    queued: HashSet<String>,
+    completed: HashMap<String, Option<ShellIcon>>,
+    order: VecDeque<String>,
+}
+
+/// 全局已完成结果上限：每个 48×48 图标约 9 KB，限制条目数避免浏览大量文件后常驻增长。
+const COMPLETED_SHELL_ICON_MAX: usize = 256;
+
+struct ShellIconService {
+    tx: Sender<ShellIconRequest>,
+    state: Arc<Mutex<ShellIconServiceState>>,
+}
+
+fn shell_icon_service() -> &'static ShellIconService {
+    static SERVICE: OnceLock<ShellIconService> = OnceLock::new();
+    SERVICE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ShellIconRequest>();
+        let state = Arc::new(Mutex::new(ShellIconServiceState::default()));
+        let worker_state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("craftools-shell-icons".to_string())
+            .spawn(move || {
+                // 工作线程只初始化一次 STA；系统图像列表由本线程独占访问。
+                let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                let need_uninit = init.is_ok();
+                while let Ok(req) = rx.recv() {
+                    let icon = load_shell_icon(&req.path, req.is_dir, req.is_app);
+                    let mut guard = worker_state.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.queued.remove(&req.key);
+                    guard.completed.insert(req.key.clone(), icon);
+                    guard.order.push_back(req.key);
+                    while guard.order.len() > COMPLETED_SHELL_ICON_MAX {
+                        if let Some(old) = guard.order.pop_front() {
+                            guard.completed.remove(&old);
+                        }
+                    }
+                }
+                if need_uninit {
+                    unsafe { CoUninitialize() };
+                }
+            });
+        ShellIconService { tx, state }
+    })
+}
+
+/// 向全局工作线程投递一次 Shell 图标提取请求；相同键在排队/已完成时直接复用。
+pub(crate) fn request_shell_icon(key: &str, path: &Path, is_dir: bool, is_app: bool) {
+    let service = shell_icon_service();
+    let mut guard = service.state.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.completed.contains_key(key) || guard.queued.contains(key) {
+        return;
+    }
+    guard.queued.insert(key.to_string());
+    let _ = service.tx.send(ShellIconRequest {
+        key: key.to_string(),
+        path: path.to_path_buf(),
+        is_dir,
+        is_app,
+    });
+}
+
+/// 读取已完成的提取结果：外层 `None` 表示仍在排队/提取中，`Some(None)` 表示失败且不重试。
+pub(crate) fn completed_shell_icon(key: &str) -> Option<Option<ShellIcon>> {
+    let service = shell_icon_service();
+    let guard = service.state.lock().unwrap_or_else(|p| p.into_inner());
+    guard.completed.get(key).cloned()
+}
+
+/// 获取路径的默认 Shell 图标（RGBA 未预乘）。必须在拥有桌面会话的线程调用。
 pub fn load_shell_icon(path: &Path, is_dir: bool, is_app: bool) -> Option<ShellIcon> {
     if is_app {
-        if let Some(aumid) = crate::launcher::aumid_from_path(path) {
+        if let Some(aumid) = aumid_from_path(path) {
             let family = aumid.split('!').next().unwrap_or(aumid);
             if let Some(dir) = package_path_for_family(family) {
                 if let Some(icon) = load_packaged_app_icon(&dir) {
@@ -298,6 +422,47 @@ fn load_shell_icon_from_shell(
     // 统一规范为反斜杠后再调用 SHGetFileInfoW。
     let query = query.replace('/', "\\");
     let wide: Vec<u16> = query.encode_utf16().chain(std::iter::once(0)).collect();
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let need_uninit = init.is_ok();
+    let result = load_shell_icon_inner(&wide, attrs, use_attrs);
+    if need_uninit {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+fn load_shell_icon_inner(wide: &[u16], attrs: FILE_FLAGS_AND_ATTRIBUTES, use_attrs: bool) -> Option<ShellIcon> {
+    let mut flags = SHGFI_SYSICONINDEX;
+    if use_attrs {
+        flags |= SHGFI_USEFILEATTRIBUTES;
+    }
+    let mut info = SHFILEINFOW::default();
+    let ok = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            attrs,
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_FLAGS(flags.0),
+        )
+    };
+    if ok != 0 {
+        let hicon = unsafe {
+            SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32)
+                .ok()
+                .and_then(|list| list.GetIcon(info.iIcon, ILD_TRANSPARENT.0).ok())
+        };
+        if let Some(hicon) = hicon {
+            let icon = unsafe { hicon_to_shell_icon(hicon) };
+            unsafe {
+                let _ = DestroyIcon(hicon);
+            }
+            if icon.is_some() {
+                return icon;
+            }
+        }
+    }
+    // 回退：部分路径在 extra-large 图标列表中取不到时，使用传统 large icon（32px）。
     let mut flags = SHGFI_ICON | SHGFI_LARGEICON;
     if use_attrs {
         flags |= SHGFI_USEFILEATTRIBUTES;
@@ -315,18 +480,15 @@ fn load_shell_icon_from_shell(
     if ok == 0 || info.hIcon.0.is_null() {
         return None;
     }
-    let rgba = unsafe { hicon_to_rgba(info.hIcon, SHELL_ICON_SIZE) };
+    let icon = unsafe { hicon_to_shell_icon(info.hIcon) };
     unsafe {
         let _ = DestroyIcon(info.hIcon);
     }
-    rgba.map(|rgba| ShellIcon {
-        size: SHELL_ICON_SIZE,
-        rgba,
-    })
+    icon
 }
 
-/// 将 HICON 渲染为指定尺寸的 RGBA 像素。
-unsafe fn hicon_to_rgba(hicon: HICON, size: u32) -> Option<Vec<u8>> {
+/// 将 HICON 渲染为 RGBA 像素；尺寸取颜色位图实际宽高（通常为 48×48，回退 32×32）。
+unsafe fn hicon_to_shell_icon(hicon: HICON) -> Option<ShellIcon> {
     let mut ii = ICONINFO::default();
     GetIconInfo(hicon, &mut ii).ok()?;
     let cleanup = |ii: &ICONINFO| {
@@ -341,11 +503,26 @@ unsafe fn hicon_to_rgba(hicon: HICON, size: u32) -> Option<Vec<u8>> {
         cleanup(&ii);
         return None;
     }
+    let mut bmp = BITMAP::default();
+    let object_ok = GetObjectW(
+        HGDIOBJ(ii.hbmColor.0),
+        std::mem::size_of::<BITMAP>() as i32,
+        Some((&mut bmp as *mut BITMAP).cast()),
+    );
+    let (w, h) = if object_ok > 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
+        (bmp.bmWidth as u32, bmp.bmHeight as u32)
+    } else {
+        (32, 32)
+    };
+    if w > 256 || h > 256 {
+        cleanup(&ii);
+        return None;
+    }
     let mut bmi_color = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size as i32,
-            biHeight: -(size as i32),
+            biWidth: w as i32,
+            biHeight: -(h as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -353,7 +530,7 @@ unsafe fn hicon_to_rgba(hicon: HICON, size: u32) -> Option<Vec<u8>> {
         },
         bmiColors: [RGBQUAD::default(); 1],
     };
-    let mut color = vec![0u32; (size * size) as usize];
+    let mut color = vec![0u32; (w * h) as usize];
     let screen_dc = GetDC(None);
     if screen_dc.0.is_null() {
         cleanup(&ii);
@@ -364,7 +541,7 @@ unsafe fn hicon_to_rgba(hicon: HICON, size: u32) -> Option<Vec<u8>> {
         mem_dc,
         ii.hbmColor,
         0,
-        size,
+        h,
         Some(color.as_mut_ptr() as *mut core::ffi::c_void),
         &mut bmi_color,
         DIB_RGB_COLORS,
@@ -382,8 +559,8 @@ unsafe fn hicon_to_rgba(hicon: HICON, size: u32) -> Option<Vec<u8>> {
         let mut bmi_mask = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size as i32,
-                biHeight: -(size as i32),
+                biWidth: w as i32,
+                biHeight: -(h as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -391,12 +568,12 @@ unsafe fn hicon_to_rgba(hicon: HICON, size: u32) -> Option<Vec<u8>> {
             },
             bmiColors: [RGBQUAD::default(); 1],
         };
-        mask = vec![0u32; (size * size) as usize];
+        mask = vec![0u32; (w * h) as usize];
         let _ = GetDIBits(
             mem_dc,
             ii.hbmMask,
             0,
-            size,
+            h,
             Some(mask.as_mut_ptr() as *mut core::ffi::c_void),
             &mut bmi_mask,
             DIB_RGB_COLORS,
@@ -406,8 +583,8 @@ unsafe fn hicon_to_rgba(hicon: HICON, size: u32) -> Option<Vec<u8>> {
     ReleaseDC(None, screen_dc);
     cleanup(&ii);
 
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for i in 0..(size * size) as usize {
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for i in 0..(w * h) as usize {
         let px = color[i];
         let (b, g, r) = ((px & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, ((px >> 16) & 0xFF) as u8);
         let a = if has_alpha {
@@ -426,7 +603,7 @@ unsafe fn hicon_to_rgba(hicon: HICON, size: u32) -> Option<Vec<u8>> {
         rgba[i * 4 + 2] = b;
         rgba[i * 4 + 3] = a;
     }
-    Some(rgba)
+    Some(ShellIcon { width: w, height: h, rgba })
 }
 
 #[cfg(test)]
@@ -439,7 +616,7 @@ mod tests {
     static SHELL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn system_console_and_anaconda_shortcut_icons_are_extracted() {
+    fn system_console_and_shortcut_icons_are_extracted() {
         let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let appdata = std::env::var("APPDATA").unwrap_or_default();
         let candidates = [
@@ -453,8 +630,9 @@ mod tests {
             }
             let icon = load_shell_icon(&path, false, true)
                 .unwrap_or_else(|| panic!("icon missing for {}", path.display()));
+            assert!(icon.width > 0 && icon.height > 0);
             assert!(
-                icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+                icon.rgba.chunks_exact(4).any(|px| px[3] > 0),
                 "icon for {} is fully transparent",
                 path.display()
             );
@@ -496,20 +674,6 @@ mod tests {
     }
 
     #[test]
-    fn packaged_windowsapps_alias_exposes_a_visible_icon() {
-        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(local) = std::env::var("LOCALAPPDATA") else {
-            return;
-        };
-        let alias = PathBuf::from(local).join("Microsoft/WindowsApps/claude-desktop-msstore.exe");
-        if !alias.exists() {
-            return;
-        }
-        let icon = load_shell_icon(&alias, false, true).expect("packaged app should expose icon");
-        assert!(icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
-    }
-
-    #[test]
     fn shell_extracts_icon_for_registered_file_association_and_shortcut() {
         let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 真实已注册扩展名文件应拿到默认应用图标，而不是只有通用白页。
@@ -519,7 +683,7 @@ mod tests {
         let txt = dir.join("probe.html");
         std::fs::write(&txt, b"<html></html>").unwrap();
         let icon = load_shell_icon(&txt, false, false).expect("html should have associated icon");
-        assert!(icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        assert!(icon.rgba.chunks_exact(4).any(|p| p[3] > 0));
         let _ = std::fs::remove_dir_all(&dir);
 
         // 开始菜单快捷方式应按目标程序图标渲染。
@@ -538,8 +702,22 @@ mod tests {
         }
         if let Some(lnk) = shortcut {
             let icon = load_shell_icon(&lnk, false, true).expect("shortcut should expose an icon");
-            assert!(icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+            assert!(icon.rgba.chunks_exact(4).any(|p| p[3] > 0));
         }
+    }
+
+    #[test]
+    fn packaged_windowsapps_alias_exposes_a_visible_icon() {
+        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(local) = std::env::var("LOCALAPPDATA") else {
+            return;
+        };
+        let alias = PathBuf::from(local).join("Microsoft/WindowsApps/claude-desktop-msstore.exe");
+        if !alias.exists() {
+            return;
+        }
+        let icon = load_shell_icon(&alias, false, true).expect("packaged app should expose icon");
+        assert!(icon.rgba.chunks_exact(4).any(|p| p[3] > 0));
     }
 
     fn find_first_lnk(dir: &Path, depth: usize) -> Option<PathBuf> {
@@ -557,21 +735,5 @@ mod tests {
             }
         }
         dirs.into_iter().find_map(|d| find_first_lnk(&d, depth + 1))
-    }
-
-    #[test]
-    fn shell_extracts_icon_for_real_system_executable_offline() {
-        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let path = Path::new(r"C:\Windows\explorer.exe");
-        if !path.exists() {
-            return;
-        }
-        let icon = load_shell_icon(path, false, true).expect("explorer.exe should expose an icon");
-        assert_eq!(icon.size, SHELL_ICON_SIZE);
-        assert_eq!(icon.rgba.len(), (SHELL_ICON_SIZE * SHELL_ICON_SIZE * 4) as usize);
-        assert!(
-            icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
-            "icon must not be fully transparent"
-        );
     }
 }

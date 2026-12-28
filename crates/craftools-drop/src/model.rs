@@ -35,6 +35,8 @@ pub const MAX_QUERY_BYTES: usize = 8 * 1024;
 pub const MAX_FILENAME_BYTES: usize = 255;
 /// 接收目录磁盘余量下限，避免刚写完 Metadata 就把目标盘写满。
 pub const DISK_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
+/// LocalSend 文字消息内联在 prepare-upload `preview` 字段中的最大字节数（兼容旧版 64 KiB 限制）。
+pub const MAX_INLINE_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
 
 /// 服务启动参数。默认关闭由调用方（配置/UI）决定，`DropService` 本身不读配置文件。
 #[derive(Clone, Debug)]
@@ -106,6 +108,8 @@ pub struct IncomingFile {
     pub size: u64,
     pub file_type: Option<String>,
     pub sha256: Option<String>,
+    /// LocalSend 文字消息内联预览（原始 UTF-8 文本，非 base64）；普通文件为 None。
+    pub preview: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +120,40 @@ pub struct IncomingRequest {
     pub pin_required: bool,
     /// 确认等待截止时间（Unix 秒）。
     pub deadline_unix: u32,
+}
+
+impl IncomingRequest {
+    /// 识别 LocalSend 文字消息：单文件、`text/plain`（或 .txt）且带非空内联 preview。
+    /// 官方客户端以随机 UUID 文件名的形式发送文字消息，preview 即完整文本，无需再上传文件。
+    pub fn inline_text_preview(&self) -> Option<&str> {
+        if self.files.len() != 1 {
+            return None;
+        }
+        let file = &self.files[0];
+        let preview = file.preview.as_deref()?;
+        if preview.is_empty() || preview.len() > MAX_INLINE_TEXT_PREVIEW_BYTES {
+            return None;
+        }
+        let mime = file
+            .file_type
+            .as_deref()
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let txt_name = file.file_name.to_ascii_lowercase().ends_with(".txt");
+        if mime == "text/plain" || (mime.is_empty() && txt_name) {
+            Some(preview)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_inline_text_message(&self) -> bool {
+        self.inline_text_preview().is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -148,6 +186,8 @@ pub enum DropEvent {
         files: Vec<PathBuf>,
         ok: bool,
         error: Option<String>,
+        /// 文字消息内联文本（成功接收时携带，用于复制到剪贴板与界面预览）。
+        inline_text: Option<String>,
     },
     OutgoingFinished {
         session_id: String,

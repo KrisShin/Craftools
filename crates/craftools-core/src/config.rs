@@ -63,12 +63,22 @@ pub struct AppConfig {
     /// 预留：可选组件包远程清单地址（当前版本尚未读取，默认使用内置清单）
     #[serde(default)]
     pub pack_manifest_url: Option<String>,
-    /// 界面主题：`dark` 或 `light`
+    /// 界面主题偏好：`system`（跟随系统）/ `dark` / `light`；未知值按 `dark` 处理
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 界面语言偏好：`system`（跟随系统，非简体中文系统默认英文）/ `zh-CN` / `en-US`；
+    /// 未知值按 `system` 处理。
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
     /// 液态玻璃效果开关（关闭为普通亚克力毛玻璃）
     #[serde(default = "default_liquid_glass")]
     pub liquid_glass: bool,
+    /// 背景不透明度（0–100，默认 50 保持当前低不透明度着色玻璃；0 最通透，100 最实）
+    #[serde(default = "default_background_opacity")]
+    pub background_opacity: u8,
+    /// 背景模糊强度（0–100，默认 60；0 关闭，1–100 逐级增强磨砂模糊观感）
+    #[serde(default = "default_background_blur")]
+    pub background_blur: u8,
     /// 保持唤醒模式：`off` / `system` / `system_and_display`
     #[serde(default = "default_awake_mode")]
     pub awake_mode: String,
@@ -88,6 +98,10 @@ pub struct AppConfig {
     /// 启动器是否保留上一次搜索的查询与结果（关闭后每次隐藏/唤起都会清空）
     #[serde(default = "default_keep_last_results")]
     pub keep_last_results: bool,
+    /// 是否启用系统托盘通知；关闭通知模式后截图、录屏、保持唤醒与 LocalSend 等操作
+    /// 不再显示系统气泡，仅在应用内状态栏/结果面板反馈。
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
     /// 托盘图标左键单击动作：`launcher`（默认）/ `settings` / `screenshot` / `pin` / `record` /
     /// `awake` / `theme` / `rebuild` / `update`；未知值按 `launcher` 处理。
     #[serde(default = "default_tray_click_action")]
@@ -102,14 +116,47 @@ pub struct AppConfig {
     /// 可自定义全局热键
     #[serde(default)]
     pub hotkeys: crate::hotkeys::HotkeyConfig,
+    /// 局域网互传（LocalSend v2.2 兼容）总开关；默认关闭，关闭时不监听端口、不展示发送入口
+    #[serde(default)]
+    pub drop_enabled: bool,
+    /// 局域网互传设备显示名；None 表示使用计算机名（crate 在空值时回落 Craftools）
+    #[serde(default)]
+    pub drop_device_name: Option<String>,
+    /// 局域网互传 TCP/UDP 端口；0 或非法值由应用侧归一化为默认 53317
+    #[serde(default = "default_drop_port")]
+    pub drop_port: u16,
+    /// 局域网互传接收目录；None 表示默认 `%USERPROFILE%\Downloads\Craftools`
+    #[serde(default)]
+    pub drop_receive_dir: Option<String>,
+    /// 接收文件前是否需要人工确认；默认 true
+    #[serde(default = "default_true")]
+    pub drop_require_confirm: bool,
+    /// 局域网互传 PIN（4–8 位数字）；None 或空串表示不启用
+    #[serde(default)]
+    pub drop_pin: Option<String>,
+    /// 是否使用 HTTPS 自签证书与对端指纹校验；默认 true
+    #[serde(default = "default_true")]
+    pub drop_encryption: bool,
 }
 
 fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_ui_language() -> String {
+    "system".to_string()
+}
+
 fn default_liquid_glass() -> bool {
     true
+}
+
+fn default_background_opacity() -> u8 {
+    50
+}
+
+fn default_background_blur() -> u8 {
+    60
 }
 
 fn default_keep_last_results() -> bool {
@@ -130,6 +177,10 @@ fn default_version() -> u32 {
 
 fn default_fps() -> u32 {
     30
+}
+
+fn default_drop_port() -> u16 {
+    53317
 }
 
 fn default_index_roots() -> Vec<String> {
@@ -187,17 +238,28 @@ impl Default for AppConfig {
             record_fps: default_fps(),
             pack_manifest_url: None,
             theme: default_theme(),
+            ui_language: default_ui_language(),
             liquid_glass: default_liquid_glass(),
+            background_opacity: default_background_opacity(),
+            background_blur: default_background_blur(),
             awake_mode: default_awake_mode(),
             awake_minutes: None,
             awake_enabled: false,
             awake_options: default_awake_options(),
             bookmarks: Vec::new(),
             keep_last_results: default_keep_last_results(),
+            notifications_enabled: true,
             tray_click_action: default_tray_click_action(),
             tray_menu_items: Vec::new(),
             start_with_windows: false,
             hotkeys: crate::hotkeys::HotkeyConfig::default(),
+            drop_enabled: false,
+            drop_device_name: None,
+            drop_port: default_drop_port(),
+            drop_receive_dir: None,
+            drop_require_confirm: true,
+            drop_pin: None,
+            drop_encryption: true,
         }
     }
 }
@@ -299,6 +361,54 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_config_without_background_tuning_defaults_to_current_glass() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.background_opacity, 50);
+        assert_eq!(cfg.background_blur, 60);
+        assert_eq!(cfg.ui_language, "system");
+    }
+
+    #[test]
+    fn ui_language_preference_round_trips_through_config() {
+        let cfg = AppConfig {
+            ui_language: "en-US".to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ui_language, "en-US");
+    }
+
+    #[test]
+    fn background_opacity_and_blur_round_trip_through_config() {
+        let cfg = AppConfig {
+            background_opacity: 35,
+            background_blur: 0,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.background_opacity, 35);
+        assert_eq!(back.background_blur, 0);
+    }
+
+    #[test]
+    fn legacy_config_without_notifications_enabled_defaults_to_notifying() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(cfg.notifications_enabled);
+    }
+
+    #[test]
+    fn notifications_can_be_disabled_and_round_trip() {
+        let cfg = AppConfig {
+            notifications_enabled: false,
+            ..AppConfig::default()
+        };
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!back.notifications_enabled);
+    }
 
     #[test]
     fn legacy_config_without_keep_last_results_defaults_to_keeping_results() {
@@ -413,6 +523,50 @@ mod tests {
     fn awake_option_without_enabled_field_defaults_to_enabled() {
         let opt: AwakeOption = serde_json::from_str(r#"{"minutes":90}"#).unwrap();
         assert_eq!(opt, AwakeOption { minutes: 90, enabled: true });
+    }
+
+    #[test]
+    fn drop_settings_default_to_disabled_with_local_send_port_and_confirmation_required() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.drop_enabled);
+        assert_eq!(cfg.drop_device_name, None);
+        assert_eq!(cfg.drop_port, 53317);
+        assert_eq!(cfg.drop_receive_dir, None);
+        assert!(cfg.drop_require_confirm);
+        assert_eq!(cfg.drop_pin, None);
+        assert!(cfg.drop_encryption);
+    }
+
+    #[test]
+    fn legacy_config_without_drop_fields_loads_safe_drop_defaults() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(!cfg.drop_enabled);
+        assert_eq!(cfg.drop_port, 53317);
+        assert!(cfg.drop_require_confirm);
+        assert!(cfg.drop_encryption);
+        assert_eq!(cfg.drop_pin, None);
+    }
+
+    #[test]
+    fn drop_settings_round_trip_preserves_device_name_pin_and_receive_dir() {
+        let cfg = AppConfig {
+            drop_enabled: true,
+            drop_device_name: Some("书房电脑".to_string()),
+            drop_port: 53318,
+            drop_receive_dir: Some("D:\\Drop".to_string()),
+            drop_require_confirm: false,
+            drop_pin: Some("2468".to_string()),
+            drop_encryption: false,
+            ..Default::default()
+        };
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(back.drop_enabled);
+        assert_eq!(back.drop_device_name.as_deref(), Some("书房电脑"));
+        assert_eq!(back.drop_port, 53318);
+        assert_eq!(back.drop_receive_dir.as_deref(), Some("D:\\Drop"));
+        assert!(!back.drop_require_confirm);
+        assert_eq!(back.drop_pin.as_deref(), Some("2468"));
+        assert!(!back.drop_encryption);
     }
 
     fn temp_config_paths(name: &str) -> (PathBuf, PathBuf) {

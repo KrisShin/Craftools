@@ -22,8 +22,8 @@ use crate::http::{self, Connection, RequestHead, Response};
 use crate::model::{
     validate_wire_info, DeviceInfo, DropEvent, IncomingFile, IncomingRequest, PrepareUploadRequest,
     PrepareUploadResponse, PublicInfoResponse, TransferDirection, TransferProgress, WireInfo,
-    CONFIRM_TIMEOUT, DISK_MARGIN_BYTES, MAX_FILENAME_BYTES, MAX_FILES, MAX_JSON_BODY,
-    SESSION_IDLE_TIMEOUT,
+    CONFIRM_TIMEOUT, DISK_MARGIN_BYTES, MAX_FILENAME_BYTES, MAX_FILES, MAX_INLINE_TEXT_PREVIEW_BYTES,
+    MAX_JSON_BODY, SESSION_IDLE_TIMEOUT,
 };
 use crate::service::Inner;
 use crate::util::{
@@ -71,6 +71,7 @@ pub(crate) struct IncomingFileState {
     pub size: u64,
     pub file_type: Option<String>,
     pub sha256: Option<String>,
+    pub preview: Option<String>,
     pub token: Option<String>,
     pub status: FileStatus,
     pub temp_path: Option<PathBuf>,
@@ -104,12 +105,43 @@ impl IncomingState {
                     size: f.size,
                     file_type: f.file_type.clone(),
                     sha256: f.sha256.clone(),
+                    preview: inline_preview_for_file(f),
                 })
                 .collect(),
             pin_required,
             deadline_unix: self.deadline_unix,
         }
     }
+}
+
+/// 仅保留可安全内联展示的短文本 preview，避免把图片 base64 或超长数据重复带入 UI/事件。
+fn inline_preview_for_file(file: &IncomingFileState) -> Option<String> {
+    let preview = file.preview.as_deref()?;
+    if preview.is_empty() || preview.len() > MAX_INLINE_TEXT_PREVIEW_BYTES {
+        return None;
+    }
+    let mime = file
+        .file_type
+        .as_deref()
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let txt_name = file.file_name.to_ascii_lowercase().ends_with(".txt");
+    if mime == "text/plain" || (mime.is_empty() && txt_name) {
+        Some(preview.to_string())
+    } else {
+        None
+    }
+}
+
+fn inline_text_for_state(state: &IncomingState) -> Option<String> {
+    if state.files.len() != 1 {
+        return None;
+    }
+    inline_preview_for_file(&state.files[0])
 }
 
 pub(crate) fn handle_connection(inner: &Arc<Inner>, stream: TcpStream, peer_ip: IpAddr) {
@@ -287,6 +319,7 @@ fn handle_prepare(
             size: meta.size,
             file_type: meta.file_type.clone(),
             sha256,
+            preview: meta.preview.clone(),
             token: None,
             status: FileStatus::Pending,
             temp_path: None,
@@ -336,6 +369,9 @@ fn handle_prepare(
             discard_incoming_session(inner, &session_id, "接收方未接受", true);
             return Response::text(403, "rejected");
         }
+        if let Some(resp) = try_finish_inline_text(inner, &session_id) {
+            return resp;
+        }
         return prepare_ok_response(inner, &session_id);
     }
 
@@ -352,7 +388,13 @@ fn handle_prepare(
 
     let outcome = wait_for_confirmation(inner, &session_id);
     match outcome {
-        WaitOutcome::Accepted => prepare_ok_response(inner, &session_id),
+        WaitOutcome::Accepted => {
+            if let Some(resp) = try_finish_inline_text(inner, &session_id) {
+                resp
+            } else {
+                prepare_ok_response(inner, &session_id)
+            }
+        }
         WaitOutcome::Rejected => {
             discard_incoming_session(inner, &session_id, "接收方已拒绝", true);
             Response::text(403, "rejected")
@@ -423,6 +465,69 @@ fn wait_for_confirmation(inner: &Inner, session_id: &str) -> WaitOutcome {
     }
 }
 
+/// 文字消息内联 preview 已包含完整内容：接受后直接写文件并返回 204（双方无需上传阶段）。
+fn try_finish_inline_text(inner: &Inner, session_id: &str) -> Option<Response> {
+    let (state, text) = {
+        let mut guard = lock(&inner.active_incoming);
+        let inline = guard.as_ref().and_then(|state| {
+            if state.session_id != session_id
+                || !matches!(state.state, SessionState::Accepted | SessionState::Uploading)
+            {
+                return None;
+            }
+            inline_text_for_state(state)
+        });
+        let Some(text) = inline else {
+            return None;
+        };
+        let state = guard.take()?;
+        (state, text)
+    };
+    cleanup_session_temp_files(&state);
+    inner.remove_progress(session_id);
+    let safe_name = state
+        .files
+        .first()
+        .map(|f| f.safe_name.clone())
+        .unwrap_or_else(|| "message.txt".to_string());
+    match publish_inline_text(&inner.opts.receive_dir, &safe_name, &text) {
+        Ok(path) => {
+            inner.emit(DropEvent::IncomingFinished {
+                session_id: session_id.to_string(),
+                files: vec![path],
+                ok: true,
+                error: None,
+                inline_text: Some(text),
+            });
+            Some(Response::empty(204))
+        }
+        Err(_) => {
+            inner.emit(DropEvent::IncomingFinished {
+                session_id: session_id.to_string(),
+                files: Vec::new(),
+                ok: false,
+                error: Some("保存文字消息失败".to_string()),
+                inline_text: None,
+            });
+            Some(Response::text(500, "failed to save message"))
+        }
+    }
+}
+
+fn publish_inline_text(dir: &Path, safe_name: &str, text: &str) -> io::Result<PathBuf> {
+    let rand = random_hex(8)
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "failed to generate temp name"))?;
+    let temp_path = dir.join(format!(".{rand}.craftools-part"));
+    fs::write(&temp_path, text.as_bytes())?;
+    match publish_file(&temp_path, dir, safe_name) {
+        Ok(path) => Ok(path),
+        Err(err) => {
+            let _ = fs::remove_file(&temp_path);
+            Err(err)
+        }
+    }
+}
+
 fn prepare_ok_response(inner: &Inner, session_id: &str) -> Response {
     let guard = lock(&inner.active_incoming);
     let Some(state) = guard
@@ -470,6 +575,7 @@ fn discard_incoming_session(inner: &Inner, session_id: &str, error: &str, emit: 
                 files: Vec::new(),
                 ok: false,
                 error: Some(error.to_string()),
+                inline_text: None,
             });
         }
     }
@@ -783,6 +889,7 @@ fn handle_upload(
             files: paths,
             ok: true,
             error: None,
+            inline_text: None,
         });
     }
     Response::empty(200)
@@ -889,6 +996,7 @@ pub(crate) fn expire_idle_session(inner: &Inner) -> bool {
         files: Vec::new(),
         ok: false,
         error: Some("接收会话超时".to_string()),
+        inline_text: None,
     });
     true
 }
