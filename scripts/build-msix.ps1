@@ -5,7 +5,7 @@ param(
     [string]$ExePath = "",
     [switch]$SkipBuild,
     [switch]$Mirror,
-    # x64 MSIX 默认把内置组件包（ONNX Runtime + PP-OCRv6 + MI-GAN）打包进 Packs\ 目录，
+    # MSIX 默认把内置组件包（ONNX Runtime + PP-OCRv6 + MI-GAN）打包进 Packs\ 目录，
     # 运行期由应用只读加载，不再联网下载可执行 DLL。仅用于本地调试/特殊构建时可跳过。
     [switch]$SkipRuntime,
     # 可选：直接从已解压的组件包目录复制（例如 %LOCALAPPDATA%\Craftools\packs）；
@@ -22,8 +22,8 @@ param(
 )
 # 构建 Microsoft Store（MSIX）安装包：Craftools-v<version>-win-<arch>.msix。
 # x64 默认读取 target\release\Craftools.exe，并把运行时组件包打进 Packs/（-SkipRuntime 可跳过）；
-# arm64 仅作 CI 尝试，需 -SkipBuild 并传入 -ExePath；因现有 ONNX Runtime 组件包仅为 x64，
-# arm64 MSIX 不内置运行时（运行时会回退系统 OCR）。
+# arm64 需 -SkipBuild 并传入 -ExePath，同样内置运行时组件包：模型来自魔搭组件包，ONNX Runtime
+# 改用官方 ARM64 二进制（魔搭 onnxruntime-cpu 包仅含 x64 DLL，ARM64 进程无法加载）。
 # 说明：
 #   * 包清单声明 windows.startupTask（TaskId=CraftoolsStartup，与 craftools-core
 #     autostart.rs 的 MSIX_TASK_ID 一致），商店版开机自启只能走系统启动任务。
@@ -40,6 +40,18 @@ $script:RuntimePacks = @(
         Sha256 = "8e99cc8d1f4be7e8ae9492df370c85cf22688cc872df73edc77ef52ff57342b0"
         Url = "https://modelscope.cn/models/KrisShin/Craftools-Packs/resolve/master/onnxruntime-cpu-1.20.1.zip"
         Files = @("onnxruntime.dll")
+        # 魔搭组件包仅含 x64 DLL；ARM64 包改用 NuGet 官方 Microsoft.ML.OnnxRuntime 1.20.1 的
+        # win-arm64 原生二进制，按同样的 Packs/onnxruntime-cpu/<version>/ 结构摊平并附许可证。
+        Arm64 = @{
+            Sha256 = "9c32108e9a1c78b090a95c2a219f244dd5f067d4caf68fb0f967103f3f20839c"
+            Url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.1/microsoft.ml.onnxruntime.1.20.1.nupkg"
+            Entries = @{
+                "runtimes/win-arm64/native/onnxruntime.dll" = "onnxruntime.dll"
+                "runtimes/win-arm64/native/onnxruntime_providers_shared.dll" = "onnxruntime_providers_shared.dll"
+                "LICENSE" = "LICENSE"
+                "ThirdPartyNotices.txt" = "ThirdPartyNotices.txt"
+            }
+        }
     },
     @{
         Id = "ppocr-mobile"; Version = "6.0.0"
@@ -56,12 +68,11 @@ $script:RuntimePacks = @(
 )
 
 function Resolve-PackArchive {
-    param([hashtable]$Pack, [string]$CacheDir)
-    $zipName = "$($Pack.Id)-$($Pack.Version).zip"
-    $cachePath = Join-Path $CacheDir $zipName
+    param([hashtable]$Pack, [string]$Url, [string]$Sha256, [string]$CacheName, [string]$CacheDir)
+    $cachePath = Join-Path $CacheDir $CacheName
     if (Test-Path -LiteralPath $cachePath) {
         $cachedHash = (Get-FileHash -LiteralPath $cachePath -Algorithm SHA256).Hash.ToLower()
-        if ($cachedHash -eq $Pack.Sha256.ToLower()) { return $cachePath }
+        if ($cachedHash -eq $Sha256.ToLower()) { return $cachePath }
         Remove-Item -LiteralPath $cachePath -Force
     }
     New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
@@ -69,18 +80,55 @@ function Resolve-PackArchive {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
     Write-Host "Downloading component pack $($Pack.Id) $($Pack.Version) ..."
     $curl = if (Get-Command curl.exe -ErrorAction SilentlyContinue) { "curl.exe" } else { "curl" }
-    & $curl -sS -L --fail --connect-timeout 20 --max-time 600 --retry 2 --retry-delay 2 -o $tmp $Pack.Url
+    & $curl -sS -L --fail --connect-timeout 20 --max-time 600 --retry 2 --retry-delay 2 -o $tmp $Url
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmp)) {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
-        throw "failed to download component pack $($Pack.Id): $($Pack.Url) (curl exit $LASTEXITCODE)"
+        throw "failed to download component pack $($Pack.Id): $Url (curl exit $LASTEXITCODE)"
     }
     $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLower()
-    if ($hash -ne $Pack.Sha256.ToLower()) {
+    if ($hash -ne $Sha256.ToLower()) {
         Remove-Item -LiteralPath $tmp -Force
-        throw "SHA-256 mismatch for component pack $($Pack.Id): expected $($Pack.Sha256), got $hash"
+        throw "SHA-256 mismatch for component pack $($Pack.Id): expected $Sha256, got $hash"
     }
     Move-Item -LiteralPath $tmp -Destination $cachePath -Force
     return $cachePath
+}
+
+# 从压缩包中只取出映射指定的条目并按目标名摊平到组件包目录（ARM64 ONNX Runtime 走 NuGet 包）。
+function Extract-PackEntries {
+    param([string]$Archive, [hashtable]$Entries, [string]$Dest)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        foreach ($entryPath in $Entries.Keys) {
+            $entry = $zip.GetEntry($entryPath)
+            if (-not $entry) { throw "archive $Archive is missing required entry: $entryPath" }
+            $outPath = Join-Path $Dest $Entries[$entryPath]
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $outPath, $true)
+        }
+    }
+    finally { $zip.Dispose() }
+}
+
+# 读取 PE 头的 Machine 字段（0x8664 = x64，0xAA64 = ARM64），防止错误架构的 DLL 被打进包。
+function Get-PeMachine {
+    param([string]$Path)
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $reader = New-Object System.IO.BinaryReader($stream)
+        $stream.Position = 0x3c
+        $peOffset = $reader.ReadInt32()
+        $stream.Position = $peOffset + 4
+        return $reader.ReadUInt16()
+    }
+    finally { $stream.Dispose() }
+}
+
+function Get-PackSource {
+    param([hashtable]$Pack, [string]$Arch)
+    if ($Arch -eq "arm64" -and $Pack.ContainsKey("Arm64")) { return $Pack.Arm64 }
+    return $Pack
 }
 Push-Location $root
 try {
@@ -147,10 +195,7 @@ try {
     Copy-Item (Join-Path $root "LICENSE") (Join-Path $stage "LICENSE") -Force
 
     # MSIX 内置运行时组件包（Packs/<id>/<version>/...），运行期由 craftools-packs 以只读方式发现。
-    $bundleRuntime = ($Arch -eq "x64") -and (-not $SkipRuntime)
-    if ($Arch -ne "x64" -and -not $SkipRuntime) {
-        Write-Warning "ARM64 MSIX skips bundled runtime packs (the existing ONNX Runtime pack is x64 only)"
-    }
+    $bundleRuntime = -not $SkipRuntime
     if ($SkipRuntime) {
         Write-Host "Runtime packs: skipped (-SkipRuntime)"
     } elseif ($bundleRuntime) {
@@ -175,12 +220,25 @@ try {
                 New-Item -ItemType Directory -Force -Path $dest | Out-Null
                 Copy-Item -Path (Join-Path $src "*") -Destination $dest -Recurse -Force
             } else {
-                $archive = Resolve-PackArchive -Pack $pack -CacheDir $cacheDir
-                Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
+                $source = Get-PackSource -Pack $pack -Arch $Arch
+                $isArm64Override = ($Arch -eq "arm64") -and $pack.ContainsKey("Arm64")
+                $cacheName = if ($isArm64Override) { "$($pack.Id)-$($pack.Version)-arm64.nupkg" } else { "$($pack.Id)-$($pack.Version).zip" }
+                $archive = Resolve-PackArchive -Pack $pack -Url $source.Url -Sha256 $source.Sha256 -CacheName $cacheName -CacheDir $cacheDir
+                if ($isArm64Override) {
+                    Extract-PackEntries -Archive $archive -Entries $source.Entries -Dest $dest
+                } else {
+                    Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
+                }
             }
             foreach ($required in $pack.Files) {
                 if (-not (Test-Path -LiteralPath (Join-Path $dest $required))) {
                     throw "component pack $($pack.Id) is missing required file: $required"
+                }
+            }
+            if ($Arch -eq "arm64" -and $pack.Id -eq "onnxruntime-cpu") {
+                $machine = Get-PeMachine -Path (Join-Path $dest "onnxruntime.dll")
+                if ($machine -ne 0xAA64) {
+                    throw ("component pack {0} contains a non-ARM64 onnxruntime.dll (Machine=0x{1:X4})" -f $pack.Id, $machine)
                 }
             }
         }
