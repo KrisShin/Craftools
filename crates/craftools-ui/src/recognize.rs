@@ -742,30 +742,7 @@ pub fn draw_recognize_window(
         TextAlign::Leading,
     );
 
-    // 可编辑文本域
-    let editor_y = hint_y + hint_h + 8.0;
-    let editor_h = (height * 0.23).clamp(88.0, 132.0);
-    let editor_rect = Rect::new(PAD, editor_y, avail_w, editor_h);
-    state.last_editor_rect = editor_rect;
-    let edit_resp = ui.text_editor(
-        editor_id(),
-        &mut state.editor,
-        editor_rect,
-        EditorOptions::multiline("在此编辑识别结果…"),
-    );
-    if edit_resp.changed {
-        state.retokenize();
-    }
-    // 全局 Esc 关闭：放在编辑器处理完本帧输入之后判断，输入法组合中不关闭（交给输入法取消组合）。
-    let esc = input
-        .events
-        .iter()
-        .any(|ev| matches!(ev, InputEvent::KeyDown { vk, .. } if *vk == VK_ESCAPE.0 as u32));
-    if esc && !state.editor.composing_active() {
-        state.close_requested = true;
-    }
-
-    // 操作栏：按宽度自动换行
+    // 操作栏：按宽度自动换行；先于编辑器布局计算，以便窄/小窗口下压缩编辑器高度而不遮住词块区。
     let selected_count = state.selected_count();
     let mut actions = vec![
         ActionSpec {
@@ -822,6 +799,35 @@ pub fn draw_recognize_window(
         })
         .collect();
     let (action_rects, actions_h) = flow_layout(&action_sizes, avail_w, 8.0, 8.0);
+
+    // 可编辑文本域
+    let editor_y = hint_y + hint_h + 8.0;
+    let base_editor_h = (height * 0.23).clamp(88.0, 132.0);
+    let footer_y = height - PAD - 14.0;
+    // 底部至少给词块卡片留 36 DIP（内边距后视口 20 DIP）；空间不足时先压缩编辑器。
+    let fixed_below_editor = 10.0 + actions_h + 6.0 + 24.0 + 22.0;
+    let max_editor_h = footer_y - 4.0 - 36.0 - editor_y - fixed_below_editor;
+    let editor_h = base_editor_h.min(max_editor_h).max(40.0);
+    let editor_rect = Rect::new(PAD, editor_y, avail_w, editor_h);
+    state.last_editor_rect = editor_rect;
+    let edit_resp = ui.text_editor(
+        editor_id(),
+        &mut state.editor,
+        editor_rect,
+        EditorOptions::multiline("在此编辑识别结果…"),
+    );
+    if edit_resp.changed {
+        state.retokenize();
+    }
+    // 全局 Esc 关闭：放在编辑器处理完本帧输入之后判断，输入法组合中不关闭（交给输入法取消组合）。
+    let esc = input
+        .events
+        .iter()
+        .any(|ev| matches!(ev, InputEvent::KeyDown { vk, .. } if *vk == VK_ESCAPE.0 as u32));
+    if esc && !state.editor.composing_active() {
+        state.close_requested = true;
+    }
+
     let actions_y = editor_rect.bottom() + 10.0;
     for (i, action) in actions.iter().enumerate() {
         let rel = action_rects[i];
@@ -869,7 +875,6 @@ pub fn draw_recognize_window(
         p.text_secondary,
         TextAlign::Leading,
     );
-    let footer_y = height - PAD - 14.0;
     let card_top = tokens_heading_y + 18.0 + 4.0;
     let card_bottom = (footer_y - 4.0).max(card_top + 40.0);
     let card = Rect::new(PAD, card_top, avail_w, card_bottom - card_top);
