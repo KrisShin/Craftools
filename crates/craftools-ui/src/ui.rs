@@ -207,6 +207,8 @@ pub struct Ui<'a, 'b> {
     pub state: &'a mut UiState,
     scroll_offset: [f32; 2],
     clip_screen: Option<Rect>,
+    /// 本帧尚未被滚动区域认领的滚轮增量；嵌套滚动时由内层先认领，避免内外层同时滚动。
+    wheel_left: f32,
 }
 
 impl<'a, 'b> Ui<'a, 'b> {
@@ -223,7 +225,16 @@ impl<'a, 'b> Ui<'a, 'b> {
         state.press_occurred = input.left_pressed();
         state.press_handled = false;
         icons.poll_shell_icons(canvas.rt);
-        Self { canvas, palette, icons, input, state, scroll_offset: [0.0, 0.0], clip_screen: None }
+        Self {
+            canvas,
+            palette,
+            icons,
+            input,
+            state,
+            scroll_offset: [0.0, 0.0],
+            clip_screen: None,
+            wheel_left: input.wheel_delta(),
+        }
     }
 
     /// 每帧结束时调用：本帧点击了空白区域则清除文本焦点；恢复默认箭头光标。
@@ -487,37 +498,41 @@ impl<'a, 'b> Ui<'a, 'b> {
     /// 纵向滚动区域：处理滚轮（指针在区域内）、绘制裁剪内容与右侧滚动条。
     /// 闭包收到内容矩形（坐标与传入控件一致，纵向可超过 `viewport` 高度），内容通过
     /// `self.scroll_offset` 平移绘制，控件命中测试自动换算。
+    ///
+    /// 支持嵌套：裁剪矩形按外层当前变换压栈，平移变换在此基础上叠加内层偏移；
+    /// 滚轮增量由内层滚动区域优先认领，只有内层不可滚动时才交给外层。
     pub fn scroll_area<R, F>(&mut self, id: WidgetId, viewport: Rect, content_height: f32, draw: F) -> R
     where
         F: FnOnce(&mut Ui<'a, 'b>, Rect) -> R,
     {
         let max_scroll = (content_height - viewport.h).max(0.0);
         let mut offset = self.state.scroll_offset(id).clamp(0.0, max_scroll);
-        let hovered = self
-            .input
-            .pointer
-            .is_some_and(|(x, y)| viewport.contains(x, y) && self.clip_contains_screen(x, y));
-        let delta = if hovered { self.input.wheel_delta() } else { 0.0 };
-        if delta != 0.0 {
-            offset = (offset - delta).clamp(0.0, max_scroll);
-            self.state.scroll.insert(id, offset);
-        }
+        // viewport 位于当前滚动内容坐标系，指针需先换算到内容坐标再判断悬停。
+        let hovered = self.input.pointer.is_some_and(|(x, y)| {
+            let (px, py) = self.content_point(x, y);
+            viewport.contains(px, py) && self.clip_contains_screen(x, y)
+        });
+        let delta = if hovered && max_scroll > 0.0 { self.wheel_left } else { 0.0 };
         let prev_offset = self.scroll_offset;
         let prev_clip = self.clip_screen;
         self.scroll_offset = [prev_offset[0], prev_offset[1] + offset];
+        // 进入本层时 D2D 变换只含外层偏移，viewport 换算到屏幕坐标即减去外层累计偏移。
+        let viewport_screen = viewport.translate(-prev_offset[0], -prev_offset[1]);
         self.clip_screen = Some(match prev_clip {
-            Some(c) => c.intersect(viewport),
-            None => viewport,
+            Some(c) => c.intersect(viewport_screen),
+            None => viewport_screen,
         });
         let rt = self.canvas.rt;
         let mut prev_transform = Matrix3x2::default();
         unsafe {
             rt.GetTransform(&mut prev_transform);
-            // 裁剪矩形必须在滚动位移变换之前压栈：D2D 会按压栈时的当前变换换算裁剪区域，
-            // 若先设置 -offset 变换再压栈，可视裁剪区会随滚动偏移上移，滚动后内容下半部被整块裁掉。
+            // 裁剪矩形必须在滚动位移变换之前压栈：D2D 按压栈时的当前变换换算裁剪区域；
+            // 当前变换已含外层滚动偏移，因此嵌套层裁剪区自然跟随外层内容。
             let clip = viewport.d2d();
             rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            let t = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: -offset };
+            // 在调用方既有变换上叠加本层偏移，不能直接覆盖成 -offset，
+            // 否则嵌套滚动内容会脱离外层滚动位置（表现为固定在屏幕上并被裁剪遮挡）。
+            let t = Matrix3x2 { M32: prev_transform.M32 - offset, ..prev_transform };
             rt.SetTransform(&t);
         }
         let content_rect = Rect::new(viewport.x, viewport.y, viewport.w, content_height.max(viewport.h));
@@ -525,6 +540,14 @@ impl<'a, 'b> Ui<'a, 'b> {
         unsafe {
             rt.PopAxisAlignedClip();
             rt.SetTransform(&prev_transform);
+        }
+        // 滚轮在闭包绘制结束后才生效：闭包内的嵌套滚动区域先于外层认领增量，
+        // 内容滚动在本帧闭包内的子区域已读过增量，外层若仍未认领即说明指针不在可滚动的内层上。
+        // 偏移到下一帧绘制时生效（一帧延迟不可感知），滚动条则立即反映目标位置。
+        if delta != 0.0 && self.wheel_left != 0.0 {
+            self.wheel_left = 0.0;
+            offset = (offset - delta).clamp(0.0, max_scroll);
+            self.state.set_scroll(id, offset);
         }
         self.scroll_offset = prev_offset;
         self.clip_screen = prev_clip;

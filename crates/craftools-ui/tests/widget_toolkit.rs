@@ -331,3 +331,71 @@ fn offscreen_controls_gallery_renders_rich_pixels_for_dark_and_light() {
         }
     }
 }
+
+#[test]
+fn nested_scroll_area_follows_outer_scroll_and_wheel_scrolls_inner_first() {
+    use craftools_ui::ui::Rect;
+    use craftools_ui::{Ui, WidgetId};
+
+    let outer = WidgetId::new("nested_test_outer");
+    let inner = WidgetId::new("nested_test_inner");
+    let gfx = GfxDevice::new().unwrap();
+    let palette = Palette::for_mode(ThemeMode::Dark);
+    let mut icons = IconCache::new();
+    let mut ui_state = UiState::new();
+    let render = |ui_state: &mut UiState, icons: &mut IconCache, input: &FrameInput| {
+        gfx.render_offscreen(200.0, 200.0, 1.0, Color::TRANSPARENT, |canvas| {
+            let mut ui = Ui::new(canvas, &palette, icons, input, ui_state);
+            ui.scroll_area(outer, Rect::new(0.0, 0.0, 200.0, 200.0), 400.0, |ui, _| {
+                ui.scroll_area(inner, Rect::new(20.0, 100.0, 100.0, 60.0), 120.0, |ui, vp| {
+                    ui.fill_rect(
+                        Rect::new(vp.x + 10.0, vp.y + 40.0, 40.0, 10.0),
+                        Color::from_rgba_unmultiplied(255, 0, 0, 255),
+                    );
+                });
+            });
+            ui.end_frame();
+        })
+        .unwrap()
+    };
+    let red_at = |off: &craftools_ui::Offscreen, x: usize, y: usize| {
+        let px = off.read_rgba().unwrap();
+        let i = (y * 200 + x) * 4;
+        px[i] > 200 && px[i + 1] < 50 && px[i + 2] < 50
+    };
+
+    // 外层滚动 50 DIP 后，内层内容（位于外层内容 y=140）应绘制在屏幕 y=90..100，
+    // 而不是脱离外层滚动停在被裁剪的位置。
+    ui_state.set_scroll_offset(outer, 50.0);
+    let off = render(&mut ui_state, &mut icons, &FrameInput::default());
+    assert!(red_at(&off, 35, 95), "内层内容应随外层滚动上移到屏幕 y≈95");
+    assert!(!red_at(&off, 35, 145), "内层内容不应停留在未滚动的位置");
+
+    // 指针在内层列表上滚轮时只滚动内层，外层保持不动。
+    let wheel = FrameInput {
+        events: vec![InputEvent::Wheel { delta: -20.0, x: 25.0, y: 70.0, modifiers: Modifiers::NONE }],
+        pointer: Some((25.0, 70.0)),
+        pointer_down: false,
+        modifiers: Modifiers::NONE,
+        focused: true,
+    };
+    let _ = render(&mut ui_state, &mut icons, &wheel);
+    let off = render(&mut ui_state, &mut icons, &FrameInput::default());
+    assert_eq!(ui_state.scroll_offset(inner), 20.0);
+    assert_eq!(ui_state.scroll_offset(outer), 50.0);
+    assert!(red_at(&off, 35, 75), "内层内容应在自身滚动后继续上移到屏幕 y≈75");
+
+    // 指针移出内层后滚轮交给外层。
+    let wheel_outer = FrameInput {
+        events: vec![InputEvent::Wheel { delta: -20.0, x: 180.0, y: 180.0, modifiers: Modifiers::NONE }],
+        pointer: Some((180.0, 180.0)),
+        pointer_down: false,
+        modifiers: Modifiers::NONE,
+        focused: true,
+    };
+    let _ = render(&mut ui_state, &mut icons, &wheel_outer);
+    let off = render(&mut ui_state, &mut icons, &FrameInput::default());
+    assert_eq!(ui_state.scroll_offset(outer), 70.0);
+    assert_eq!(ui_state.scroll_offset(inner), 20.0);
+    assert!(red_at(&off, 35, 55), "外层滚动后内层内容应继续上移到屏幕 y≈55");
+}
