@@ -539,6 +539,9 @@ pub struct SettingsModel {
     pub theme_pref: ThemeOption,
     pub system_light: bool,
     pub resolved_theme_light: bool,
+    /// 界面语言偏好：`system` / `zh-CN` / `en-US`。
+    pub ui_language: String,
+    pub ui_language_choices: Vec<TrayChoiceView>,
     /// 是否启用系统托盘通知；关闭后所有操作仅保留应用内状态/结果提示。
     pub notifications_enabled: bool,
     /// 背景不透明度偏好（0–100，默认 50 保持当前低不透明度着色玻璃）。
@@ -595,6 +598,8 @@ impl Default for SettingsModel {
             theme_pref: ThemeOption::Dark,
             system_light: false,
             resolved_theme_light: false,
+            ui_language: "system".to_string(),
+            ui_language_choices: Vec::new(),
             notifications_enabled: true,
             background_opacity: 50,
             background_blur: 60,
@@ -633,6 +638,7 @@ impl Default for SettingsModel {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingsCommand {
     SetTheme(ThemeOption),
+    SetUiLanguage(String),
     SetStartWithWindows(bool),
     SetKeepLastResults(bool),
     SetNotificationsEnabled(bool),
@@ -874,6 +880,17 @@ pub struct SettingsState {
     /// 最近一帧「背景外观」不透明度/模糊滑块矩形（逻辑 DIP），供测试与诊断定位。
     pub last_background_opacity_rect: Rect,
     pub last_background_blur_rect: Rect,
+    /// 最近一帧任何自适应单行标签的最大溢出量（像素，≤0 表示英文长标签均能容纳）；
+    /// 用于离屏英文界面回归测试，避免固定宽度把相邻输入框/滑块盖住。
+    pub last_label_overflow: f32,
+    /// 最近一帧界面语言胶囊按钮矩形（逻辑 DIP），供测试定位。
+    pub last_language_pill_rects: Vec<Rect>,
+    /// 最近一帧「快捷键」页卡片底边与内容底边，供离屏测试断言内容不溢出卡片。
+    pub last_shortcuts_card_bottom: f32,
+    pub last_shortcuts_content_bottom: f32,
+    /// 最近一帧「保持唤醒」页卡片底边与内容底边，供英文长标签换行后的高度回归测试。
+    pub last_awake_card_bottom: f32,
+    pub last_awake_content_bottom: f32,
 }
 
 impl Default for SettingsState {
@@ -941,6 +958,12 @@ impl SettingsState {
             last_video_format_rects: Vec::new(),
             last_background_opacity_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
             last_background_blur_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            last_label_overflow: 0.0,
+            last_language_pill_rects: Vec::new(),
+            last_shortcuts_card_bottom: 0.0,
+            last_shortcuts_content_bottom: 0.0,
+            last_awake_card_bottom: 0.0,
+            last_awake_content_bottom: 0.0,
         }
     }
 
@@ -1106,10 +1129,25 @@ impl SettingsBridge {
 
 // ---------- 绘制辅助 ----------
 
+/// 记录自适应标签文本相对可用宽度的溢出量；<= 0 表示能完整容纳。
+fn track_label_fit(ui: &Ui<'_, '_>, state: &mut SettingsState, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, available_w: f32) {
+    let overflow = ui.measure(text, size, weight) - available_w;
+    if overflow > state.last_label_overflow {
+        state.last_label_overflow = overflow;
+    }
+}
+
 fn wrapped_height(ui: &Ui<'_, '_>, text: &str, w: f32, size: f32, weight: DWRITE_FONT_WEIGHT) -> f32 {
+    // 先翻译再按行测量，保证与 text_wrapped 实际绘制的是同一份文本。
+    let text = craftools_core::i18n::translate(text);
+    wrapped_height_raw(ui, &text, w, size, weight)
+}
+
+/// 不翻译、按原文估算换行高度（用于互传文字消息预览等用户内容）。
+fn wrapped_height_raw(ui: &Ui<'_, '_>, text: &str, w: f32, size: f32, weight: DWRITE_FONT_WEIGHT) -> f32 {
     let mut lines = 0usize;
     for para in text.split('\n') {
-        let tw = ui.measure(para, size, weight);
+        let tw = ui.measure_raw(para, size, weight);
         let n = ((tw + 2.0) / w.max(1.0)).ceil().max(1.0) as usize;
         lines += n;
     }
@@ -1117,10 +1155,17 @@ fn wrapped_height(ui: &Ui<'_, '_>, text: &str, w: f32, size: f32, weight: DWRITE
 }
 
 fn elide(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> String {
+    // 英文界面下按译文截断，否则会按中文宽度截出中文半截文本。
+    let text = craftools_core::i18n::translate(text);
+    elide_raw(ui, text.as_ref(), size, weight, max_w)
+}
+
+/// 不翻译、按原文截断（用于文件名、笔记、设备名等用户内容）。
+fn elide_raw(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> String {
     if max_w <= 12.0 || text.is_empty() {
         return String::new();
     }
-    if ui.measure(text, size, weight) <= max_w {
+    if ui.measure_raw(text, size, weight) <= max_w {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -1130,7 +1175,7 @@ fn elide(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max
         let mid = (lo + hi).div_ceil(2);
         let mut probe: String = chars[..mid].iter().collect();
         probe.push('…');
-        if ui.measure(&probe, size, weight) <= max_w {
+        if ui.measure_raw(&probe, size, weight) <= max_w {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -1209,6 +1254,9 @@ fn pill_row(
         .map(|(label, icon, _)| (pill_width(ui, label, *icon), 28.0))
         .collect();
     let (rects, total_h) = flow_layout(&sizes, max_w, 6.0, 6.0);
+    if id_prefix == "ui_language" {
+        state.last_language_pill_rects = rects.iter().map(|r| r.translate(x, y)).collect();
+    }
     let mut clicked = None;
     for (i, (label, icon, active)) in items.iter().enumerate() {
         let r = rects[i].translate(x, y);
@@ -1290,6 +1338,7 @@ pub fn draw_settings_window(
     }
     let mut ui = Ui::new(canvas, palette, icons, input, ui_state);
     let p = palette;
+    state.last_label_overflow = 0.0;
 
     // 1) 快照 → 本地状态同步
     if state.applied_text_nonce != model.text_sync_nonce || !state.initialised {
@@ -1440,12 +1489,19 @@ pub fn draw_settings_window(
     let body_top = top_bar.bottom() + 8.0;
     let footer_y = height - PAD - FOOTER_H;
     let body_h = (footer_y - 6.0 - body_top).max(120.0);
-    let nav_rect = Rect::new(PAD, body_top, NAV_W, body_h);
+    // 侧边栏宽度随当前语言实际标签宽度伸缩：英文页签（如 Screenshot & Recording）比中文宽，
+    // 固定 184 DIP 会让文字越过页签底框，因此按最长标签计算并保留左右内边距。
+    let max_tab_label_w = SettingsTab::ALL
+        .iter()
+        .map(|tab| ui.measure(tab.label(), 12.5, SEMI))
+        .fold(0.0_f32, f32::max);
+    let nav_w = (max_tab_label_w + 45.0 + 10.0 + 8.0).max(NAV_W).ceil();
+    let nav_rect = Rect::new(PAD, body_top, nav_w, body_h);
     ui.glass(nav_rect, CARD_RADIUS, p.material(Material::Panel));
     state.last_nav_rects.clear();
     let mut item_y = nav_rect.y + 10.0;
     for &tab in &SettingsTab::ALL {
-        let r = Rect::new(nav_rect.x + 8.0, item_y, NAV_W - 16.0, 34.0);
+        let r = Rect::new(nav_rect.x + 8.0, item_y, nav_w - 16.0, 34.0);
         state.last_nav_rects.push((tab, r));
         let active = state.tab == tab;
         let it = ui.interact(nav_id(tab), r, true);
@@ -1466,6 +1522,7 @@ pub fn draw_settings_window(
         let label_color = if active { p.accent_text } else { p.text_secondary };
         let weight = if active { SEMI } else { NORMAL };
         let lw = ui.measure(tab.label(), 12.5, weight);
+        track_label_fit(&ui, state, tab.label(), 12.5, weight, r.w - 37.0);
         ui.text_row(tab.label(), r.x + 37.0, r.y, lw + 8.0, r.h, 12.5, weight, label_color, TextAlign::Leading);
         if it.clicked && !active {
             state.tab = tab;
@@ -1635,13 +1692,49 @@ fn tab_appearance(
         state.push(SettingsCommand::SetTheme(opt));
     }
     cy += 28.0 + 10.0;
+    let system_theme_label = craftools_core::i18n::translate(if model.system_light { "浅色" } else { "深色" });
+    let active_theme_label = craftools_core::i18n::translate(if model.resolved_theme_light { "浅色" } else { "深色" });
     let info = format!(
         "当前系统应用主题：{} · 当前生效主题：{}",
-        if model.system_light { "浅色" } else { "深色" },
-        if model.resolved_theme_light { "浅色" } else { "深色" }
+        system_theme_label,
+        active_theme_label
     );
     ui.text_row(&info, x + CARD_PAD, cy, inner_w, 18.0, 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
     y += h + GAP;
+
+    // 界面语言：默认跟随系统（非简体中文系统使用英文），可手动指定并即时生效
+    let lang_desc = "「跟随系统」在系统不是简体中文时默认使用英文界面；也可手动指定简体中文或 English，切换后立即生效并保存。";
+    let ld_h = wrapped_height(ui, lang_desc, inner_w, 11.0, NORMAL);
+    let lh = CARD_PAD + 28.0 + 8.0 + ld_h + 10.0 + 28.0 + CARD_PAD;
+    card(ui, p, x, y, w, lh);
+    cy = y + CARD_PAD;
+    card_header(ui, p, SettingsTab::Appearance.icon_slot(), "界面语言", x + CARD_PAD, cy);
+    cy += 28.0 + 8.0;
+    ui.text_wrapped(lang_desc, Rect::new(x + CARD_PAD, cy, inner_w, ld_h), 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+    cy += ld_h + 10.0;
+    let default_langs = [("system", "跟随系统"), ("zh-CN", "简体中文"), ("en-US", "English")];
+    let lang_items: Vec<(String, Option<IconSlot>, bool)> = if model.ui_language_choices.is_empty() {
+        default_langs
+            .iter()
+            .map(|(v, l)| ((*l).to_string(), None, *v == model.ui_language))
+            .collect()
+    } else {
+        model
+            .ui_language_choices
+            .iter()
+            .map(|c| (c.label.clone(), None, c.value == model.ui_language))
+            .collect()
+    };
+    let (lang_clicked, _) = pill_row(ui, state, "ui_language", &lang_items, x + CARD_PAD, cy, inner_w);
+    if let Some(i) = lang_clicked {
+        let value = model
+            .ui_language_choices
+            .get(i)
+            .map(|c| c.value.clone())
+            .unwrap_or_else(|| default_langs[i.min(default_langs.len() - 1)].0.to_string());
+        state.push(SettingsCommand::SetUiLanguage(value));
+    }
+    y += lh + GAP;
 
     // 2) 背景外观：不透明度与模糊强度滑块实时预览并持久化
     let bg_desc = "统一调整启动器、设置页、预览与接收确认小窗的底层背景层不透明度与实时模糊；默认 50% / 60%。不透明度越高底色越实；模糊 0 关闭，1–100 逐级增强窗口背后内容的实时模糊（由轻到强）。";
@@ -1654,10 +1747,16 @@ fn tab_appearance(
     cy += 28.0 + 8.0;
     ui.text_wrapped(bg_desc, Rect::new(x + CARD_PAD, cy, inner_w, bd_h), 11.0, NORMAL, p.text_muted, TextAlign::Leading);
     cy += bd_h + 10.0;
-    let bg_label_w = 104.0;
+    let bg_label_max = ["背景不透明度", "背景模糊"]
+        .iter()
+        .map(|l| ui.measure(l, 12.0, NORMAL))
+        .fold(0.0_f32, f32::max);
+    let bg_label_w = (bg_label_max + 16.0).max(72.0);
     let bg_slider_x = x + CARD_PAD + bg_label_w;
-    let bg_slider_w = (inner_w - bg_label_w).max(160.0);
-    ui.text_row("背景不透明度", x + CARD_PAD, cy, bg_label_w, slider_row_h, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
+    let bg_slider_w = (inner_w - bg_label_w).max(120.0);
+    let opacity_label_r = Rect::new(x + CARD_PAD, cy, bg_label_w, slider_row_h);
+    track_label_fit(ui, state, "背景不透明度", 12.0, NORMAL, bg_label_w - 16.0);
+    ui.text_row("背景不透明度", opacity_label_r.x, opacity_label_r.y, opacity_label_r.w, opacity_label_r.h, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
     let mut op_frac = state.local_bg_opacity as f32 / 100.0;
     let op_label = format!("{}%", state.local_bg_opacity);
     let opacity_rect = Rect::new(bg_slider_x, cy, bg_slider_w, slider_row_h);
@@ -1678,10 +1777,12 @@ fn tab_appearance(
         }
     }
     cy += slider_row_h + 8.0;
-    ui.text_row("背景模糊", x + CARD_PAD, cy, bg_label_w, slider_row_h, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
+    let blur_label_r = Rect::new(x + CARD_PAD, cy, bg_label_w, slider_row_h);
+    track_label_fit(ui, state, "背景模糊", 12.0, NORMAL, bg_label_w - 16.0);
+    ui.text_row("背景模糊", blur_label_r.x, blur_label_r.y, blur_label_r.w, blur_label_r.h, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
     let mut bl_frac = state.local_bg_blur as f32 / 100.0;
     let bl_text = if state.local_bg_blur == 0 {
-        "关闭".to_string()
+        "不启用".to_string()
     } else if state.local_bg_blur < 34 {
         format!("{}% · 轻", state.local_bg_blur)
     } else if state.local_bg_blur < 67 {
@@ -1826,12 +1927,12 @@ fn tab_launcher(
     for (i, bm) in model.bookmarks.iter().enumerate() {
         let btn = 26.0;
         let del_r = Rect::new(x + w - CARD_PAD - btn, cy + 1.0, btn, btn);
-        let name_w = ui.measure(&bm.name, 12.5, SEMI).min(inner_w * 0.4);
-        ui.text_row(&elide(ui, &bm.name, 12.5, SEMI, name_w), ix, cy, name_w, 28.0, 12.5, SEMI, p.text, TextAlign::Leading);
-        let url_x = ix + name_w.min(ui.measure(&bm.name, 12.5, SEMI)) + 10.0;
+        let name_w = ui.measure_raw(&bm.name, 12.5, SEMI).min(inner_w * 0.4);
+        ui.text_row_raw(&elide_raw(ui, &bm.name, 12.5, SEMI, name_w), ix, cy, name_w, 28.0, 12.5, SEMI, p.text, TextAlign::Leading);
+        let url_x = ix + name_w.min(ui.measure_raw(&bm.name, 12.5, SEMI)) + 10.0;
         let url_w = (del_r.x - 8.0 - url_x).max(20.0);
-        let url = elide(ui, &bm.url, 11.5, NORMAL, url_w);
-        ui.text_row(&url, url_x, cy, url_w, 28.0, 11.5, NORMAL, p.text_muted, TextAlign::Leading);
+        let url = elide_raw(ui, &bm.url, 11.5, NORMAL, url_w);
+        ui.text_row_raw(&url, url_x, cy, url_w, 28.0, 11.5, NORMAL, p.text_muted, TextAlign::Leading);
         if ui.icon_button(item_id("bm_del", i), del_r, IconSlot::RowActionDelete, true).clicked {
             remove = Some(i);
         }
@@ -1904,12 +2005,12 @@ fn tab_launcher(
         }
         let avail = (edit_r.x - 8.0 - sx).max(20.0);
         let summary_w = (avail * 0.45).max(20.0);
-        let summary = elide(ui, &n.summary, 12.5, SEMI, summary_w);
-        ui.text_row(&summary, sx, cy, summary_w, 28.0, 12.5, SEMI, p.text, TextAlign::Leading);
-        let detail_x = sx + ui.measure(&summary, 12.5, SEMI).min(summary_w) + 8.0;
+        let summary = elide_raw(ui, &n.summary, 12.5, SEMI, summary_w);
+        ui.text_row_raw(&summary, sx, cy, summary_w, 28.0, 12.5, SEMI, p.text, TextAlign::Leading);
+        let detail_x = sx + ui.measure_raw(&summary, 12.5, SEMI).min(summary_w) + 8.0;
         let detail_w = (edit_r.x - 8.0 - detail_x).max(10.0);
-        let detail = elide(ui, &n.detail, 11.5, NORMAL, detail_w);
-        ui.text_row(&detail, detail_x, cy, detail_w, 28.0, 11.5, NORMAL, p.text_muted, TextAlign::Leading);
+        let detail = elide_raw(ui, &n.detail, 11.5, NORMAL, detail_w);
+        ui.text_row_raw(&detail, detail_x, cy, detail_w, 28.0, 11.5, NORMAL, p.text_muted, TextAlign::Leading);
         if ui.icon_button(item_id("note_edit", n.id), edit_r, IconSlot::RowActionEdit, true).clicked {
             edit_id = Some(n.id);
         }
@@ -2206,11 +2307,14 @@ fn tab_capture(
     let def_r = format!("默认：{}", model.recording_default);
     ui.text_row(&elide(ui, &def_r, 11.0, NORMAL, inner_w), ix, cy, inner_w, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
     cy += 16.0 + 10.0;
+    let fps_title = "录屏帧率";
+    let fps_label_w = ui.measure(fps_title, 12.0, NORMAL) + 10.0;
+    track_label_fit(ui, state, fps_title, 12.0, NORMAL, fps_label_w - 10.0);
+    ui.text_row(fps_title, ix, cy, fps_label_w, 28.0, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
+    let slider_w = (inner_w - fps_label_w).clamp(120.0, 420.0);
     let fps_label = format!("{} fps", state.local_fps);
-    ui.text_row("录屏帧率", ix, cy, 70.0, 28.0, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
-    let slider_w = (inner_w - 76.0).min(420.0);
     let mut frac = ((state.local_fps.clamp(15, 60) as f32) - 15.0) / 45.0;
-    let changed = ui.slider(action_id("record_fps"), Rect::new(ix + 76.0, cy, slider_w, 28.0), &mut frac, Some(&fps_label)).changed;
+    let changed = ui.slider(action_id("record_fps"), Rect::new(ix + fps_label_w, cy, slider_w, 28.0), &mut frac, Some(&fps_label)).changed;
     if changed {
         let fps = (15.0 + frac * 45.0).round().clamp(15.0, 60.0) as u32;
         if fps != state.local_fps {
@@ -2538,7 +2642,10 @@ fn tab_video(
         None => "尚未载入视频".to_string(),
     };
     let tool_h = 32.0;
-    ui.text_row("视频编辑", ix, y + 2.0, 70.0, 28.0, 14.5, SEMI, p.text, TextAlign::Leading);
+    let video_title = "视频编辑";
+    let video_title_w = ui.measure(video_title, 14.5, SEMI);
+    ui.text_row(video_title, ix, y + 2.0, video_title_w + 4.0, 28.0, 14.5, SEMI, p.text, TextAlign::Leading);
+    let summary_x = ix + video_title_w + 12.0;
     if model.video.is_some() {
         let add_w = button_width(ui, "添加视频", Some(IconSlot::ButtonPlusText));
         let rep_w = button_width(ui, "更换视频", None);
@@ -2550,16 +2657,17 @@ fn tab_video(
         if ui.button(action_id("video_replace"), Rect::new(rep_x, y + 1.0, rep_w, BUTTON_H), "更换视频", ButtonStyle::Ghost, None, true).clicked {
             state.push(SettingsCommand::VideoPick { append: false });
         }
-        let sum_avail = (add_x - 12.0 - (ix + 76.0)).max(40.0);
+        let sum_avail = (add_x - 12.0 - summary_x).max(40.0);
         let sum = elide(ui, &summary, 11.0, NORMAL, sum_avail);
-        ui.text_row(&sum, ix + 76.0, y + 2.0, sum_avail, 28.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+        ui.text_row(&sum, summary_x, y + 2.0, sum_avail, 28.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
     } else {
         let pick_w = button_width(ui, "选择视频", Some(IconSlot::ButtonFolderBrand));
         if ui.button(action_id("video_pick_toolbar"), Rect::new(x + w - pick_w, y + 1.0, pick_w, BUTTON_H), "选择视频", ButtonStyle::Primary, Some(IconSlot::ButtonFolderBrand), true).clicked {
             state.push(SettingsCommand::VideoPick { append: false });
         }
-        let sum = elide(ui, &summary, 11.0, NORMAL, inner_w - 90.0);
-        ui.text_row(&sum, ix + 76.0, y + 2.0, inner_w - 90.0, 28.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+        let sum_avail = (ix + inner_w - pick_w - 12.0 - summary_x).max(40.0);
+        let sum = elide(ui, &summary, 11.0, NORMAL, sum_avail);
+        ui.text_row(&sum, summary_x, y + 2.0, sum_avail, 28.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
     }
     y += tool_h + 8.0;
 
@@ -3069,8 +3177,8 @@ fn draw_drop_incoming_modal(
     };
     ui.badge_at(ix + inner_w - remain_w, cy + 3.0, 22.0, &remain, remain_tone);
     cy += 28.0 + 8.0;
-    let sender = elide(ui, &inv.sender_alias, 13.0, SEMI, inner_w);
-    ui.text_row(&sender, ix, cy, inner_w, 20.0, 13.0, SEMI, p.text, TextAlign::Leading);
+    let sender = elide_raw(ui, &inv.sender_alias, 13.0, SEMI, inner_w);
+    ui.text_row_raw(&sender, ix, cy, inner_w, 20.0, 13.0, SEMI, p.text, TextAlign::Leading);
     cy += 20.0 + 2.0;
     ui.text_wrapped(
         &inv.sender_detail,
@@ -3095,7 +3203,7 @@ fn draw_drop_incoming_modal(
     if is_text {
         let preview_text = inv.text_preview.as_deref().unwrap_or("");
         let preview_inner_w = (inner_w - 24.0).max(60.0);
-        let preview_content_h = wrapped_height(ui, preview_text, preview_inner_w, 11.5, NORMAL).max(16.0);
+        let preview_content_h = wrapped_height_raw(ui, preview_text, preview_inner_w, 11.5, NORMAL).max(16.0);
         let meta_y = foot_y - 12.0 - 18.0;
         let preview_box_h = (meta_y - 8.0 - cy).clamp(44.0, 180.0);
         ui.glass(Rect::new(ix, cy, inner_w, preview_box_h), 10.0, &recessed_spec);
@@ -3105,7 +3213,7 @@ fn draw_drop_incoming_modal(
             viewport,
             preview_content_h,
             |ui, rect| {
-                ui.text_wrapped(
+                ui.text_wrapped_raw(
                     preview_text,
                     Rect::new(rect.x, rect.y + 2.0, rect.w, preview_content_h),
                     11.5,
@@ -3143,8 +3251,8 @@ fn draw_drop_incoming_modal(
         ui.glass(Rect::new(ix, cy, inner_w, files_h), 10.0, &recessed_spec);
         let mut fy = cy + 8.0;
         for f in inv.files.iter().take(5) {
-            let name = elide(ui, &f.name, 12.0, NORMAL, inner_w - 24.0);
-            ui.text_row(&name, ix + 12.0, fy, inner_w - 24.0, 18.0, 12.0, NORMAL, p.text, TextAlign::Leading);
+            let name = elide_raw(ui, &f.name, 12.0, NORMAL, inner_w - 24.0);
+            ui.text_row_raw(&name, ix + 12.0, fy, inner_w - 24.0, 18.0, 12.0, NORMAL, p.text, TextAlign::Leading);
             let meta = if f.kind.is_empty() {
                 f.size_label.clone()
             } else {
@@ -3286,14 +3394,19 @@ fn drop_settings_card(
     }
     cy += 28.0 + 10.0;
 
-    let label_w = 68.0;
+    let label_max = ["设备名称", "接收目录", "PIN（可选）"]
+        .iter()
+        .map(|l| ui.measure(l, 12.0, NORMAL))
+        .fold(0.0_f32, f32::max);
+    let label_w = (label_max + 14.0).max(68.0);
 
     // 设备名称与端口同处一行。
-    let port_label_w = 34.0;
+    let port_label_w = (ui.measure("端口", 12.0, NORMAL) + 12.0).max(34.0);
     let port_input_w = 84.0;
     let row_gap = 14.0;
     let port_x = ix + iw - port_label_w - port_input_w;
     let name_w = (port_x - row_gap - (ix + label_w)).max(120.0);
+    track_label_fit(ui, state, "设备名称", 12.0, NORMAL, label_w - 14.0);
     drop_field_label(ui, p, "设备名称", ix, cy, label_w, EDITOR_H);
     text_edit_line(
         ui,
@@ -3304,10 +3417,12 @@ fn drop_settings_card(
         name_w,
         "留空使用计算机名",
     );
+    track_label_fit(ui, state, "端口", 12.0, NORMAL, port_label_w - 12.0);
     drop_field_label(ui, p, "端口", port_x, cy, port_label_w, EDITOR_H);
     text_edit_line(ui, drop_port_id(), &mut state.drop_port, port_x + port_label_w, cy, port_input_w, "53317");
     cy += EDITOR_H + 8.0;
 
+    track_label_fit(ui, state, "接收目录", 12.0, NORMAL, label_w - 14.0);
     drop_field_label(ui, p, "接收目录", ix, cy, label_w, EDITOR_H);
     let pick_label = "选择…";
     let pick_w = button_width(ui, pick_label, Some(IconSlot::ButtonFolderBrand));
@@ -3343,6 +3458,7 @@ fn drop_settings_card(
     cy += EDITOR_H + 8.0;
 
     // PIN 输入与「接收前确认」同处一行。
+    track_label_fit(ui, state, "PIN（可选）", 12.0, NORMAL, label_w - 14.0);
     drop_field_label(ui, p, "PIN（可选）", ix, cy, label_w, EDITOR_H);
     let pin_w = 140.0;
     text_edit_line(
@@ -3551,15 +3667,15 @@ fn drop_devices_card(
         for (i, d) in model.drop.devices.iter().enumerate() {
             let r = Rect::new(ix, cy, iw, row_h);
             ui.glass(r, 8.0, p.material(Material::Recessed));
-            let alias = elide(ui, &d.alias, 12.5, SEMI, text_w);
-            ui.text_row(&alias, ix + 12.0, cy + 4.0, text_w, 18.0, 12.5, SEMI, p.text, TextAlign::Leading);
+            let alias = elide_raw(ui, &d.alias, 12.5, SEMI, text_w);
+            ui.text_row_raw(&alias, ix + 12.0, cy + 4.0, text_w, 18.0, 12.5, SEMI, p.text, TextAlign::Leading);
             let line2 = if d.detail.is_empty() {
                 d.meta.clone()
             } else {
                 format!("{} · {}", d.detail, d.meta)
             };
-            let line2 = elide(ui, &line2, 10.5, NORMAL, text_w);
-            ui.text_row(&line2, ix + 12.0, cy + 22.0, text_w, 16.0, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
+            let line2 = elide_raw(ui, &line2, 10.5, NORMAL, text_w);
+            ui.text_row_raw(&line2, ix + 12.0, cy + 22.0, text_w, 16.0, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
             let btn_x = ix + iw - 12.0 - send_w;
             let can_send = model.drop.running && model.drop.pin_prompt.is_none();
             let (clicked, _) = draw_button(
@@ -3928,6 +4044,12 @@ fn tab_awake(
         .iter()
         .map(|m| (m.label().to_string(), None, *m == a.mode))
         .collect();
+    // 英文模式名称较长，窄窗口下胶囊会换行，卡片高度与后续行位置必须按实际换行高度计算。
+    let mode_sizes: Vec<(f32, f32)> = mode_items
+        .iter()
+        .map(|(label, icon, _)| (pill_width(ui, label, *icon), 28.0))
+        .collect();
+    let mode_h = flow_layout(&mode_sizes, inner_w, 6.0, 6.0).1;
     let dur_items: Vec<(String, Option<IconSlot>, bool)> = a
         .duration_choices
         .iter()
@@ -3953,7 +4075,7 @@ fn tab_awake(
         + 8.0
         + 18.0
         + 4.0
-        + 28.0
+        + mode_h
         + 6.0
         + 18.0
         + 4.0
@@ -3972,6 +4094,7 @@ fn tab_awake(
         + 16.0
         + CARD_PAD;
     card(ui, p, x, y, w, h);
+    state.last_awake_card_bottom = y + h;
     let mut cy = y + CARD_PAD;
     card_header(ui, p, SettingsTab::Awake.icon_slot(), "保持唤醒（PowerToys Awake 风格）", ix, cy);
     cy += 28.0 + 8.0;
@@ -3979,12 +4102,12 @@ fn tab_awake(
     cy += desc_h + 8.0;
     ui.text_row("模式", ix, cy, inner_w, 18.0, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
     cy += 18.0 + 4.0;
-    let (mode_clicked, _) = pill_row(ui, state, "awake_mode", &mode_items, ix, cy, inner_w);
+    let (mode_clicked, mode_bottom) = pill_row(ui, state, "awake_mode", &mode_items, ix, cy, inner_w);
     if let Some(i) = mode_clicked {
         let m = if i == 0 { AwakeModeOption::System } else { AwakeModeOption::SystemAndDisplay };
         state.push(SettingsCommand::AwakeSetMode(m));
     }
-    cy += 28.0 + 6.0;
+    cy = mode_bottom + 6.0;
     ui.text_row("持续时间", ix, cy, inner_w, 18.0, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
     cy += 18.0 + 4.0;
     let (dur_clicked, _) = pill_row(ui, state, "awake_duration", &dur_items, ix, cy, inner_w);
@@ -4023,19 +4146,25 @@ fn tab_awake(
     cy += 6.0;
     let add_w = button_width(ui, "添加", Some(IconSlot::ButtonPlusBrand));
     let field_w = 48.0;
+    let days_w = ui.measure("天", 11.5, NORMAL) + 8.0;
+    let hours_w = ui.measure("小时", 11.5, NORMAL) + 8.0;
+    let mins_w = ui.measure("分", 11.5, NORMAL) + 8.0;
+    track_label_fit(ui, state, "天", 11.5, NORMAL, days_w - 8.0);
+    track_label_fit(ui, state, "小时", 11.5, NORMAL, hours_w - 8.0);
+    track_label_fit(ui, state, "分", 11.5, NORMAL, mins_w - 8.0);
     let mut ax = ix;
     text_edit_line(ui, awake_days_id(), &mut state.awake_days, ax, cy + 2.0, field_w, "0");
     ax += field_w + 4.0;
-    ui.text_row("天", ax, cy + 2.0, 16.0, EDITOR_H, 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
-    ax += 20.0;
+    ui.text_row("天", ax, cy + 2.0, days_w, EDITOR_H, 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
+    ax += days_w;
     text_edit_line(ui, awake_hours_id(), &mut state.awake_hours, ax, cy + 2.0, field_w, "0");
     ax += field_w + 4.0;
-    ui.text_row("小时", ax, cy + 2.0, 28.0, EDITOR_H, 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
-    ax += 32.0;
+    ui.text_row("小时", ax, cy + 2.0, hours_w, EDITOR_H, 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
+    ax += hours_w;
     text_edit_line(ui, awake_mins_id(), &mut state.awake_mins, ax, cy + 2.0, field_w, "0");
     ax += field_w + 4.0;
-    ui.text_row("分", ax, cy + 2.0, 16.0, EDITOR_H, 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
-    ax += 24.0;
+    ui.text_row("分", ax, cy + 2.0, mins_w, EDITOR_H, 11.5, NORMAL, p.text_secondary, TextAlign::Leading);
+    ax += mins_w;
     let (add, _) = draw_button(ui, action_id("awake_add"), ax, cy, "添加", ButtonStyle::Primary, Some(IconSlot::ButtonPlusBrand), true);
     if add {
         state.push(SettingsCommand::AwakeAddOption {
@@ -4077,6 +4206,7 @@ fn tab_awake(
     }
     cy += 4.0;
     ui.text_row(status_desc, ix, cy, inner_w, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+    state.last_awake_content_bottom = cy + 16.0;
     y + h + GAP
 }
 
@@ -4262,6 +4392,17 @@ fn tab_shortcuts(
     let opt_rows = model.tray_menu_options.len() as f32 * 28.0;
     let hot_rows = model.hotkeys.len() as f32 * 30.0;
     let hot_view_h = hot_rows.max(1.0);
+    let click_items: Vec<(String, Option<IconSlot>, bool)> = model
+        .tray_click_actions
+        .iter()
+        .map(|c| (c.label.clone(), None, c.value == model.tray_click_action))
+        .collect();
+    // 胶囊行会随可用宽度换行，卡片高度必须按实际行高计入，否则内容会溢出卡片底边。
+    let click_sizes: Vec<(f32, f32)> = click_items
+        .iter()
+        .map(|(label, icon, _)| (pill_width(ui, label, *icon), 28.0))
+        .collect();
+    let click_h = crate::widgets::flow_layout(&click_sizes, iw, 6.0, 6.0).1;
     let built = [
         ("Enter", "打开选中项 / 执行内置命令"),
         ("Ctrl + Enter", "打开所在文件夹并选中"),
@@ -4273,6 +4414,7 @@ fn tab_shortcuts(
     let built_h = built.len() as f32 * 26.0;
     let h = CARD_PAD
         + h1
+        + click_h
         + 16.0
         + h2
         + 4.0
@@ -4287,20 +4429,16 @@ fn tab_shortcuts(
         + built_h
         + CARD_PAD;
     card(ui, p, x, y, w, h);
+    state.last_shortcuts_card_bottom = y + h;
     let mut cy = y + CARD_PAD;
     cy += section_header(ui, p, IconSlot::SettingsNavLauncher, "托盘图标左键单击", d_tray, ix, cy, iw);
-    let click_items: Vec<(String, Option<IconSlot>, bool)> = model
-        .tray_click_actions
-        .iter()
-        .map(|c| (c.label.clone(), None, c.value == model.tray_click_action))
-        .collect();
-    let (clicked, _) = pill_row(ui, state, "tray_click", &click_items, ix, cy, iw);
+    let (clicked, click_bottom) = pill_row(ui, state, "tray_click", &click_items, ix, cy, iw);
     if let Some(i) = clicked {
         if let Some(c) = model.tray_click_actions.get(i) {
             state.push(SettingsCommand::SetTrayClick(c.value.clone()));
         }
     }
-    cy += 28.0 + 16.0;
+    cy = click_bottom + 16.0;
     cy += section_header(ui, p, IconSlot::SettingsNavIndex, "托盘右键菜单", d_menu, ix, cy, iw);
     cy += 4.0;
     for (i, opt) in model.tray_menu_options.iter().enumerate() {
@@ -4310,7 +4448,7 @@ fn tab_shortcuts(
         if ui.checkbox(item_id("tray_menu", i), r, &mut selected, &opt.desc).changed {
             state.push(SettingsCommand::SetTrayMenuItem { value: opt.value.clone(), enabled: selected });
         }
-        let right = format!("菜单显示：{}", opt.menu_label);
+        let right = format!("菜单显示：{}", craftools_core::i18n::translate(&opt.menu_label));
         let rw = ui.measure(&right, 11.0, NORMAL).min(154.0);
         let rt = elide(ui, &right, 11.0, NORMAL, rw);
         ui.text_row(&rt, ix + iw - rw, cy, rw, 28.0, 11.0, NORMAL, p.text_muted, TextAlign::Trailing);
@@ -4402,6 +4540,7 @@ fn tab_shortcuts(
         ui.text_row(&d, dx, cy, dw, 26.0, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
         cy += 26.0;
     }
+    state.last_shortcuts_content_bottom = cy;
     y + h + GAP
 }
 

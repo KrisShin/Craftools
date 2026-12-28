@@ -66,6 +66,10 @@ pub struct AppConfig {
     /// 界面主题偏好：`system`（跟随系统）/ `dark` / `light`；未知值按 `dark` 处理
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 界面语言偏好：`system`（跟随系统，非简体中文系统默认英文）/ `zh-CN` / `en-US`；
+    /// 未知值按 `system` 处理。
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
     /// 液态玻璃效果开关（关闭为普通亚克力毛玻璃）
     #[serde(default = "default_liquid_glass")]
     pub liquid_glass: bool,
@@ -137,6 +141,10 @@ pub struct AppConfig {
 
 fn default_theme() -> String {
     "dark".to_string()
+}
+
+fn default_ui_language() -> String {
+    "system".to_string()
 }
 
 fn default_liquid_glass() -> bool {
@@ -230,6 +238,7 @@ impl Default for AppConfig {
             record_fps: default_fps(),
             pack_manifest_url: None,
             theme: default_theme(),
+            ui_language: default_ui_language(),
             liquid_glass: default_liquid_glass(),
             background_opacity: default_background_opacity(),
             background_blur: default_background_blur(),
@@ -358,6 +367,18 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.background_opacity, 50);
         assert_eq!(cfg.background_blur, 60);
+        assert_eq!(cfg.ui_language, "system");
+    }
+
+    #[test]
+    fn ui_language_preference_round_trips_through_config() {
+        let cfg = AppConfig {
+            ui_language: "en-US".to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ui_language, "en-US");
     }
 
     #[test]

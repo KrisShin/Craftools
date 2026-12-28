@@ -2195,7 +2195,8 @@ impl Overlay {
     }
 
     fn hint_pill_rect(&self) -> Option<Rect> {
-        let label = self.hint_label();
+        let label = craftools_core::i18n::translate(self.hint_label());
+        let label = label.as_ref();
         let (tw, th) = unsafe { draw::measure_text(self.back_dc.0, self.ui_font, label) };
         if tw <= 0 || th <= 0 {
             return None;
@@ -2365,7 +2366,8 @@ impl Overlay {
     // ----- 工具条布局与命中 -----------------------------------------------
 
     fn measure_ui_bold(&self, text: &str) -> i32 {
-        unsafe { draw::measure_text(self.back_dc.0, self.ui_font_bold, text).0 }
+        let text = craftools_core::i18n::translate(text);
+        unsafe { draw::measure_text(self.back_dc.0, self.ui_font_bold, &text).0 }
     }
 
     /// 失效并隐藏当前可见提示（不改变提示是否已激活）。
@@ -5357,8 +5359,9 @@ impl Overlay {
     }
 
     fn show_error(&self, title: &str, msg: &str) {
-        let caption = wutil::wide(&format!("Craftools 截图 - {title}"));
-        let text = wutil::wide(msg);
+        let title = craftools_core::i18n::translate(title);
+        let caption = wutil::wide(&craftools_core::i18n::translate(&format!("Craftools 截图 - {title}")));
+        let text = wutil::wide(&craftools_core::i18n::translate(msg));
         unsafe {
             let _ = MessageBoxW(
                 self.hwnd,
@@ -5554,7 +5557,7 @@ pub fn run_overlay(screen: CapturedScreen, opts: CaptureOptions, select_for_reco
     let hinstance = wutil::module_instance();
     let class_name = wutil::wide(OVERLAY_CLASS);
     let hud_class_name = wutil::wide(LONG_HUD_CLASS);
-    let title = wutil::wide(if select_for_record { RECORD_SELECT_TITLE } else { OVERLAY_TITLE });
+    let title = wutil::wide(&craftools_core::i18n::translate(if select_for_record { RECORD_SELECT_TITLE } else { OVERLAY_TITLE }));
     unsafe {
         let cursor = LoadCursorW(HINSTANCE(ptr::null_mut()), IDC_CROSS).unwrap_or(HCURSOR(ptr::null_mut()));
         let wc = WNDCLASSEXW {

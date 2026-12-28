@@ -1165,7 +1165,7 @@ fn build_blocks(
                 let mut measure_row = |row: &[String], header_row: bool| {
                     for (i, cell) in row.iter().enumerate().take(cols) {
                         let plain: String = parse_inline(cell).into_iter().map(|r| r.text).collect();
-                        let w = ui.measure(
+                        let w = ui.measure_raw(
                             &plain,
                             if header_row { 12.5 } else { 12.0 },
                             DWRITE_FONT_WEIGHT_NORMAL,

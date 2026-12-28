@@ -323,8 +323,8 @@ impl Pin {
 
     fn save_to_file(&self) {
         if let Err(e) = save::save_pin_png(&self.img) {
-            let caption = wutil::wide("Craftools 贴图");
-            let text = wutil::wide(&format!("保存 PNG 失败: {e}"));
+            let caption = wutil::wide(&craftools_core::i18n::translate("Craftools 贴图"));
+            let text = wutil::wide(&craftools_core::i18n::translate(&format!("保存 PNG 失败: {e}")));
             unsafe {
                 let _ = MessageBoxW(
                     self.hwnd,
@@ -340,9 +340,9 @@ impl Pin {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
-        let item_copy = wutil::wide("复制");
-        let item_save = wutil::wide("保存 PNG…");
-        let item_close = wutil::wide("关闭");
+        let item_copy = wutil::wide(&craftools_core::i18n::translate("复制"));
+        let item_save = wutil::wide(&craftools_core::i18n::translate("保存 PNG…"));
+        let item_close = wutil::wide(&craftools_core::i18n::translate("关闭"));
         let (cx, cy) = wutil::cursor_pos();
         let cmd = unsafe {
             let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(item_copy.as_ptr()));
@@ -552,7 +552,7 @@ fn run_pin(img: ImageBuf) {
 
         let hinstance = wutil::module_instance();
         let class_name = wutil::wide(PIN_CLASS);
-        let title = wutil::wide(PIN_TITLE);
+        let title = wutil::wide(&craftools_core::i18n::translate(PIN_TITLE));
         let cursor_arrow = LoadCursorW(HINSTANCE(ptr::null_mut()), IDC_ARROW).unwrap_or(HCURSOR(ptr::null_mut()));
         let cursor_move = LoadCursorW(HINSTANCE(ptr::null_mut()), IDC_SIZEALL).unwrap_or(cursor_arrow);
         let wc = WNDCLASSEXW {

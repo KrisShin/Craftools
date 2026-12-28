@@ -410,6 +410,12 @@ impl<'a, 'b> Ui<'a, 'b> {
     }
 
     pub fn measure(&self, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> f32 {
+        let text = craftools_core::i18n::translate(text);
+        self.measure_raw(&text, size, weight)
+    }
+
+    /// 不翻译、按原文测量宽度（用于文件名、笔记、识别结果等用户内容）。
+    pub fn measure_raw(&self, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> f32 {
         let Some(fmt) = self.text_format(size, weight, TextAlign::Leading, false) else {
             return 0.0;
         };
@@ -445,12 +451,24 @@ impl<'a, 'b> Ui<'a, 'b> {
     }
 
     pub fn text(&self, text: &str, rect: Rect, size: f32, weight: DWRITE_FONT_WEIGHT, color: Color, align: TextAlign) {
+        let text = craftools_core::i18n::translate(text);
+        self.text_raw(&text, rect, size, weight, color, align);
+    }
+
+    /// 不翻译、按原文绘制单行文本（用于用户内容）。
+    pub fn text_raw(&self, text: &str, rect: Rect, size: f32, weight: DWRITE_FONT_WEIGHT, color: Color, align: TextAlign) {
         if let Some(fmt) = self.text_format(size, weight, align, false) {
             self.draw_text(text, rect, &fmt, color);
         }
     }
 
     pub fn text_wrapped(&self, text: &str, rect: Rect, size: f32, weight: DWRITE_FONT_WEIGHT, color: Color, align: TextAlign) {
+        let text = craftools_core::i18n::translate(text);
+        self.text_wrapped_raw(&text, rect, size, weight, color, align);
+    }
+
+    /// 不翻译、按原文绘制换行文本（用于用户内容）。
+    pub fn text_wrapped_raw(&self, text: &str, rect: Rect, size: f32, weight: DWRITE_FONT_WEIGHT, color: Color, align: TextAlign) {
         if let Some(fmt) = self.text_format(size, weight, align, true) {
             self.draw_text(text, rect, &fmt, color);
         }
@@ -461,6 +479,13 @@ impl<'a, 'b> Ui<'a, 'b> {
     pub fn text_row(&self, text: &str, x: f32, y: f32, w: f32, h: f32, size: f32, weight: DWRITE_FONT_WEIGHT, color: Color, align: TextAlign) {
         let ty = Self::vtop(y, h, size);
         self.text(text, Rect::new(x, ty, w, size * 1.6 + 4.0), size, weight, color, align);
+    }
+
+    /// 不翻译、按原文绘制行内垂直居中单行文本（用于用户内容）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_row_raw(&self, text: &str, x: f32, y: f32, w: f32, h: f32, size: f32, weight: DWRITE_FONT_WEIGHT, color: Color, align: TextAlign) {
+        let ty = Self::vtop(y, h, size);
+        self.text_raw(text, Rect::new(x, ty, w, size * 1.6 + 4.0), size, weight, color, align);
     }
 
     // ---------- 图标 ----------

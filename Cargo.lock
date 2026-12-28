@@ -272,6 +272,7 @@ name = "craftools-ui"
 version = "0.9.3"
 dependencies = [
  "anyhow",
+ "craftools-core",
  "craftools-icons",
  "png 0.17.16",
  "windows",

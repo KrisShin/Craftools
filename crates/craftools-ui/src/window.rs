@@ -419,7 +419,8 @@ impl WindowHost {
         if options.resizable {
             style |= WS_THICKFRAME;
         }
-        let title: Vec<u16> = options.title.encode_utf16().chain(std::iter::once(0)).collect();
+        let title_text = craftools_core::i18n::translate(&options.title);
+        let title: Vec<u16> = title_text.encode_utf16().chain(std::iter::once(0)).collect();
         let hwnd = unsafe {
             CreateWindowExW(
                 ex,

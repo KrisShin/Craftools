@@ -19,6 +19,8 @@ windows = { workspace = true, features = [
     # 开机自启：HKCU Run 键与 MSIX 包清单 StartupTask（autostart.rs）。
     "Win32_System_Registry",
     "Win32_System_Com",
+    # 界面语言默认值：GetUserDefaultLocaleName 判断系统是否为简体中文。
+    "Win32_Globalization",
     "ApplicationModel",
     "Foundation",
 ] }

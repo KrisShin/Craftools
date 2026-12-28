@@ -14,19 +14,24 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use craftools_core::hotkeys::{HotkeyConfig, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
-use windows::core::{w, PCWSTR};
+use craftools_core::i18n::translate;
+use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
-    FillRect, GetDC, GetSysColor, GetTextExtentPoint32W, LineTo, MoveToEx, ReleaseDC, SelectObject,
-    SetBkMode, SetTextColor, BACKGROUND_MODE, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_GRAYTEXT,
-    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU, COLOR_MENUTEXT, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, HDC, HGDIOBJ, HFONT, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
+    CreateFontIndirectW, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+    DeleteObject, DrawTextW, FillRect, FrameRect, GetDC, GetTextExtentPoint32W, GetWindowDC,
+    LineTo, MoveToEx, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
+    BACKGROUND_MODE, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HDC,
+    HGDIOBJ, HFONT, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
@@ -219,7 +224,10 @@ pub fn tray_awake_menu_label(state: &TrayAwakeState) -> String {
     if !state.on {
         return "保持唤醒".to_string();
     }
-    format!("保持唤醒（{}）", awake_option_label(state.minutes))
+    format!(
+        "保持唤醒（{}）",
+        craftools_core::i18n::translate(&awake_option_label(state.minutes))
+    )
 }
 
 /// 托盘二级菜单某项是否应显示勾选：`None` 表示「关闭」，`Some(0)` 表示「永久」，
@@ -420,6 +428,9 @@ impl TrayControl {
             return;
         };
         *self.balloon_reveal.lock().unwrap_or_else(|p| p.into_inner()) = reveal;
+        // 托盘气泡由系统绘制，不经过 craftools-ui 文本层，需要在此处按当前语言翻译。
+        let title = translate(title);
+        let text = translate(text);
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: HWND(h as _),
@@ -569,7 +580,10 @@ fn register_hotkeys(cfg: &HotkeyConfig) -> Vec<String> {
             continue;
         }
         let Some((mods, vk)) = craftools_core::hotkeys::parse(label) else {
-            failed.push(format!("{} {label}（格式无效）", hotkey_action_label(action)));
+            failed.push(format!(
+                "{} {label}（格式无效）",
+                craftools_core::i18n::translate(hotkey_action_label(action))
+            ));
             continue;
         };
         let mut flags = MOD_NOREPEAT.0;
@@ -588,7 +602,10 @@ fn register_hotkeys(cfg: &HotkeyConfig) -> Vec<String> {
         let id = hotkey_id(idx);
         if let Err(e) = unsafe { RegisterHotKey(None, id, HOT_KEY_MODIFIERS(flags), vk) } {
             craftools_core::log_warn!("RegisterHotKey {label} failed: {e}");
-            failed.push(format!("{} {label}（可能被占用）", hotkey_action_label(action)));
+            failed.push(format!(
+                "{} {label}（可能被占用）",
+                craftools_core::i18n::translate(hotkey_action_label(action))
+            ));
         }
     }
     failed
@@ -882,10 +899,11 @@ unsafe fn store_tray_menu_item(
     font: HFONT,
 ) -> usize {
     let (text, hotkey) = tray_menu_item_parts(label);
-    let label_w = measure_tray_menu_text(font, text);
+    let text = translate(text);
+    let label_w = measure_tray_menu_text(font, &text);
     let hotkey_w = hotkey.map(|h| measure_tray_menu_text(font, h)).unwrap_or(0);
     let item = Box::new(TrayMenuDrawItem {
-        label: text.to_string(),
+        label: text.into_owned(),
         hotkey: hotkey.map(str::to_string),
         checked,
         submenu,

@@ -451,11 +451,12 @@ where
     Ok(())
 }
 
-fn elide(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> String {
+/// 不翻译、按原文省略（用于预览文件名与路径等用户内容）。
+fn elide_raw(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> String {
     if max_w <= 12.0 || text.is_empty() {
         return String::new();
     }
-    if ui.measure(text, size, weight) <= max_w {
+    if ui.measure_raw(text, size, weight) <= max_w {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -465,7 +466,7 @@ fn elide(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max
         let mid = (lo + hi).div_ceil(2);
         let mut probe: String = chars[..mid].iter().collect();
         probe.push('…');
-        if ui.measure(&probe, size, weight) <= max_w {
+        if ui.measure_raw(&probe, size, weight) <= max_w {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -477,13 +478,14 @@ fn elide(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max
 }
 
 fn wrapped_height(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, width: f32) -> f32 {
+    let text = craftools_core::i18n::translate(text);
     if text.is_empty() {
         return 0.0;
     }
     let Some(fmt) = ui.text_format(size, weight, TextAlign::Leading, true) else {
         return size * 1.6;
     };
-    match draw::create_layout(&ui.canvas.device.dwrite, text, &fmt, width.max(8.0), 100_000.0) {
+    match draw::create_layout(&ui.canvas.device.dwrite, &text, &fmt, width.max(8.0), 100_000.0) {
         Ok(layout) => {
             let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
             if unsafe { layout.GetMetrics(&mut m) }.is_ok() && m.height > 0.0 {
@@ -639,12 +641,12 @@ pub fn draw_preview_window(
     }
     let title_x = chip.right() + 9.0;
     let title_w = (close_rect.x - 8.0 - title_x).max(40.0);
-    let name = elide(&ui, &model.item_name, 13.5, SEMI, title_w);
-    ui.text_row(&name, title_x, PAD_TOP + 2.0, title_w, 18.0, 13.5, SEMI, p.text, TextAlign::Leading);
+    let name = elide_raw(&ui, &model.item_name, 13.5, SEMI, title_w);
+    ui.text_row_raw(&name, title_x, PAD_TOP + 2.0, title_w, 18.0, 13.5, SEMI, p.text, TextAlign::Leading);
     if let Some(path) = &model.path {
         let ps = path.display().to_string();
-        let shown = elide(&ui, &ps, 10.0, DWRITE_FONT_WEIGHT_NORMAL, title_w);
-        ui.text_row(
+        let shown = elide_raw(&ui, &ps, 10.0, DWRITE_FONT_WEIGHT_NORMAL, title_w);
+        ui.text_row_raw(
             &shown,
             title_x,
             PAD_TOP + 19.0,

@@ -948,7 +948,8 @@ impl<'a, 'b> Ui<'a, 'b> {
                 if let Some(fmt) = self.text_format(opts.font_size, weight, TextAlign::Leading, false) {
                     let muted = self.palette.text_muted;
                     let ph_color = Color::premul(muted.r, muted.g, muted.b, 170);
-                    self.draw_text(opts.placeholder, Rect::new(origin_x, origin_y, content.w, content.h), &fmt, ph_color);
+                    let placeholder = craftools_core::i18n::translate(opts.placeholder);
+                    self.draw_text(&placeholder, Rect::new(origin_x, origin_y, content.w, content.h), &fmt, ph_color);
                 }
             }
             self.draw_layout(l, origin_x, origin_y, text_color);

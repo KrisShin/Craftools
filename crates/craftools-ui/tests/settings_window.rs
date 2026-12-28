@@ -216,6 +216,12 @@ fn base_model(tab: SettingsTab) -> SettingsModel {
         theme_pref: ThemeOption::System,
         system_light: false,
         resolved_theme_light: false,
+        ui_language: "system".to_string(),
+        ui_language_choices: vec![
+            TrayChoiceView { value: "system".to_string(), label: "跟随系统".to_string() },
+            TrayChoiceView { value: "zh-CN".to_string(), label: "简体中文".to_string() },
+            TrayChoiceView { value: "en-US".to_string(), label: "English".to_string() },
+        ],
         notifications_enabled: true,
         background_opacity: 50,
         background_blur: 60,
@@ -433,6 +439,26 @@ fn capture_directory_editor_keeps_typed_text_until_focus_loss_then_saves() {
         _ => None,
     });
     assert_eq!(saved, Some(("D:\\Shots".to_string(), false)), "失焦保存应携带输入的新目录且非显式保存: {cmds:?}");
+}
+
+#[test]
+fn shortcuts_content_stays_inside_card_when_tray_actions_wrap() {
+    let mut model = base_model(SettingsTab::Shortcuts);
+    model.tray_click_actions = (0..12)
+        .map(|i| TrayChoiceView {
+            value: format!("action{i}"),
+            label: format!("托盘动作 {i} 带一段较长名称"),
+        })
+        .collect();
+    let mut h = Harness::new(model);
+    h.idle();
+    let content_bottom = h.state.last_shortcuts_content_bottom;
+    let card_bottom = h.state.last_shortcuts_card_bottom;
+    assert!(content_bottom > 0.0 && card_bottom > 0.0, "快捷键页应完成布局");
+    assert!(
+        content_bottom <= card_bottom,
+        "快捷键页内容底边 {content_bottom} 不应越过卡片底边 {card_bottom}"
+    );
 }
 
 #[test]
@@ -874,6 +900,24 @@ fn modal_tint_stays_stable_when_blur_changes_because_real_blur_lives_in_host_lay
             "{mode:?} 背景模糊由窗口最底层 HostBackdrop 层呈现，D2D 卡片不应随 blur 变白或叠加磨砂层"
         );
     }
+}
+
+#[test]
+fn appearance_language_pills_emit_selected_language_and_skip_active_option() {
+    let mut h = Harness::new(base_model(SettingsTab::Appearance));
+    h.idle();
+    let pills = h.state.last_language_pill_rects.clone();
+    assert_eq!(pills.len(), 3, "应渲染跟随系统/简体中文/English 三个语言选项");
+    // 第 1 项「简体中文」当前未选中，点击应上报 zh-CN；当前选中的「跟随系统」点击不重复上报。
+    let zh = pills[1];
+    h.click(zh.x + zh.w * 0.5, zh.y + zh.h * 0.5);
+    assert_eq!(h.take_commands(), vec![SettingsCommand::SetUiLanguage("zh-CN".to_string())]);
+    let sys = pills[0];
+    h.click(sys.x + sys.w * 0.5, sys.y + sys.h * 0.5);
+    assert!(h.take_commands().is_empty(), "点击当前生效的语言选项不应重复上报");
+    let en = pills[2];
+    h.click(en.x + en.w * 0.5, en.y + en.h * 0.5);
+    assert_eq!(h.take_commands(), vec![SettingsCommand::SetUiLanguage("en-US".to_string())]);
 }
 
 #[test]

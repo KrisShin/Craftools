@@ -519,10 +519,16 @@ fn pill_width(ui: &Ui<'_, '_>, label: &str, icon: Option<IconSlot>) -> f32 {
 }
 
 fn elide(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> String {
+    let text = craftools_core::i18n::translate(text);
+    elide_raw(ui, text.as_ref(), size, weight, max_w)
+}
+
+/// 不翻译、按原文省略（用于文件名、应用名等用户内容）。
+fn elide_raw(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> String {
     if max_w <= 12.0 || text.is_empty() {
         return String::new();
     }
-    if ui.measure(text, size, weight) <= max_w {
+    if ui.measure_raw(text, size, weight) <= max_w {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -532,7 +538,7 @@ fn elide(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max
         let mid = (lo + hi).div_ceil(2);
         let mut probe: String = chars[..mid].iter().collect();
         probe.push('…');
-        if ui.measure(&probe, size, weight) <= max_w {
+        if ui.measure_raw(&probe, size, weight) <= max_w {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -872,7 +878,7 @@ pub fn draw_launcher_window(
             .iter()
             .map(|note| {
                 (
-                    ui.measure(&note.summary, 12.5, NORMAL)
+                    ui.measure_raw(&note.summary, 12.5, NORMAL)
                         + 14.0
                         + 7.0
                         + crate::icon::icon_def(IconSlot::RowActionPin).draw_size()
@@ -885,7 +891,7 @@ pub fn draw_launcher_window(
         for (i, note) in model.pinned_notes.iter().enumerate() {
             let rel = rects[i];
             let r = Rect::new(inner.x + rel.x, body_y + rel.y, rel.w.max(60.0), rel.h);
-            if ui.pill(
+            if ui.pill_raw(
                 pinned_note_id(note.id),
                 r,
                 &note.summary,
@@ -1200,8 +1206,8 @@ pub fn draw_launcher_window(
                     let d = crate::icon::icon_def(item.glyph.icon_slot());
                     ui.icon(d.icon, cx, icon_cy, icon_sz * 0.78, d.color(p));
                 }
-                let shown = elide(&ui, &item.name, 12.0, SEMI, (tile_w - 8.0).max(20.0));
-                ui.text_row(
+                let shown = elide_raw(&ui, &item.name, 12.0, SEMI, (tile_w - 8.0).max(20.0));
+                ui.text_row_raw(
                     &shown,
                     rect.x + 2.0,
                     rect.y + 10.0 + icon_sz + 4.0,
@@ -1341,17 +1347,17 @@ pub fn draw_launcher_window(
                         let size_right = time_right - 104.0;
                         let text_x = icon_tile.right() + 10.0;
                         let name_max = (size_right - text_x - 8.0).max(40.0);
-                        let name = elide(ui, &item.name, 13.0, SEMI, name_max);
-                        let detail = elide(ui, &item.detail, 11.0, NORMAL, name_max);
-                        ui.text_row(&name, text_x, cy - 14.0, name_max, 15.0, 13.0, SEMI, p.text, TextAlign::Leading);
-                        ui.text_row(&detail, text_x, cy + 1.0, name_max, 14.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+                        let name = elide_raw(ui, &item.name, 13.0, SEMI, name_max);
+                        let detail = elide_raw(ui, &item.detail, 11.0, NORMAL, name_max);
+                        ui.text_row_raw(&name, text_x, cy - 14.0, name_max, 15.0, 13.0, SEMI, p.text, TextAlign::Leading);
+                        ui.text_row_raw(&detail, text_x, cy + 1.0, name_max, 14.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
                         if !item.size.is_empty() {
-                            let sw = ui.measure(&item.size, 11.0, NORMAL);
-                            ui.text_row(&item.size, size_right - sw - 2.0, cy - 8.0, sw + 4.0, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+                            let sw = ui.measure_raw(&item.size, 11.0, NORMAL);
+                            ui.text_row_raw(&item.size, size_right - sw - 2.0, cy - 8.0, sw + 4.0, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
                         }
                         if !item.time.is_empty() {
-                            let tw = ui.measure(&item.time, 11.0, NORMAL);
-                            ui.text_row(&item.time, time_right - tw - 2.0, cy - 8.0, tw + 4.0, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+                            let tw = ui.measure_raw(&item.time, 11.0, NORMAL);
+                            ui.text_row_raw(&item.time, time_right - tw - 2.0, cy - 8.0, tw + 4.0, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
                         }
                         if active {
                             for (ai, (action, slot, _danger)) in actions.iter().enumerate() {
@@ -1429,7 +1435,8 @@ pub fn draw_launcher_window(
             IconSlot::ToastError
         };
         ui.icon_slot(slot, rect.x + 22.0, cy);
-        let shown = elide(&ui, &status.text, 12.5, NORMAL, rect.w - 54.0);
+        let status_text = craftools_core::i18n::translate(&status.text);
+        let shown = elide(&ui, &status_text, 12.5, NORMAL, rect.w - 54.0);
         ui.text_row(&shown, rect.x + 42.0, cy - 9.0, rect.w - 52.0, 18.0, 12.5, NORMAL, p.text, TextAlign::Leading);
     }
 

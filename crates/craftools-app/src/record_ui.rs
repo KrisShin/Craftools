@@ -416,7 +416,7 @@ impl OverlayUi {
         if self.tooltip.0.is_null() || self.control.0.is_null() {
             return;
         }
-        let label = btn.label;
+        let label = craftools_core::i18n::translate(btn.label);
         let sc = self.scale.max(0.5);
         let (tw, th) = unsafe {
             let dc = GetDC(self.control);
@@ -567,7 +567,7 @@ impl OverlayUi {
             top: (54.0 * sc).round() as i32,
             bottom: (78.0 * sc).round() as i32,
         };
-        let mut label = wide("秒后开始录制");
+        let mut label = wide(&craftools_core::i18n::translate("秒后开始录制"));
         draw_text(hdc, self.font_mid, colorref(236, 240, 247), mid_rc, &mut label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         let small_rc = RECT {
@@ -576,7 +576,7 @@ impl OverlayUi {
             top: (78.0 * sc).round() as i32,
             bottom: rc.bottom - (4.0 * sc).round() as i32,
         };
-        let mut hint = wide("Esc 取消");
+        let mut hint = wide(&craftools_core::i18n::translate("Esc 取消"));
         draw_text(hdc, self.font_small, colorref(160, 168, 182), small_rc, &mut hint, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -649,6 +649,7 @@ impl OverlayUi {
         };
         let s = self.state();
         let label = bar_tooltip(action, &s);
+        let label = craftools_core::i18n::translate(label);
         let mut rc = RECT::default();
         let _ = GetClientRect(self.tooltip, &mut rc);
         let (w, h) = (rc.right, rc.bottom);
@@ -657,7 +658,7 @@ impl OverlayUi {
             paint_glass_backdrop(&mut buf, w, h, h as f32 * 0.5);
             present_bgra(hdc, &buf, w, h);
         }
-        let mut text = wide(label);
+        let mut text = wide(&label);
         draw_text(hdc, self.font_mid, colorref(246, 248, 252), rc, &mut text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 

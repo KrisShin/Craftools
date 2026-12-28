@@ -895,7 +895,7 @@ pub fn draw_recognize_window(
         let sizes: Vec<(f32, f32)> = state
             .tokens
             .iter()
-            .map(|t| (ui.measure(&t.text, 13.5, NORMAL) + 16.0, TOKEN_H))
+            .map(|t| (ui.measure_raw(&t.text, 13.5, NORMAL) + 16.0, TOKEN_H))
             .collect();
         let (rel, total_h) = flow_layout(&sizes, flow_w, TOKEN_GAP, TOKEN_GAP);
         let rects: Vec<Rect> = rel
@@ -952,7 +952,7 @@ pub fn draw_recognize_window(
                 ui.fill_rounded(rect, 6.0, fill);
                 ui.stroke_rounded(rect, 6.0, stroke, 1.0);
                 let fg = if selected { p.accent_text } else { p.text };
-                ui.text_row(&token.text, rect.x, rect.y, rect.w, rect.h, 13.5, NORMAL, fg, TextAlign::Center);
+                ui.text_row_raw(&token.text, rect.x, rect.y, rect.w, rect.h, 13.5, NORMAL, fg, TextAlign::Center);
             }
         });
         state.token_rects = rects;

@@ -22,6 +22,13 @@ use crate::app::{awake_duration_label, CraftoolsApp};
 use crate::util;
 use crate::winutil;
 
+/// 界面语言设置项（配置值, 显示名）；`system` 在非简体中文系统上默认英文。
+pub(crate) const UI_LANGUAGE_OPTIONS: &[(&str, &str)] = &[
+    ("system", "跟随系统"),
+    ("zh-CN", "简体中文"),
+    ("en-US", "English"),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     Appearance,
@@ -164,7 +171,9 @@ pub(crate) fn pick_folder(start: &std::path::Path) -> Option<std::path::PathBuf>
             dialog
                 .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
                 .ok()?;
-            let title = windows::core::HSTRING::from("选择保存目录");
+            let title = windows::core::HSTRING::from(
+                craftools_core::i18n::translate("选择保存目录").as_ref(),
+            );
             let _ = dialog.SetTitle(&title);
             let start_wide: Vec<u16> =
                 start.to_string_lossy().encode_utf16().chain(Some(0)).collect();
@@ -364,6 +373,14 @@ impl CraftoolsApp {
             theme_pref: map_theme_option(self.theme_pref),
             system_light: self.system_light,
             resolved_theme_light: self.theme == crate::theme::ThemeMode::Light,
+            ui_language: self.config.ui_language.clone(),
+            ui_language_choices: UI_LANGUAGE_OPTIONS
+                .iter()
+                .map(|(value, label)| TrayChoiceView {
+                    value: (*value).to_string(),
+                    label: (*label).to_string(),
+                })
+                .collect(),
             notifications_enabled: self.config.notifications_enabled,
             background_opacity: self.config.background_opacity.min(100),
             background_blur: self.config.background_blur.min(100),
@@ -643,8 +660,8 @@ impl CraftoolsApp {
             self.set_status(
                 format!(
                     "保持唤醒已开启：{}（{}）",
-                    mode.label(),
-                    awake_duration_label(minutes)
+                    craftools_core::i18n::translate(mode.label()),
+                    craftools_core::i18n::translate(&awake_duration_label(minutes))
                 ),
                 true,
             );
@@ -671,8 +688,8 @@ impl CraftoolsApp {
         self.set_status(
             format!(
                 "保持唤醒已开启：{}（{}）",
-                mode.label(),
-                awake_duration_label(minutes)
+                craftools_core::i18n::translate(mode.label()),
+                craftools_core::i18n::translate(&awake_duration_label(minutes))
             ),
             true,
         );
@@ -692,6 +709,24 @@ impl CraftoolsApp {
         match cmd {
             SettingsCommand::SetTheme(opt) => {
                 self.set_theme_preference(map_theme_pref(opt), true);
+            }
+            SettingsCommand::SetUiLanguage(pref) => {
+                let normalized = match pref.as_str() {
+                    "zh-CN" => "zh-CN",
+                    "en-US" => "en-US",
+                    _ => "system",
+                };
+                if self.config.ui_language != normalized {
+                    self.config.ui_language = normalized.to_string();
+                    let lang = craftools_core::i18n::Language::resolve(&self.config.ui_language);
+                    craftools_core::i18n::set_current(lang);
+                    winutil::refresh_app_window_titles();
+                    self.launcher_dirty = true;
+                    self.settings_dirty = true;
+                    if self.persist_config() {
+                        self.set_status("界面语言已更新", true);
+                    }
+                }
             }
             SettingsCommand::SetStartWithWindows(desired) => {
                 // 以系统实际状态回填开关：Windows 可能拒绝（任务管理器关闭、组策略）。
@@ -963,11 +998,13 @@ impl CraftoolsApp {
                 let mut msg: Option<String> = None;
                 if let Some(opt) = self.config.awake_options.get_mut(index) {
                     opt.enabled = enabled;
-                    msg = Some(format!(
-                        "已{}托盘唤醒选项：{}",
-                        if enabled { "启用" } else { "停用" },
-                        crate::hotkeys::awake_option_label(Some(opt.minutes))
-                    ));
+                    let raw_duration = crate::hotkeys::awake_option_label(Some(opt.minutes));
+                    let duration = craftools_core::i18n::translate(&raw_duration).into_owned();
+                    msg = Some(if enabled {
+                        format!("已启用托盘唤醒选项：{duration}")
+                    } else {
+                        format!("已停用托盘唤醒选项：{duration}")
+                    });
                 }
                 if let Some(text) = msg {
                     self.sync_awake_tray_state();
@@ -983,7 +1020,7 @@ impl CraftoolsApp {
                     self.set_status(
                         format!(
                             "已删除托盘唤醒选项：{}",
-                            crate::hotkeys::awake_option_label(Some(removed.minutes))
+                            craftools_core::i18n::translate(&crate::hotkeys::awake_option_label(Some(removed.minutes)))
                         ),
                         true,
                     );
@@ -1002,7 +1039,7 @@ impl CraftoolsApp {
                             self.set_status(
                                 format!(
                                     "选项已存在，已启用：{}",
-                                    crate::hotkeys::awake_option_label(Some(minutes))
+                                    craftools_core::i18n::translate(&crate::hotkeys::awake_option_label(Some(minutes)))
                                 ),
                                 true,
                             );
@@ -1015,7 +1052,7 @@ impl CraftoolsApp {
                             self.set_status(
                                 format!(
                                     "已新增托盘唤醒选项：{}",
-                                    crate::hotkeys::awake_option_label(Some(minutes))
+                                    craftools_core::i18n::translate(&crate::hotkeys::awake_option_label(Some(minutes)))
                                 ),
                                 true,
                             );
@@ -1053,6 +1090,7 @@ impl CraftoolsApp {
                             .find(|(v, _)| *v == value)
                             .map(|(_, l)| *l)
                             .unwrap_or(value.as_str());
+                        let label = craftools_core::i18n::translate(label);
                         self.set_status(format!("托盘左键单击已设为：{label}"), true);
                     }
                 }
@@ -1072,13 +1110,13 @@ impl CraftoolsApp {
                 }
                 if self.persist_config() {
                     self.sync_awake_tray_state();
-                    self.set_status(
-                        format!(
-                            "托盘右键菜单已{}：{desc}",
-                            if enabled { "添加" } else { "移除" }
-                        ),
-                        true,
-                    );
+                    let desc = craftools_core::i18n::translate(desc);
+                    let text = if enabled {
+                        format!("已添加托盘右键菜单项：{desc}")
+                    } else {
+                        format!("已移除托盘右键菜单项：{desc}")
+                    };
+                    self.set_status(text, true);
                 }
             }
             SettingsCommand::HotkeyStartRecord(action) => {

@@ -855,6 +855,7 @@ pub fn query_items(
                 || (matched && (prefix_mode == Some("note:") || !needle.is_empty()));
             if visible {
                 let tag = if note.pinned { "置顶笔记" } else { "快捷笔记" };
+                let tag = craftools_core::i18n::translate(tag);
                 items.push(LauncherItem {
                     kind: ItemKind::Note,
                     name: notes::note_summary(note, 42),

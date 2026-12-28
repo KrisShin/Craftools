@@ -7,6 +7,7 @@ pub mod hotkeys;
 pub mod logging;
 pub mod paths;
 pub mod single_instance;
+pub mod i18n;
 pub mod system_theme;
 pub mod updater;
 

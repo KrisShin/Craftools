@@ -567,12 +567,18 @@ fn pick_video_files(start_dir: &Path) -> Vec<PathBuf> {
                 )
                 .ok()?;
             // 过滤器字符串需在对话框存续期间保持有效。
-            let video_name: Vec<u16> = "视频文件".encode_utf16().chain(Some(0)).collect();
+            let video_name: Vec<u16> = craftools_core::i18n::translate("视频文件")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
             let video_spec: Vec<u16> = "*.mp4;*.m4v;*.mov;*.avi;*.wmv;*.mkv;*.webm;*.3gp"
                 .encode_utf16()
                 .chain(Some(0))
                 .collect();
-            let all_name: Vec<u16> = "所有文件".encode_utf16().chain(Some(0)).collect();
+            let all_name: Vec<u16> = craftools_core::i18n::translate("所有文件")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
             let all_spec: Vec<u16> = "*.*".encode_utf16().chain(Some(0)).collect();
             let filters = [
                 COMDLG_FILTERSPEC {
@@ -585,7 +591,9 @@ fn pick_video_files(start_dir: &Path) -> Vec<PathBuf> {
                 },
             ];
             let _ = dialog.SetFileTypes(&filters);
-            let title = HSTRING::from("选择要编辑的视频（可多选拼接）");
+            let title = HSTRING::from(
+                craftools_core::i18n::translate("选择要编辑的视频（可多选拼接）").as_ref(),
+            );
             let _ = dialog.SetTitle(&title);
             let start_wide: Vec<u16> =
                 start_dir.to_string_lossy().encode_utf16().chain(Some(0)).collect();

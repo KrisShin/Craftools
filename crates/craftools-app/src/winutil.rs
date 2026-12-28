@@ -7,7 +7,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use windows::core::{w, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, SYSTEMTIME, WPARAM,
 };
@@ -31,7 +31,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
     LoadIconW, MsgWaitForMultipleObjects, PeekMessageW, PostThreadMessageW, SetForegroundWindow,
-    TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SW_SHOWNORMAL,
+    SetWindowTextW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SW_SHOWNORMAL,
 };
 
 #[link(name = "user32")]
@@ -87,14 +87,56 @@ pub fn wait_event_loop(timeout_ms: u32) {
     }
 }
 
+/// 原生窗口标题的中英文候选：窗口标题只在创建时写入一次，切换界面语言后仍需能用任一语言找到窗口。
+fn app_window_title_variants(title: &str) -> [std::borrow::Cow<'_, str>; 2] {
+    use craftools_core::i18n::{translate_for, Language};
+    [
+        translate_for(Language::SimplifiedChinese, title),
+        translate_for(Language::English, title),
+    ]
+}
+
+/// 查找本应用的原生窗口：按中英文全部候选标题查找，避免语言切换后前台判定失效导致窗口被误隐藏。
+fn find_app_window(title: &str) -> HWND {
+    for text in app_window_title_variants(title) {
+        let wide = to_wide(&text);
+        let hwnd = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())).unwrap_or_default() };
+        if !hwnd.0.is_null() {
+            return hwnd;
+        }
+    }
+    HWND::default()
+}
+
+/// 切换界面语言后同步原生窗口标题，使任务栏/Alt+Tab 与窗口查找都使用当前语言。
+pub fn refresh_app_window_titles() {
+    for title in [
+        "Craftools · 启动器",
+        "Craftools · 设置",
+        "Craftools · 预览",
+        "Craftools · 文字识别",
+        "Craftools · 二维码识别",
+    ] {
+        let hwnd = find_app_window(title);
+        if hwnd.0.is_null() {
+            continue;
+        }
+        let text = craftools_core::i18n::translate(title);
+        let wide = to_wide(&text);
+        unsafe {
+            let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+        }
+    }
+}
+
 /// 当前可见的启动器/设置主窗口句柄：优先原生启动器，其次设置窗口。
 pub(crate) fn active_main_hwnd() -> HWND {
     unsafe {
-        let launcher = FindWindowW(PCWSTR::null(), w!("Craftools · 启动器")).unwrap_or_default();
+        let launcher = find_app_window("Craftools · 启动器");
         if !launcher.0.is_null() && IsWindowVisible(launcher).as_bool() {
             return launcher;
         }
-        let settings = FindWindowW(PCWSTR::null(), w!("Craftools · 设置")).unwrap_or_default();
+        let settings = find_app_window("Craftools · 设置");
         if !settings.0.is_null() && IsWindowVisible(settings).as_bool() {
             return settings;
         }
@@ -142,7 +184,7 @@ pub fn preview_dpi_scale() -> f32 {
                 return dpi as f32 / 96.0;
             }
         }
-        let preview = FindWindowW(PCWSTR::null(), w!("Craftools · 预览")).unwrap_or_default();
+        let preview = find_app_window("Craftools · 预览");
         if !preview.0.is_null() {
             let dpi = GetDpiForWindow(preview);
             if dpi > 0 {
@@ -172,8 +214,8 @@ pub fn main_window_is_foreground() -> bool {
         if fg.0.is_null() {
             return false;
         }
-        for title in [w!("Craftools · 启动器"), w!("Craftools · 设置"), w!("Craftools · 预览")] {
-            let hwnd = FindWindowW(PCWSTR::null(), title).unwrap_or_default();
+        for title in ["Craftools · 启动器", "Craftools · 设置", "Craftools · 预览"] {
+            let hwnd = find_app_window(title);
             if !hwnd.0.is_null() && fg == hwnd {
                 return true;
             }
@@ -189,7 +231,7 @@ pub fn preview_window_is_foreground() -> bool {
         if fg.0.is_null() {
             return false;
         }
-        let preview = FindWindowW(PCWSTR::null(), w!("Craftools · 预览")).unwrap_or_default();
+        let preview = find_app_window("Craftools · 预览");
         !preview.0.is_null() && fg == preview
     }
 }
@@ -444,6 +486,15 @@ pub fn unix_to_local_string(unix: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_window_lookup_tries_both_languages_so_language_switch_keeps_focus_detection() {
+        let variants = app_window_title_variants("Craftools · 设置");
+        assert_eq!(variants[0].as_ref(), "Craftools · 设置");
+        assert_eq!(variants[1].as_ref(), "Craftools · Settings");
+        let preview = app_window_title_variants("Craftools · 预览");
+        assert_eq!(preview[1].as_ref(), "Craftools · Preview");
+    }
 
     #[test]
     fn shell_open_helper_request_is_only_triggered_by_internal_marker() {

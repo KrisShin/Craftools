@@ -752,8 +752,8 @@ impl CraftoolsApp {
                 self.settings.awake_minutes = duration;
                 let text = format!(
                     "保持唤醒已开启：{}（{}）",
-                    mode.label(),
-                    awake_duration_label(duration)
+                    craftools_core::i18n::translate(mode.label()),
+                    craftools_core::i18n::translate(&awake_duration_label(duration))
                 );
                 if !self.window_visible {
                     self.notify_tray("保持唤醒", &text);
@@ -793,11 +793,12 @@ impl CraftoolsApp {
         if persist {
             self.config.theme = pref.as_str().to_string();
             let _ = self.persist_config();
+            let label = craftools_core::i18n::translate(mode.label());
             let text = match pref {
                 ThemePreference::System => {
-                    format!("已跟随系统主题（当前{}）", mode.label())
+                    format!("已跟随系统主题（当前{label}）")
                 }
-                _ => format!("已切换为{}主题", mode.label()),
+                _ => format!("已切换为{label}主题"),
             };
             self.set_status(text, true);
         }
@@ -829,7 +830,13 @@ impl CraftoolsApp {
         if mode_changed {
             self.apply_theme_visual(resolved);
             self.run_search();
-            self.set_status(format!("已跟随系统主题切换为{}主题", resolved.label()), true);
+            self.set_status(
+                format!(
+                    "已跟随系统主题切换为{}主题",
+                    craftools_core::i18n::translate(resolved.label())
+                ),
+                true,
+            );
         } else if accent_changed {
             self.apply_theme_visual(resolved);
             self.set_status("已跟随系统强调色更新主题色", true);
@@ -1210,6 +1217,7 @@ impl CraftoolsApp {
     pub(crate) fn copy_text_value(&mut self, text: &str, what: &str) -> bool {
         match winutil::copy_text_to_clipboard(text) {
             Ok(()) => {
+                let what = craftools_core::i18n::translate(what);
                 self.set_status(format!("{what}: {text}"), true);
                 true
             }
@@ -1247,7 +1255,7 @@ impl CraftoolsApp {
                     self.query.clear();
                 }
                 self.run_search();
-                let verb = if pinned { "已置顶为笔记" } else { "已保存为笔记" };
+                let verb = craftools_core::i18n::translate(if pinned { "已置顶为笔记" } else { "已保存为笔记" });
                 self.set_status(format!("{verb}: {}", text.trim()), true);
                 true
             }
@@ -1749,8 +1757,8 @@ impl CraftoolsApp {
             self.awake.set(mode, minutes);
             let text = format!(
                 "已开启保持唤醒：{}（{}）",
-                mode.label(),
-                awake_duration_label(minutes)
+                craftools_core::i18n::translate(mode.label()),
+                craftools_core::i18n::translate(&awake_duration_label(minutes))
             );
             if !self.window_visible {
                 self.notify_tray("保持唤醒", &text);

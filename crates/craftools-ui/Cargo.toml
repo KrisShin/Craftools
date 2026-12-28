@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 craftools-icons = { path = "../craftools-icons" }
+# 界面文案本地化（中英词条与当前语言）。
+craftools-core = { path = "../craftools-core" }
 png = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",

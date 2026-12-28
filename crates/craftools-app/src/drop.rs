@@ -319,9 +319,12 @@ fn incoming_failure_text(err: &str) -> String {
     if t.is_empty() {
         "接收未完成".to_string()
     } else if t.starts_with("接收") {
-        t.to_string()
+        craftools_core::i18n::translate(t).into_owned()
     } else {
-        format!("接收未完成：{t}")
+        format!(
+            "接收未完成：{}",
+            craftools_core::i18n::translate(t)
+        )
     }
 }
 
@@ -361,7 +364,13 @@ pub(crate) fn status_view(
                 DropStatusTone::Error,
             )
         } else {
-            (format!("启动失败：{err}"), DropStatusTone::Error)
+            (
+                format!(
+                    "启动失败：{}",
+                    craftools_core::i18n::translate(err)
+                ),
+                DropStatusTone::Error,
+            )
         }
     } else {
         ("已停止".to_string(), DropStatusTone::Stopped)
@@ -372,9 +381,12 @@ pub(crate) fn status_view(
 fn outgoing_error_text(err: &str) -> String {
     let t = err.trim();
     if t.contains("连接对端失败") && !t.contains("防火墙") {
-        format!("{t}（请检查 Windows 防火墙是否允许专用网络）")
+        format!(
+            "{}（请检查 Windows 防火墙是否允许专用网络）",
+            craftools_core::i18n::translate(t)
+        )
     } else {
-        t.to_string()
+        craftools_core::i18n::translate(t).into_owned()
     }
 }
 
@@ -469,14 +481,19 @@ fn pick_drop_files(start_dir: &Path) -> Vec<PathBuf> {
                         | FOS_ALLOWMULTISELECT,
                 )
                 .ok()?;
-            let all_name: Vec<u16> = "所有文件".encode_utf16().chain(Some(0)).collect();
+            let all_name: Vec<u16> = craftools_core::i18n::translate("所有文件")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
             let all_spec: Vec<u16> = "*.*".encode_utf16().chain(Some(0)).collect();
             let filters = [COMDLG_FILTERSPEC {
                 pszName: PCWSTR(all_name.as_ptr()),
                 pszSpec: PCWSTR(all_spec.as_ptr()),
             }];
             let _ = dialog.SetFileTypes(&filters);
-            let title = HSTRING::from("选择要通过 LocalSend 发送的文件（可多选）");
+            let title = HSTRING::from(
+                craftools_core::i18n::translate("选择要通过 LocalSend 发送的文件（可多选）").as_ref(),
+            );
             let _ = dialog.SetTitle(&title);
             let start_wide: Vec<u16> =
                 start_dir.to_string_lossy().encode_utf16().chain(Some(0)).collect();
@@ -879,7 +896,7 @@ impl CraftoolsApp {
                                 "{} · {} · {}",
                                 d.ip,
                                 d.protocol,
-                                last_seen_label(d.last_seen, now)
+                                craftools_core::i18n::translate(&last_seen_label(d.last_seen, now))
                             ),
                         }
                     })
@@ -907,7 +924,11 @@ impl CraftoolsApp {
                     .map(|f| DropFileView {
                         name: f.file_name.clone(),
                         size_label: util::format_size(f.size),
-                        kind: friendly_file_kind(f.file_type.as_deref(), &f.file_name),
+                        kind: craftools_core::i18n::translate(&friendly_file_kind(
+                            f.file_type.as_deref(),
+                            &f.file_name,
+                        ))
+                        .into_owned(),
                     })
                     .collect(),
                 total_files: req.files.len(),
@@ -1186,6 +1207,7 @@ impl CraftoolsApp {
             return;
         }
         let suffix = if self.config.drop_enabled { "，服务正在重启…" } else { "" };
+        let suffix = craftools_core::i18n::translate(suffix);
         if self.config.drop_enabled {
             self.restart_drop_service();
         }

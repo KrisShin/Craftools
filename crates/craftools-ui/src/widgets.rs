@@ -42,6 +42,32 @@ fn normal() -> DWRITE_FONT_WEIGHT {
     DWRITE_FONT_WEIGHT(400)
 }
 
+/// 单行文本超宽时按容器宽度截断并加省略号；英文标签比中文长时避免溢出到相邻控件。
+fn elide_text(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> String {
+    if max_w <= 12.0 || text.is_empty() {
+        return String::new();
+    }
+    if ui.measure_raw(text, size, weight) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut probe: String = chars[..mid].iter().collect();
+        probe.push('…');
+        if ui.measure_raw(&probe, size, weight) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    out
+}
+
 /// 流式布局：按 `max_width` 从左到右排列 `items`（逻辑宽高），放不下换行。
 /// 返回相对 (0,0) 的矩形列表与总高度；空列表高度为 0。
 pub fn flow_layout(items: &[(f32, f32)], max_width: f32, gap_x: f32, gap_y: f32) -> (Vec<Rect>, f32) {
@@ -199,6 +225,32 @@ impl<'a, 'b> Ui<'a, 'b> {
         icon: Option<IconSlot>,
         active: bool,
     ) -> Response {
+        self.pill_impl(id, rect, label, icon, active, false)
+    }
+
+    /// 不翻译标签的胶囊按钮（用于用户名、笔记标题等内容）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn pill_raw(
+        &mut self,
+        id: impl Into<WidgetId>,
+        rect: Rect,
+        label: &str,
+        icon: Option<IconSlot>,
+        active: bool,
+    ) -> Response {
+        self.pill_impl(id, rect, label, icon, active, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pill_impl(
+        &mut self,
+        id: impl Into<WidgetId>,
+        rect: Rect,
+        label: &str,
+        icon: Option<IconSlot>,
+        active: bool,
+        raw: bool,
+    ) -> Response {
         let id = id.into();
         let it = self.interact(id, rect, true);
         self.clear_focus_on_press(it.pressed_this_frame);
@@ -215,7 +267,7 @@ impl<'a, 'b> Ui<'a, 'b> {
         }
         self.glass(rect, rect.h * 0.5, &spec);
         let fg = if active { p.accent_text } else { p.text_secondary };
-        let tw = self.measure(label, 12.5, normal());
+        let tw = if raw { self.measure_raw(label, 12.5, normal()) } else { self.measure(label, 12.5, normal()) };
         let ic_size = icon.map(|s| icon_def(s).draw_size()).unwrap_or(0.0);
         let gap = if icon.is_some() { 5.0 } else { 0.0 };
         let total = tw + if icon.is_some() { ic_size + gap } else { 0.0 };
@@ -229,7 +281,11 @@ impl<'a, 'b> Ui<'a, 'b> {
             tx += ic_size + gap;
         }
         let ty = Ui::vtop(rect.y, rect.h, 12.5);
-        self.text(label, Rect::new(tx, ty, tw + 8.0, 18.0), 12.5, normal(), fg, TextAlign::Leading);
+        if raw {
+            self.text_raw(label, Rect::new(tx, ty, tw + 8.0, 18.0), 12.5, normal(), fg, TextAlign::Leading);
+        } else {
+            self.text(label, Rect::new(tx, ty, tw + 8.0, 18.0), 12.5, normal(), fg, TextAlign::Leading);
+        }
         Response {
             rect,
             hovered: it.hovered,
@@ -295,9 +351,13 @@ impl<'a, 'b> Ui<'a, 'b> {
         if *value {
             self.icon_slot(IconSlot::CheckboxCheck, box_rect.x + 8.0, cy);
         }
-        let tw = self.measure(label, 12.5, normal());
+        let full = craftools_core::i18n::translate(label);
+        let max_w = (rect.w - 22.0).max(0.0);
+        let shown = elide_text(self, full.as_ref(), 12.5, normal(), max_w);
         let ty = Ui::vtop(rect.y, rect.h, 12.5);
-        self.text(label, Rect::new(rect.x + 22.0, ty, tw + 10.0, 18.0), 12.5, normal(), p.text, TextAlign::Leading);
+        if !shown.is_empty() {
+            self.text_raw(&shown, Rect::new(rect.x + 22.0, ty, max_w, 18.0), 12.5, normal(), p.text, TextAlign::Leading);
+        }
         let changed = it.clicked;
         if changed {
             *value = !*value;

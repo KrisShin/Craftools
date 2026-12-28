@@ -44,7 +44,7 @@ impl AwakeMode {
     /// 中文显示名。
     pub fn label(self) -> &'static str {
         match self {
-            AwakeMode::Off => "关闭",
+            AwakeMode::Off => "不启用",
             AwakeMode::System => "保持系统唤醒（屏幕可关闭）",
             AwakeMode::SystemAndDisplay => "保持系统与屏幕唤醒",
         }
