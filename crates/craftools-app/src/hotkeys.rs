@@ -79,7 +79,7 @@ const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
 const TPM_NONOTIFY: u32 = 0x0080;
 
-// 热键注册 ID 为 1..=11，与 craftools_core::hotkeys::HOTKEY_ACTIONS 顺序一致，
+// 热键注册 ID 为 1..=9，与 craftools_core::hotkeys::HOTKEY_ACTIONS 顺序一致，
 // 支持全部功能自定义全局快捷键（见 `hotkey_id`）。
 
 const MENU_SEARCH: usize = 101;
@@ -539,11 +539,9 @@ pub fn hotkey_action_label(action: &str) -> &'static str {
         "record" => "开始/停止录屏",
         "awake" => "切换保持唤醒",
         "settings" => "打开设置",
-        "theme" => "切换深色/浅色主题",
         "drop" => "开启/关闭 LocalSend",
         "rebuild" => "重建搜索索引",
         "update" => "检查更新",
-        "quit" => "退出 Craftools",
         _ => "自定义快捷键",
     }
 }
@@ -556,11 +554,9 @@ fn hotkey_event(action: &str) -> Option<AppEvent> {
         "record" => Some(AppEvent::ToggleRecord),
         "awake" => Some(AppEvent::ToggleAwake),
         "settings" => Some(AppEvent::OpenSettings),
-        "theme" => Some(AppEvent::ToggleTheme),
         "drop" => Some(AppEvent::ToggleDrop),
         "rebuild" => Some(AppEvent::RebuildIndex),
         "update" => Some(AppEvent::CheckUpdate),
-        "quit" => Some(AppEvent::Quit),
         _ => None,
     }
 }
