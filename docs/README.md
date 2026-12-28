@@ -15,12 +15,12 @@
 
 ### 产品与架构
 
-- [决策记录（ADR）](DECISIONS.md) — 技术选型与关键取舍（ADR-001..065）
+- [决策记录（ADR）](DECISIONS.md) — 技术选型与关键取舍（ADR-001..066）
 - [需求说明（PRD）](PRD.md) — 产品定位、MVP 范围、快捷键、默认排除清单、路径与预算
 - [架构设计](ARCHITECTURE.md) — crate 划分、进程/线程模型、公共接口契约、关键数据流
 - [索引格式与实现规范](INDEX_FORMAT.md) — manifest、chunk 二进制布局、查询语法、增量与对账
-- [文件互传（LocalSend / AirDrop）接入详细设计](DROP_DESIGN.md) — 设计定稿，M1 纯 Rust 能力层已实现（尚未接入界面/配置与真机验证）：不接原生 AirDrop，采用 LocalSend v2.2 兼容互传 + 内置网页互传（零安装）；含协议/安全/依赖/里程碑与开源 AirDrop 方案否决记录
-- [文件互传能力层交接文档](DROP_HANDOFF.md) — M1 已实现 API/事件语义、`feat/d2d-ui` 合并后的界面与配置接入步骤、已知限制与验收清单
+- [文件互传（LocalSend / AirDrop）接入详细设计](DROP_DESIGN.md) — 设计定稿，M1 能力层与 M2 应用接入已完成（尚未真机互通验证）：不接原生 AirDrop，采用 LocalSend v2.2 兼容互传 + 内置网页互传（零安装）；含协议/安全/依赖/里程碑与开源 AirDrop 方案否决记录
+- [文件互传能力层交接文档](DROP_HANDOFF.md) — 历史交接留档：M1 API/事件语义、已知限制与验收清单；M2 已由 main 接入（见 ARCHITECTURE §4.5 / ADR-057），当前实现以代码与架构文档为准
 - [MVP 里程碑与验证记录](MVP.md) — 并行分工、各模块验收标准、实测与修复记录（留档）
 
 ### 发布与状态

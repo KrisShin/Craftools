@@ -1,9 +1,7 @@
 # 文件互传（LocalSend v2.2）能力层交接文档
 
-> 状态：**M1 能力层已实现并通过离线测试（2026-12-26）；尚未接入界面、配置与托盘；尚未与真实 LocalSend 真机互通验证（尚未人工验证）**。
-> 设计依据见 [`DROP_DESIGN.md`](DROP_DESIGN.md)。本文件面向 `feat/d2d-ui` 合并后的界面接入：只说明**已实现的能力、公共 API、事件语义与接入步骤**，不重复协议规范全文。
->
-> 本轮刻意不修改 `craftools-app`、`craftools-core::config`、托盘与设置页，避免和前端重构分支冲突；界面入口由核对接入时按下文落地。
+> 状态：**历史交接文档（M1 能力层 API / 事件语义参考，2026-12-26）；M2 界面、配置、托盘与设置页接入已由 `main` 在 v0.9.1 完成，见 [`ARCHITECTURE.md`](ARCHITECTURE.md) §4.5 与 [ADR-057](DECISIONS.md)；M3 内置网页互传未实现；尚未与真实 LocalSend 设备真机互通验证（尚未人工验证）**。
+> 设计依据见 [`DROP_DESIGN.md`](DROP_DESIGN.md)。本文 §4.7/§6 的配置字段与接入步骤是 M2 实施前的历史建议；当前实际实现以 `crates/craftools-app/src/drop.rs`、`docs/ARCHITECTURE.md` 与 ADR-057 为准，不要按本文重复接入。
 
 ## 1. 已完成与未完成
 
@@ -20,9 +18,9 @@
 - 进程模型：单进程内线程（TCP 监听 1、工作线程 8×512 KiB 栈、UDP 发现 1、应答 1、维护 1）；`shutdown()` 停止监听、释放端口并唤醒等待确认请求；可重复调用。
 - 离线验证：单元/协议测试 24 个、回环集成测试 9 个、`drop_selftest` 5 步。
 
-### 尚未实现（不要假设存在）
+### 尚未实现 / 不在 M1 范围
 
-- **M2 界面接入**：`config.rs` 字段、`DropService` 生命周期管理、托盘「互传」、设置页分组、设备列表/发送/接收确认/进度/历史 UI、防火墙引导文案。
+- **M2 界面接入**：已由 `main` 在 v0.9.1 完成（`AppConfig.drop_*` 字段、`craftools-app/src/drop.rs` 生命周期与事件泵、设置页「LocalSend」分组、接收确认小窗与文字消息预览；见 ARCHITECTURE §4.5 与 ADR-057）。
 - **M3 内置网页互传**（反向下载 + 浏览器上传）：`download` 固定为 `false`，不要展示「网页链接/二维码分享」入口。
 - **`devices.json` / `history.json` 持久化**：M1 只持久化证书/私钥；设备表与进度仅在内存中，进程重启后重新发现。UI 历史页若需要，需在 M2 补充持久化与读取接口（或明确暂不展示历史）。
 - **真实设备互通**：尚未与 Android/iPhone/Windows 官方 LocalSend 真机走查；协议兼容性目前只由回环测试与协议规范保证。
@@ -103,7 +101,7 @@ pub struct DropOptions {
 
 注意：401 的缺失 PIN 尝试也会计入接收端限流计数，UI 应避免连续盲目重试。
 
-## 4. 界面接入步骤（按合并后的 `feat/d2d-ui` 架构落地）
+## 4. 界面接入步骤（历史方案，按合并后的 `feat/d2d-ui` 架构落地；M2 实际已由 `main` 完成，见 ADR-057）
 
 ### 4.1 生命周期
 
@@ -191,7 +189,7 @@ pub drop_encryption: bool,              // 默认 true
 - 设备发现与传输尚未真机验证；如果真机出现 LocalSend 版本差异（例如对端只接受特定证书/字段），优先在 `craftools-drop` 的协议层修正并补回环/协议测试，不要在 UI 层绕过。
 - 关闭服务时若仍有活动连接，`shutdown()` 会等待 worker 的读写超时（最长约 15 s）；接入时如担心阻塞退出流程，可在后台线程调用 `shutdown()` 后再退出 UI。
 
-## 6. 推荐接入顺序（M2）
+## 6. 推荐接入顺序（M2，历史建议；已完成，见 ADR-057）
 
 1. 先在 `craftools-core::config` 加字段与默认可序列化测试（L3 确认），不接 UI；确认旧配置解析回退行为不变。
 2. 在 `craftools-app` 增加服务生命周期封装：按配置启停 `DropService`、事件泵、`DropSnapshot` 缓存、错误状态（端口占用/PIN 非法）。
