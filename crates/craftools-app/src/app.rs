@@ -149,9 +149,14 @@ impl CraftoolsApp {
     pub fn new(
         config: AppConfig,
         awake_state: Arc<Mutex<TrayAwakeState>>,
+        emitter: Emitter,
+        events_rx: Receiver<AppEvent>,
         start_in_settings: bool,
         glass_supported: bool,
     ) -> Self {
+        // 界面语言必须在任何窗口绘制前确定：配置为 system 时非简体中文系统默认英文。
+        let language = craftools_core::i18n::Language::resolve(&config.ui_language);
+        craftools_core::i18n::set_current(language);
         let system_light = craftools_core::system_theme::system_uses_light_theme();
         let system_accent = craftools_core::system_theme::read_system_accent_rgb();
         let theme_pref = ThemePreference::from_config(&config.theme);
@@ -179,8 +184,6 @@ impl CraftoolsApp {
             winutil::wake_event_loop,
         );
 
-        let (emitter, events_rx) = Emitter::new();
-
         let (engine, engine_error) = match build_engine(&config) {
             Ok(e) => (Some(e), None),
             Err(e) => {
@@ -195,7 +198,10 @@ impl CraftoolsApp {
             craftools_core::paths::bundled_packs_dir(),
         );
 
-        let apps = launcher::load_app_entries();
+        // 开始菜单 / AppsFolder 应用枚举会经过 COM Shell，冷启动可能耗时数秒到十几秒；
+        // 放到后台线程，先把托盘、热键与窗口事件循环跑起来。
+        spawn_load_apps(emitter.clone());
+        let apps = Vec::new();
         let notes = notes::load_notes();
         let mut app = Self {
             config,
@@ -1124,7 +1130,7 @@ impl CraftoolsApp {
                     Ok(()) => self.set_status("已开始重建索引（后台进行）", true),
                     Err(e) => self.set_status(format!("重建索引失败: {e:#}"), false),
                 }
-                self.apps = launcher::load_app_entries();
+                spawn_load_apps(self.emitter.clone());
                 self.items.clear();
                 self.selected = 0;
                 self.preview.clear();
@@ -1465,6 +1471,13 @@ impl CraftoolsApp {
 
     pub(crate) fn handle_event(&mut self, ev: AppEvent) {
         match ev {
+            AppEvent::AppsLoaded(apps) => {
+                self.apps = apps;
+                if !self.query.trim().is_empty() || self.category == Category::Apps {
+                    self.run_search();
+                }
+                self.launcher_dirty = true;
+            }
             AppEvent::ToggleSearch => {
                 if self.window_visible && self.window_focused && self.view == View::Launcher {
                     self.hide_window();
@@ -2318,6 +2331,19 @@ pub fn build_index_options(config: &AppConfig) -> IndexOptions {
             .map(PathBuf::from)
             .collect(),
         data_dir: craftools_core::paths::index_dir(),
+    }
+}
+
+/// 在后台枚举开始菜单、执行别名与 AppsFolder 打包应用，完成后通过事件回传。
+fn spawn_load_apps(emitter: Emitter) {
+    let spawned = std::thread::Builder::new()
+        .name("craftools-apps-load".to_string())
+        .spawn(move || {
+            let apps = launcher::load_app_entries();
+            emitter.send(AppEvent::AppsLoaded(apps));
+        });
+    if let Err(e) = spawned {
+        craftools_core::log_warn!("应用列表加载线程启动失败: {e}");
     }
 }
 

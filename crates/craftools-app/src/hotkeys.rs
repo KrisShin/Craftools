@@ -270,6 +270,8 @@ impl std::fmt::Debug for DropStartOutcome {
 /// 跨线程事件：托盘/热键线程与后台工作线程 → UI 线程。
 #[derive(Debug)]
 pub enum AppEvent {
+    /// 后台线程完成开始菜单 / AppsFolder 应用枚举后回传，避免阻塞冷启动与托盘。
+    AppsLoaded(Vec<crate::launcher::AppEntry>),
     ToggleSearch,
     Screenshot,
     PinClipboard,

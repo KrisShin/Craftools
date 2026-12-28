@@ -319,6 +319,9 @@ impl AppEntry {
 /// 别名搜索。AppsFolder 中与 WindowsApps 执行别名指向同一包族的条目会合并，避免出现
 /// “Wt”和“终端”两个重复结果。
 pub fn load_app_entries() -> Vec<AppEntry> {
+    // 整轮扫描只初始化一次 COM：逐快捷方式 CoInitializeEx/CoUninitialize 会在冷启动时
+    // 反复创建销毁 OLE 套间，数百个 .lnk 累计可拖慢托盘与界面数秒到十几秒。
+    let _com = ComInitGuard::new();
     let mut dirs = Vec::new();
     if let Ok(appdata) = std::env::var("APPDATA") {
         dirs.push(PathBuf::from(appdata).join("Microsoft/Windows/Start Menu/Programs"));
@@ -352,6 +355,28 @@ pub fn load_app_entries() -> Vec<AppEntry> {
     });
     out.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
     out
+}
+
+/// 作用域内初始化 COM（STA）；Drop 时按调用是否成功配对 CoUninitialize。
+struct ComInitGuard {
+    initialized: bool,
+}
+
+impl ComInitGuard {
+    fn new() -> Self {
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        Self { initialized }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
 }
 
 /// 如果 WindowsApps 执行别名在某个已收录打包应用的包族镜像目录中存在同名文件，
@@ -444,15 +469,7 @@ fn collect_packaged_apps(out: &mut Vec<AppEntry>) {
 }
 
 fn collect_apps_folder_items() -> windows::core::Result<Vec<AppEntry>> {
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let need_uninit = init.is_ok();
-        let result = collect_apps_folder_inner();
-        if need_uninit {
-            CoUninitialize();
-        }
-        result
-    }
+    unsafe { collect_apps_folder_inner() }
 }
 
 unsafe fn collect_apps_folder_inner() -> windows::core::Result<Vec<AppEntry>> {
@@ -542,7 +559,7 @@ fn collect_apps(dir: &Path, group: Option<&str>, out: &mut Vec<AppEntry>, depth:
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if !name.is_empty() {
-                    let keywords = shortcut_search_keywords(&path);
+                    let keywords = shortcut_search_keywords_in_com(&path);
                     out.push(AppEntry {
                         name,
                         path,
@@ -556,6 +573,7 @@ fn collect_apps(dir: &Path, group: Option<&str>, out: &mut Vec<AppEntry>, depth:
 }
 
 /// 解析 .lnk 快捷方式指向的目标路径；只处理扩展名为 lnk 的普通文件。
+/// 调用方必须已初始化 COM。
 fn resolve_lnk_target(path: &Path) -> Option<PathBuf> {
     if !path
         .extension()
@@ -565,26 +583,17 @@ fn resolve_lnk_target(path: &Path) -> Option<PathBuf> {
         return None;
     }
     unsafe {
-        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let need_uninit = init.is_ok();
-        let result = (|| -> Option<PathBuf> {
-            let link: IShellLinkW =
-                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-            let file: IPersistFile = link.cast().ok()?;
-            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
-            let mut buf = vec![0u16; 1024];
-            link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            if len == 0 {
-                return None;
-            }
-            Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
-        })();
-        if need_uninit {
-            CoUninitialize();
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        let mut buf = vec![0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len == 0 {
+            return None;
         }
-        result
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
     }
 }
 
@@ -609,7 +618,13 @@ fn target_search_keywords(target: &Path) -> String {
     parts.join(" ")
 }
 
+#[cfg(test)]
 fn shortcut_search_keywords(path: &Path) -> String {
+    let _com = ComInitGuard::new();
+    shortcut_search_keywords_in_com(path)
+}
+
+fn shortcut_search_keywords_in_com(path: &Path) -> String {
     resolve_lnk_target(path)
         .map(|target| target_search_keywords(&target))
         .unwrap_or_default()

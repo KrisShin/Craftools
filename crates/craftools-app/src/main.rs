@@ -90,28 +90,42 @@ fn main() {
         }
     }
 
-    // 主线程负责应用状态与各原生窗口的命令桥；托盘/热键线程在首次同步前启动，
-    // 句柄由 main 持有并在主循环退出时清理。
+    // 界面语言必须在任何窗口/托盘菜单绘制前确定：配置为 system 时非简体中文系统默认英文。
+    let language = craftools_core::i18n::Language::resolve(&config.ui_language);
+    craftools_core::i18n::set_current(language);
+
+    // 托盘/热键线程放在所有重初始化之前：托盘图标不必等索引、应用扫描与窗口线程就绪。
     let tray_handle: Arc<Mutex<Option<hotkeys::TrayHandle>>> = Arc::new(Mutex::new(None));
     let awake_state = Arc::new(Mutex::new(hotkeys::TrayAwakeState::default()));
+    let (emitter, events_rx) = hotkeys::Emitter::new();
+    let handle = hotkeys::spawn_hotkey_tray(
+        emitter.clone(),
+        config.hotkeys.clone(),
+        Arc::clone(&awake_state),
+    );
+    *tray_handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+
     let backdrop_ok = winutil::backdrop_supported();
     let start_in_settings = std::env::args().any(|a| a == "--settings");
     let mut app = app::CraftoolsApp::new(
         config,
-        Arc::clone(&awake_state),
+        awake_state,
+        emitter,
+        events_rx,
         start_in_settings,
         backdrop_ok,
     );
     if start_in_settings {
         app.start_in_settings();
     }
-    let handle = hotkeys::spawn_hotkey_tray(
-        app.emitter.clone(),
-        app.config.hotkeys.clone(),
-        Arc::clone(&awake_state),
-    );
-    app.set_tray_control(handle.control());
-    *tray_handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+    let control = tray_handle
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|h| h.control());
+    if let Some(control) = control {
+        app.set_tray_control(control);
+    }
     spawn_system_theme_watcher(app.emitter.clone());
 
     app.run_event_loop();
