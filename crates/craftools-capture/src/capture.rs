@@ -2188,9 +2188,9 @@ impl Overlay {
 
     fn hint_label(&self) -> &'static str {
         if self.select_for_record {
-            "拖拽选择录屏区域 · Esc / 右键取消"
+            "单击选中窗口 · 拖拽选择录屏区域 · Esc / 右键取消"
         } else {
-            "拖拽选择区域 · Esc / 右键取消"
+            "单击选中窗口 · 拖拽选择区域 · Esc / 右键取消"
         }
     }
 
