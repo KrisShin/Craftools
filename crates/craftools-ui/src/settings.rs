@@ -190,6 +190,13 @@ pub enum VideoPathTarget {
     LastOutput,
 }
 
+/// 「关于」页可直达的本机路径。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AboutPath {
+    DataDir,
+    LogFile,
+}
+
 /// 组件包状态视图。
 #[derive(Clone, Debug, PartialEq)]
 pub enum PackStatusView {
@@ -754,6 +761,7 @@ pub enum SettingsCommand {
     CheckUpdate,
     DownloadUpdate,
     OpenUrl(String),
+    RevealAboutPath(AboutPath),
     BackToLauncher,
     RequestHide,
 }
@@ -4923,10 +4931,15 @@ fn tab_about(
 ) -> f32 {
     let ix = x + CARD_PAD;
     let iw = w - CARD_PAD * 2.0;
+    // 路径行尾预留 26px 图标按钮列，文字换行宽度相应收窄，卡片高度按 图标/文字 较高者计算。
+    let path_icon = 26.0;
+    let path_text_w = (iw - path_icon - 6.0).max(40.0);
     let data_line = format!("数据目录：{}", model.data_dir);
     let log_line = format!("日志文件：{}", model.log_file);
-    let data_h = wrapped_height(ui, &data_line, iw, 11.5, NORMAL);
-    let log_h = wrapped_height(ui, &log_line, iw, 11.5, NORMAL);
+    let data_text_h = wrapped_height(ui, &data_line, path_text_w, 11.5, NORMAL);
+    let log_text_h = wrapped_height(ui, &log_line, path_text_w, 11.5, NORMAL);
+    let data_h = data_text_h.max(path_icon);
+    let log_h = log_text_h.max(path_icon);
     let notes_text = match &model.update {
         UpdateView::Available { notes, .. } if !notes.trim().is_empty() => notes.chars().take(600).collect::<String>(),
         _ => String::new(),
@@ -4983,9 +4996,17 @@ fn tab_about(
         state.push(SettingsCommand::OpenUrl("https://toputils.top".to_string()));
     }
     cy += link_h + 8.0;
-    ui.text_wrapped(&data_line, Rect::new(ix, cy, iw, data_h), 11.5, NORMAL, p.text_muted, TextAlign::Leading);
+    ui.text_wrapped(&data_line, Rect::new(ix, cy, path_text_w, data_text_h), 11.5, NORMAL, p.text_muted, TextAlign::Leading);
+    let data_icon_r = Rect::new(ix + iw - path_icon, cy + (data_h - path_icon) * 0.5, path_icon, path_icon);
+    if ui.icon_button(action_id("about_data_dir"), data_icon_r, IconSlot::RowActionReveal, true).clicked {
+        state.push(SettingsCommand::RevealAboutPath(AboutPath::DataDir));
+    }
     cy += data_h + 4.0;
-    ui.text_wrapped(&log_line, Rect::new(ix, cy, iw, log_h), 11.5, NORMAL, p.text_muted, TextAlign::Leading);
+    ui.text_wrapped(&log_line, Rect::new(ix, cy, path_text_w, log_text_h), 11.5, NORMAL, p.text_muted, TextAlign::Leading);
+    let log_icon_r = Rect::new(ix + iw - path_icon, cy + (log_h - path_icon) * 0.5, path_icon, path_icon);
+    if ui.icon_button(action_id("about_log_file"), log_icon_r, IconSlot::RowActionReveal, true).clicked {
+        state.push(SettingsCommand::RevealAboutPath(AboutPath::LogFile));
+    }
     cy += log_h + 10.0;
     if model.packaged {
         ui.text_row("Microsoft Store 版：更新由 Microsoft Store 自动提供", ix, cy, iw, 20.0, 11.5, NORMAL, p.text_muted, TextAlign::Leading);
@@ -5019,9 +5040,25 @@ fn tab_about(
             UpdateView::Failed(e) => {
                 let note = "检查更新失败（离线可正常使用）";
                 let bw = ui.badge_at(ix, cy + 4.0, 22.0, note, BadgeTone::Warning);
-                let (clicked, _) = draw_button(ui, action_id("update_retry"), ix + bw + 8.0, cy, "重试", ButtonStyle::Secondary, Some(IconSlot::ButtonRefreshText), true);
+                let retry_x = ix + bw + 8.0;
+                let retry_w = button_width(ui, "重试", Some(IconSlot::ButtonRefreshText));
+                let (clicked, _) = draw_button(ui, action_id("update_retry"), retry_x, cy, "重试", ButtonStyle::Secondary, Some(IconSlot::ButtonRefreshText), true);
                 if clicked {
                     state.push(SettingsCommand::CheckUpdate);
+                }
+                // 直连 GitHub API 失败时给出仓库最新 Release 的网页入口，由用户点击后交给浏览器下载。
+                let (open_release, _) = draw_button(
+                    ui,
+                    action_id("update_release_page"),
+                    retry_x + retry_w + 8.0,
+                    cy,
+                    "打开发布页",
+                    ButtonStyle::Ghost,
+                    Some(IconSlot::ButtonOpenText),
+                    true,
+                );
+                if open_release {
+                    state.push(SettingsCommand::OpenUrl(craftools_core::updater::latest_release_page_url()));
                 }
                 cy += BUTTON_H + 4.0;
                 let eh = wrapped_height(ui, e, iw, 10.5, NORMAL);

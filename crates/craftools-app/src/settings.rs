@@ -1256,6 +1256,26 @@ impl CraftoolsApp {
                     self.set_status(format!("打开链接失败: {e:#}"), false);
                 }
             }
+            SettingsCommand::RevealAboutPath(target) => {
+                let (path, is_dir) = match target {
+                    craftools_ui::settings::AboutPath::DataDir => (craftools_core::paths::data_dir(), true),
+                    craftools_ui::settings::AboutPath::LogFile => (
+                        craftools_core::paths::logs_dir().join("craftools.log"),
+                        false,
+                    ),
+                };
+                let res = if is_dir || !path.is_file() {
+                    // 目录直接打开；日志文件尚未生成时退而打开日志目录，避免资源管理器报找不到文件。
+                    let dir = if is_dir { path.clone() } else { path.parent().map(|p| p.to_path_buf()).unwrap_or(path.clone()) };
+                    winutil::shell_open(&dir)
+                } else {
+                    winutil::reveal_in_explorer(&path)
+                };
+                match res {
+                    Ok(()) => self.set_status(format!("已打开: {}", path.display()), true),
+                    Err(e) => self.set_status(format!("打开失败: {e:#}"), false),
+                }
+            }
             SettingsCommand::BackToLauncher => self.go_launcher(),
             SettingsCommand::RequestHide => {
                 if winutil::preview_window_is_foreground() {

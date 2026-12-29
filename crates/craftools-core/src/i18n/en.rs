@@ -483,6 +483,7 @@ pub(crate) const ENTRIES: &[(&str, &str)] = &[
     ("检查更新", "Check for updates"),
     ("正在检查更新…", "Checking for updates…"),
     ("检查更新失败（离线可正常使用）", "Update check failed (offline use is unaffected)"),
+    ("打开发布页", "Open release page"),
     ("更新失败: {}", "Update failed: {}"),
     ("更新完成，正在重启…", "Update complete, restarting…"),
     ("更新完成，正在重启…", "Update complete, restarting…"),

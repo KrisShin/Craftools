@@ -61,6 +61,16 @@ pub fn repo_slug() -> String {
     std::env::var("CRAFTOOLS_REPO").unwrap_or_else(|_| "KrisShin/Craftools".to_string())
 }
 
+/// 仓库「最新 Release」网页地址。直连 GitHub API 失败时作为手动下载入口，
+/// 由浏览器完成跳转与下载，不依赖 API 限流或更新器自身的网络栈。
+pub fn latest_release_page_url() -> String {
+    latest_release_page_url_for(&repo_slug())
+}
+
+fn latest_release_page_url_for(slug: &str) -> String {
+    format!("https://github.com/{slug}/releases/latest")
+}
+
 /// 解析版本号为数字段（忽略前导 v 与预发布后缀）。缺失段视为 0。
 fn parse_ver(v: &str) -> Vec<u64> {
     let core = v.trim().trim_start_matches(['v', 'V']);
@@ -807,6 +817,14 @@ mod tests {
         let dir = Path::new(r"D:\Tools\Craftools");
         let markers = InstallMarkers::default();
         assert_eq!(classify_install_kind(dir, &markers), InstallKind::Portable);
+    }
+
+    #[test]
+    fn latest_release_page_url_uses_releases_latest_path_without_api() {
+        assert_eq!(
+            latest_release_page_url_for("KrisShin/Craftools"),
+            "https://github.com/KrisShin/Craftools/releases/latest"
+        );
     }
 
     #[test]
