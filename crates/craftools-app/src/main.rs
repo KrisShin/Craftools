@@ -65,11 +65,7 @@ fn main() {
     }
 
     winutil::init_event_loop_thread();
-    let migrated = craftools_core::paths::migrate_legacy_data_dir();
     craftools_core::logging::init();
-    if migrated {
-        craftools_core::log_info!("已将旧版 Tools10 数据目录迁移为 Craftools");
-    }
     craftools_core::log_info!("Craftools {} 启动", env!("CARGO_PKG_VERSION"));
 
     // 单实例：已有实例时静默退出。

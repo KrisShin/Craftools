@@ -308,8 +308,8 @@ fn base_model(tab: SettingsTab) -> SettingsModel {
             HotkeyRowView { action: "find_mouse".to_string(), label: "找鼠标".to_string(), binding: "Ctrl×3".to_string(), recording: false, can_clear: false },
         ],
         drop: Default::default(),
-        data_dir: r"C:\Users\Kris\AppData\Local\Tools10".to_string(),
-        log_file: r"C:\Users\Kris\AppData\Local\Tools10\logs\craftools.log".to_string(),
+        data_dir: r"C:\Users\Kris\AppData\Local\Craftools".to_string(),
+        log_file: r"C:\Users\Kris\AppData\Local\Craftools\logs\craftools.log".to_string(),
         update: UpdateView::Available { latest: "0.9.0".to_string(), notes: "原生设置窗口与视频编辑器迁移。".to_string() },
     }
 }

@@ -11,8 +11,7 @@ param(
 # 设计约束（与 NSIS 版一致，见 AGENTS.md「不可动」）：
 #   * 纯 per-user 安装（Scope="perUser"）：不请求管理员权限、不写 HKLM、不注册服务；
 #     默认目录 %LOCALAPPDATA%\Programs\Craftools，与 NSIS 版一致。
-#   * 打包文件只取 dist 中的 Craftools.exe / README.md / LICENSE，避免把旧版本残留
-#     （例如 dist\Tools10.exe）带进安装包。
+#   * 打包文件只取 dist 中的 Craftools.exe / README.md / LICENSE，避免把旧版本残留带进安装包。
 #   * 安装前结束运行中的 Craftools.exe；卸载只移除程序、快捷方式与卸载项，
 #     不触碰 %LOCALAPPDATA%\Craftools 下的用户配置/笔记/索引/组件包。
 #   * 从旧 NSIS 版直接覆盖安装时，清理默认目录遗留的 Uninstall.exe、开始菜单卸载

@@ -20,7 +20,7 @@ try {
     $zipName = "Craftools-v$version-win-x64.zip"
     $zipPath = Join-Path $out $zipName
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-    # 只打包三个发布文件，避免 dist 里历史残留（例如 dist\Tools10.exe）被带进 zip。
+    # 只打包三个发布文件，避免 dist 里历史残留文件被带进 zip。
     foreach ($name in @("Craftools.exe", "LICENSE", "README.md")) {
         if (-not (Test-Path -LiteralPath (Join-Path $dist $name))) {
             throw "dist\$name not found; release build did not produce it"
