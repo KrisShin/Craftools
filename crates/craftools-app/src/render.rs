@@ -634,7 +634,7 @@ fn mock_preview_model(scene: PreviewScene) -> PreviewModel {
             craftools_ui::IconSlot::PreviewDoc,
             PreviewContent::Text {
                 content: [
-                    "[2026-12-28 09:30:12] INFO  Craftools 0.9.5 启动",
+                    "[2026-12-28 09:30:12] INFO  Craftools 0.9.6 启动",
                     "[2026-12-28 09:30:12] INFO  搜索索引加载完成：820000 条目，耗时 18 ms",
                     "[2026-12-28 09:30:15] INFO  热键注册成功：search = Alt+Space",
                     "[2026-12-28 09:30:15] INFO  热键注册成功：screenshot = F1",

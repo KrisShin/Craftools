@@ -34,17 +34,17 @@ Craftools 是 **TopUtils · 顶尖工具**（[https://toputils.top](https://topu
 
 > 只保留线上最新版与当前待发布版；完整历史见 [docs/release-notes.md](docs/release-notes.md)。
 
+### v0.9.6（待发布）
+
+- 新增「找鼠标」功能：默认连按 3 次 Ctrl 触发，当前屏幕柔和淡入压暗并在指针位置显示聚光灯光圈，随后自动淡出；移动鼠标时聚光灯紧贴跟随约 0.5 秒后开始淡出，点击或按 Esc 以淡出动画退出。可在设置页「快捷键」改绑、开关。
+- 检查更新失败时「关于与更新」页提供「打开发布页」按钮；数据目录与日志文件路径行尾新增跳转图标；截图工具条「贴图」改为在原选区位置出现。
+- 启动器底部状态栏精简并新增日期时间，快捷键提示移入搜索框右侧。
+
 ### v0.9.5 (2026-12-29)
 
 - 修复 LocalSend 接收文件失败：部分手机端客户端上传文件时使用分块传输（`Transfer-Encoding: chunked`），此前会被拒绝并提示 400；现在可正常接收文件，并校验实际大小与声明一致。
 - 升级 LocalSend 互传体验：接受接收请求后或开始发送文件时都会显示独立的进度窗口，展示当前文件、已传大小、总大小、速度与进度条，并支持取消；传输完成或失败后窗口保留结果，手动关闭才收起。
 - LocalSend 纯文字消息改为一次性接收：接受后直接复制到剪贴板并在窗口内预览，不再在接收目录保存为文本文件。
-
-### v0.9.4 (2026-12-28)
-
-- 启动器搜索支持拼音、多关键字与模糊匹配：文件、应用、内置命令、书签与笔记均可按拼音全拼、首字母、首字母/全拼混合与多音字（如 `cq`→重庆、`lvse`→绿色）命中；空格分隔的多个关键字按 AND 匹配且顺序无关；支持单个 ASCII 单词内的缩略子序列（如 `pwsh`→PowerShell、`chn`→changelog）与长词的单字符错漏/替换/相邻换位（如 `reprot`→report）。结果按字面量 > 拼音 > 模糊分层排序，引号短语、路径与通配符仍按字面量匹配；不改变索引缓存格式与体积。
-- 修复检查更新失败：在同时发布 ARM64 与 x64 安装包时，旧更新器会误选 ARM64 压缩包并因校验清单缺少条目而报错。更新器现在按当前系统架构与安装方式选择对应升级包——便携版下载 ZIP 替换程序，exe 安装版静默运行新版安装包覆盖安装，MSI 安装版通过 Windows Installer 覆盖升级；下载后按对应架构的 `SHA256SUMS.txt` / `SHA256SUMS-arm64.txt` 校验，缺少对应安装包时拒绝更新而不会改用其他格式或架构。
-- 注意：v0.9.3 及更早版本内置的旧更新器仍受上述问题影响，从旧版本升级到 v0.9.4 请手动下载对应安装包；安装 v0.9.4 后，后续检查更新会自动选择正确安装包。
 
 ## 目录结构
 
@@ -92,7 +92,7 @@ pwsh -NoProfile -File .\scripts\package-release.ps1
 pwsh -NoProfile -File .\scripts\package-release.ps1 -Mirror
 ```
 
-生成 `Output\Craftools-v0.9.5-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
+生成 `Output\Craftools-v0.9.6-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
 `-Mirror` 只对本次 cargo 命令生效，不写入任何配置文件。
 
 ### NSIS 安装包（单用户，无需管理员权限）
@@ -105,7 +105,7 @@ pwsh -NoProfile -File .\scripts\build-installer.ps1
 pwsh -NoProfile -File .\scripts\build-installer.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.9.5-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
+生成 `Output\Craftools-v0.9.6-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
 
 ### MSI 安装包（单用户，无需管理员权限）
 
@@ -123,7 +123,7 @@ pwsh -NoProfile -File .\scripts\build-msi.ps1
 pwsh -NoProfile -File .\scripts\build-msi.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.9.5-win-x64.msi`（并写入 `Output\SHA256SUMS.txt`）：采用 `Scope="perUser"` 的纯当前用户安装，默认目录同为 `%LOCALAPPDATA%\Programs\Craftools`，不请求管理员权限、不写 HKLM、不注册服务；创建开始菜单/桌面快捷方式与当前用户卸载项，安装/卸载前结束运行中的 `Craftools.exe`，安装完成后自动启动（`msiexec /i ... AUTOLAUNCH=0` 可关闭自动启动）。静默安装示例：`msiexec /i Craftools-v0.9.5-win-x64.msi /qn /norestart AUTOLAUNCH=0`。卸载只移除程序、快捷方式、卸载项与 HKCU Run 自启值，始终保留 `%LOCALAPPDATA%\Craftools` 下的配置、笔记、索引与组件包；从旧 NSIS 默认安装覆盖升级时会清理旧版 `Uninstall.exe`、开始菜单旧快捷方式与 HKCU 卸载项（自定义安装目录请先卸载旧版再安装 MSI）。可选参数 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 供 CI 尝试 ARM64 包（本机默认仍为 x64）。
+生成 `Output\Craftools-v0.9.6-win-x64.msi`（并写入 `Output\SHA256SUMS.txt`）：采用 `Scope="perUser"` 的纯当前用户安装，默认目录同为 `%LOCALAPPDATA%\Programs\Craftools`，不请求管理员权限、不写 HKLM、不注册服务；创建开始菜单/桌面快捷方式与当前用户卸载项，安装/卸载前结束运行中的 `Craftools.exe`，安装完成后自动启动（`msiexec /i ... AUTOLAUNCH=0` 可关闭自动启动）。静默安装示例：`msiexec /i Craftools-v0.9.6-win-x64.msi /qn /norestart AUTOLAUNCH=0`。卸载只移除程序、快捷方式、卸载项与 HKCU Run 自启值，始终保留 `%LOCALAPPDATA%\Craftools` 下的配置、笔记、索引与组件包；从旧 NSIS 默认安装覆盖升级时会清理旧版 `Uninstall.exe`、开始菜单旧快捷方式与 HKCU 卸载项（自定义安装目录请先卸载旧版再安装 MSI）。可选参数 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 供 CI 尝试 ARM64 包（本机默认仍为 x64）。
 
 ### MSIX 安装包（Microsoft Store）
 
@@ -140,7 +140,7 @@ pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild -PacksDir "$env:LOCALA
 pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild -SkipRuntime
 ```
 
-生成 `Output\Craftools-v0.9.5-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`；可选 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 仅供 CI 尝试，本机默认仍是 x64）。**x64 与 ARM64 MSIX 默认都把运行时组件包（ONNX Runtime 1.20.1、PP-OCRv6 模型、MI-GAN 模型）打进包内 `Packs\<id>\<version>\`**：未传 `-PacksDir` 时从魔搭社区 `KrisShin/Craftools-Packs` 下载 3 个 zip 到 `target\packs-cache`，按内嵌 SHA-256 校验后解压，产物体积约 56 MB（解压后约 68 MB）；包内不再需要联网下载可执行 DLL，设置页组件包显示“已内置”且不提供卸载/导入入口，截图 OCR 直接加载包内 `onnxruntime.dll` 与模型。其他安装包（ZIP / NSIS / MSI）保持现有行为（按需安装到 `%LOCALAPPDATA%\Craftools\packs`，或本地 zip 导入）。魔搭 onnxruntime-cpu 组件包只有 x64 DLL，因此 **ARM64 MSIX 的 ONNX Runtime 改用 NuGet 官方 `Microsoft.ML.OnnxRuntime` 1.20.1 的 win-arm64 二进制**（同样按 `Packs\onnxruntime-cpu\1.20.1\` 摊平并附许可证，打包时校验 PE Machine 为 ARM64），PP-OCRv6 与 MI-GAN 模型沿用同一组件包。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；启动时只回读系统真实状态，不覆盖用户在系统「启动应用」里的开关；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。商店提交时需在描述开头披露内置的第三方运行时/模型及其许可证（ONNX Runtime MIT + ThirdPartyNotices、RapidOCR Apache-2.0、MI-GAN MIT；许可证文件已随 `Packs\` 内置于包）。
+生成 `Output\Craftools-v0.9.6-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`；可选 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 仅供 CI 尝试，本机默认仍是 x64）。**x64 与 ARM64 MSIX 默认都把运行时组件包（ONNX Runtime 1.20.1、PP-OCRv6 模型、MI-GAN 模型）打进包内 `Packs\<id>\<version>\`**：未传 `-PacksDir` 时从魔搭社区 `KrisShin/Craftools-Packs` 下载 3 个 zip 到 `target\packs-cache`，按内嵌 SHA-256 校验后解压，产物体积约 56 MB（解压后约 68 MB）；包内不再需要联网下载可执行 DLL，设置页组件包显示“已内置”且不提供卸载/导入入口，截图 OCR 直接加载包内 `onnxruntime.dll` 与模型。其他安装包（ZIP / NSIS / MSI）保持现有行为（按需安装到 `%LOCALAPPDATA%\Craftools\packs`，或本地 zip 导入）。魔搭 onnxruntime-cpu 组件包只有 x64 DLL，因此 **ARM64 MSIX 的 ONNX Runtime 改用 NuGet 官方 `Microsoft.ML.OnnxRuntime` 1.20.1 的 win-arm64 二进制**（同样按 `Packs\onnxruntime-cpu\1.20.1\` 摊平并附许可证，打包时校验 PE Machine 为 ARM64），PP-OCRv6 与 MI-GAN 模型沿用同一组件包。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；启动时只回读系统真实状态，不覆盖用户在系统「启动应用」里的开关；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。商店提交时需在描述开头披露内置的第三方运行时/模型及其许可证（ONNX Runtime MIT + ThirdPartyNotices、RapidOCR Apache-2.0、MI-GAN MIT；许可证文件已随 `Packs\` 内置于包）。
 
 本地侧载测试（参照 StatViewer 的 `install-msix-local.ps1`；未签名 MSIX 需管理员 PowerShell 写入本机信任存储，或开启开发者模式；脚本会校验清单 Identity Name/Publisher 是否与预占一致）：
 
@@ -189,12 +189,12 @@ push、pull_request 与手动触发均不会运行该工作流。MSIX 默认包�
 
 `GITHUB_TOKEN` 由 Actions 自动注入，无需手动添加；未配置 `ZOHO_MAIL_USER` / `ZOHO_MAIL_SECRET` 时邮件步骤只给出 warning 并跳过，不影响发布。邮件收件人固定为 `krisshin@qq.com`（脚本为根目录 `send-release-summary.ps1`）。
 
-## 当前实现与实测（v0.9.5）
+## 当前实现与实测（v0.9.6）
 
 > 用户可感知的版本变更见「近期更新」与 `docs/release-notes.md`；以下为各模块实现状态与实测数据汇总。
 
 - 搜索索引（craftools-index）：无提权目录索引、分块快照 mmap、查询语法（含拼音全拼/首字母/多音字、空格多关键字 AND 与模糊匹配：单段子序列/单字符容错）、RDCW 实时增量、启动对账；本机全盘（C+D，默认排除）实测约 80.6 万条 / 34.41 MiB 缓存（35 个 chunk），完整构建约 9 s，热加载约 17–20 ms，首屏查询约 2–8 ms。排除目录（`Cache`、`Temp`、`.git` 等）内的变化会被监听层直接丢弃；引擎与应用数据目录（`%LOCALAPPDATA%\Craftools`）自动排除，避免索引自身写入造成自监听循环。
-- 截图/贴图（craftools-capture）：区域框选、矩形/圆形/箭头/自由画笔/文字标注（圆形与画笔按住 Shift 分别约束正圆与直线）、撤销、剪贴板（CF_DIB+PNG）、保存 PNG、置顶贴图（拖动/滚轮缩放/右键菜单）；框选前支持窗口感知：按 z 序枚举可见顶层窗口（跳过桌面/任务栏等系统壳层与 DWM cloaked 窗口，取 DWM 扩展边界），悬停高亮所在窗口、单击选中整窗、拖动端点吸附附近窗口边缘；选区建立后按 `Ctrl+C` 直接复制含标注的选区并退出浮层；标注支持 5 种预设颜色（红/黄/绿/蓝/白，含文字）与 1–24 逻辑像素连续粗细（工具条滑动条 + 鼠标滚轮联动）；标注完成后可点击选中（外框与角手柄），拖动移动、Delete/Backspace 删除、Ctrl+Z 撤销，改色或改粗细直接作用于选中标注；可缩放标注（矩形/圆形/箭头/自由画笔，文字不显示手柄）拖动角手柄缩放，支持 Alt 中心缩放、Shift 保持宽高比；编辑时按位置切换鼠标指针（角手柄对角缩放箭头、可拖动标注十字箭头、文字编辑文本光标）；文字标注可点击重新编辑，提交或失焦后不再处于编辑态；工具条「录屏」按当前选区进入 3 秒倒计时并复用选区录制，「OCR」优先调用组件包内 PP-OCRv6（动态加载 onnxruntime.dll + 检测/识别 ONNX 模型），未安装或加载/推理失败时回退系统 Windows.Media.Ocr（两引擎均不可用时按钮不显示），识别引擎名显示在结果窗口提示行，清理中文分隔空格后在独立「文字识别 · 大爆炸」窗口中以可编辑文本域和可点选/拖动的词语块展示，由用户选择复制全文或选中词语（不再直接覆盖剪贴板）；「二维码」用 rqrr 解码选区二维码并交给同一结果窗口（可复制或打开链接）；紧凑圆角工具条（26px 高按钮、色点选择、粗细滑动条、纯文字/悬停高亮、取消悬停红色）带 SVG 图标；选区/尺寸胶囊/输入框保持圆角玻璃风格；工具条「长截图」进入滚动拼接模式：隐藏冻结浮层，仅在选区外显示可穿透蓝色边框、四角 L 形标记与玻璃控制条（自动/暂停/继续/已停止、完成、取消、已截取高度），目标窗口保持可见可直接滚动，后台每 140ms 抓取选区并在画面稳定后按分块内容权重（纯色/平滑渐变权重 0，单线/小装饰低权重，文字/密集内容高权重）匹配纵向重叠拼接新行（容忍滚动条/固定侧栏/页眉页脚/光标闪烁/动图和局部动画/高 DPI 小数像素滚动），滚动时经低层鼠标滚轮钩子即时抓帧并估算预期位移辅助匹配，选区内顶部以绿色半透明常亮遮罩（高度平滑缩放跟随动画）、分界线与「上一屏已有」标签实时标出与上一屏的重叠范围；点击「自动」每次目标向下翻选区高度约三分之一，按保守初值与实测像素位移校准滚轮步长，触底或达最大高度自动停止不可继续，任意键/鼠标移动暂停后可继续；最大 16000px 且受 128MB 缓冲上限约束，未找到重叠时不再中止，而是跳过新帧顶/底栏首尾直连（提示「无重叠，已首尾直连」），达到上限时提示用户，完成后保存 `LongScreenshot_YYYYMMDD_HHMMSS.png` 并复制到剪贴板；选区四角与边缘可拖拽调整（长截图拖拽期间暂停抓帧/自动滚动，松手按新选区重启）；先按整列静止差排除固定侧栏列，再以同位置剖面平均亮度差 <6（带内允许连续 4 行动态行、至少半数行固定且至少 2 行有纹理）识别顶/底固定栏，半透明悬浮输入框/dock 用水平强边位置 Jaccard 兜底；灰度差已给出精确边界时不叠加 Jaccard 留白；单侧 ≤30% 且中间内容至少保留 30%，匹配/静止判定/重叠预览均在去栏内容区工作，首次识别底栏后从首帧裁剪一次且仅追加可滚动区底部 `shift` 行，直连时同样跳过新帧顶/底栏；精确哈希失败时用分类式有符号偏差位移估计兜底：行相对中位亮度偏差 + 行级偏移归一化亮度漂移、有效列保留最低误差 50% 忽略固定侧栏/滚动条/动画列、逐行扫描候选（最多 32 采样列、自适应行距）后对最多 8 个谷底 ±6 精化，再以接缝中位数 ≤16 或 ±2..4 深坑 ≤0.6 倍确认并 ±24 吸附；仍失败退回固定容差偏差剖面匹配，内容区无有效位移则首尾直连（纯色帧与超限仍保护原结果）。
+- 截图/贴图（craftools-capture）：区域框选、矩形/圆形/箭头/自由画笔/文字标注（圆形与画笔按住 Shift 分别约束正圆与直线）、撤销、剪贴板（CF_DIB+PNG）、保存 PNG、置顶贴图（截图工具条「贴图」按原选区位置原位出现，剪贴板贴图以光标为中心；拖动/滚轮缩放/右键菜单）；截图与录屏选区框选前均支持窗口感知：按 z 序枚举可见顶层窗口（跳过桌面/任务栏等系统壳层与 DWM cloaked 窗口，取 DWM 扩展边界），悬停高亮所在窗口、单击选中整窗、拖动端点吸附附近窗口边缘；选区建立后按 `Ctrl+C` 直接复制含标注的选区并退出浮层；标注支持 5 种预设颜色（红/黄/绿/蓝/白，含文字）与 1–24 逻辑像素连续粗细（工具条滑动条 + 鼠标滚轮联动）；标注完成后可点击选中（外框与角手柄），拖动移动、Delete/Backspace 删除、Ctrl+Z 撤销，改色或改粗细直接作用于选中标注；可缩放标注（矩形/圆形/箭头/自由画笔，文字不显示手柄）拖动角手柄缩放，支持 Alt 中心缩放、Shift 保持宽高比；编辑时按位置切换鼠标指针（角手柄对角缩放箭头、可拖动标注十字箭头、文字编辑文本光标）；文字标注可点击重新编辑，提交或失焦后不再处于编辑态；工具条「录屏」按当前选区进入 3 秒倒计时并复用选区录制，「OCR」优先调用组件包内 PP-OCRv6（动态加载 onnxruntime.dll + 检测/识别 ONNX 模型），未安装或加载/推理失败时回退系统 Windows.Media.Ocr（两引擎均不可用时按钮不显示），识别引擎名显示在结果窗口提示行，清理中文分隔空格后在独立「文字识别 · 大爆炸」窗口中以可编辑文本域和可点选/拖动的词语块展示，由用户选择复制全文或选中词语（不再直接覆盖剪贴板）；「二维码」用 rqrr 解码选区二维码并交给同一结果窗口（可复制或打开链接）；紧凑圆角工具条（26px 高按钮、色点选择、粗细滑动条、纯文字/悬停高亮、取消悬停红色）带 SVG 图标；选区/尺寸胶囊/输入框保持圆角玻璃风格；工具条「长截图」进入滚动拼接模式：隐藏冻结浮层，仅在选区外显示可穿透蓝色边框、四角 L 形标记与玻璃控制条（自动/暂停/继续/已停止、完成、取消、已截取高度），目标窗口保持可见可直接滚动，后台每 140ms 抓取选区并在画面稳定后按分块内容权重（纯色/平滑渐变权重 0，单线/小装饰低权重，文字/密集内容高权重）匹配纵向重叠拼接新行（容忍滚动条/固定侧栏/页眉页脚/光标闪烁/动图和局部动画/高 DPI 小数像素滚动），滚动时经低层鼠标滚轮钩子即时抓帧并估算预期位移辅助匹配，选区内顶部以绿色半透明常亮遮罩（高度平滑缩放跟随动画）、分界线与「上一屏已有」标签实时标出与上一屏的重叠范围；点击「自动」每次目标向下翻选区高度约三分之一，按保守初值与实测像素位移校准滚轮步长，触底或达最大高度自动停止不可继续，任意键/鼠标移动暂停后可继续；最大 16000px 且受 128MB 缓冲上限约束，未找到重叠时不再中止，而是跳过新帧顶/底栏首尾直连（提示「无重叠，已首尾直连」），达到上限时提示用户，完成后保存 `LongScreenshot_YYYYMMDD_HHMMSS.png` 并复制到剪贴板；选区四角与边缘可拖拽调整（长截图拖拽期间暂停抓帧/自动滚动，松手按新选区重启）；先按整列静止差排除固定侧栏列，再以同位置剖面平均亮度差 <6（带内允许连续 4 行动态行、至少半数行固定且至少 2 行有纹理）识别顶/底固定栏，半透明悬浮输入框/dock 用水平强边位置 Jaccard 兜底；灰度差已给出精确边界时不叠加 Jaccard 留白；单侧 ≤30% 且中间内容至少保留 30%，匹配/静止判定/重叠预览均在去栏内容区工作，首次识别底栏后从首帧裁剪一次且仅追加可滚动区底部 `shift` 行，直连时同样跳过新帧顶/底栏；精确哈希失败时用分类式有符号偏差位移估计兜底：行相对中位亮度偏差 + 行级偏移归一化亮度漂移、有效列保留最低误差 50% 忽略固定侧栏/滚动条/动画列、逐行扫描候选（最多 32 采样列、自适应行距）后对最多 8 个谷底 ±6 精化，再以接缝中位数 ≤16 或 ±2..4 深坑 ≤0.6 倍确认并 ±24 吸附；仍失败退回固定容差偏差剖面匹配，内容区无有效位移则首尾直连（纯色帧与超限仍保护原结果）。
 - 录屏（craftools-record）：GDI 采集 + Media Foundation SinkWriter H.264 → MP4；按 `F9`（或截图工具条「录屏」）先进入区域选区，选区边框在倒计时呈琥珀色、录制中呈红色、暂停呈橙色，倒计时 3 秒（`Esc` 取消）后开始；录制中悬浮控制条与倒计时卡片采用与截图工具条一致的深色圆角玻璃风格：控制条为分组图标按钮（停止/暂停继续/麦克风/系统声音/点击标记），支持悬停高亮、开启/暂停状态色与悬停文字提示，无可用音频设备时隐藏对应按钮；可快捷停止、暂停/继续、开关麦克风（`waveIn` 44.1kHz 16-bit 单声道 PCM）、开关系统声音（WASAPI loopback 采集默认播放设备输出混音，默认开启，与麦克风混合为单一 AAC 音轨；无录音设备/无播放设备时对应按钮显示为不可用或隐藏）与开关点击位置标记（红橙扩散圆环）；录制循环按活动时间推进时间戳，暂停时不写帧与音频；录屏完成后自动进入「录屏管理」页面：Media Foundation SourceReader 解码预览与裁剪（起止时间，拖动刷新起点帧），支持导出 MP4（H.264，可选画质与排除音轨）或 GIF（自研差分帧 GIF89a 编码器：最长 30 秒、长边上限 1280px、静止帧合并、仅编码变化区域、画质分档 16–256 色调色板，可选 5–30 fps，无音轨；超出 30 秒时界面禁用并提示、后台校验拒绝），导出在后台线程执行并按需生成 `_clip` / `_clip_n` 文件名；设置页可重新进入最近一次录屏管理。
 - 组件包（craftools-packs）：manifest / 本地或 HTTP 下载 / SHA-256 / 安全解压 / 安装卸载；内置 ONNX Runtime (CPU)、PP-OCRv6 Mobile 与 MI-GAN 图像修补模型三条组件定义，资产托管在魔搭社区仓库 `KrisShin/Craftools-Packs`（真实下载地址与 SHA-256，安装时从该仓库按需下载）；安装 ONNX Runtime 与 PP-OCRv6 后截图 OCR 自动切换为 PP-OCRv6，无需重启或额外设置。
 - 保持唤醒（craftools-core::awake）：类似 PowerToys Awake，通过 `SetThreadExecutionState` 临时阻止系统睡眠/熄屏，不修改 Windows 电源计划；支持“仅保持系统唤醒（屏幕可关闭）/ 保持系统与屏幕唤醒”，时长可选无限期、30 分钟、1/2/4/8 小时；可在设置页或托盘菜单开关，状态栏只显示保持唤醒徽章、不显示倒计时；定时模式按系统空闲时间（`GetLastInputInfo`）计时，从最后一次鼠标/键盘操作后开始倒计时，任何输入都会重置计时，空闲满设定时长后自动关闭；退出自动恢复。

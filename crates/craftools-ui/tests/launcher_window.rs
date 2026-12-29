@@ -111,7 +111,7 @@ impl Harness {
 
 fn base_model() -> LauncherModel {
     LauncherModel {
-        version: "0.9.5".to_string(),
+        version: "0.9.6".to_string(),
         query: "report".to_string(),
         category: LauncherCategory::All,
         items: vec![
