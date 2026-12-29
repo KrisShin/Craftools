@@ -8,7 +8,7 @@ param(
 )
 # Craftools 根目录一键打包脚本（默认生成 x64 的 MSI + MSIX + ZIP + NSIS EXE 四种产物）：
 #   1. 运行工作区测试（可 -SkipTests 跳过）
-#   2. 构建 Release 并生成发布 zip + SHA256SUMS.txt
+#   2. 清空输出目录，构建 Release 并生成发布 zip + SHA256SUMS.txt
 #   3. 生成 NSIS 单用户安装包 Craftools-v<version>-win-x64-setup.exe
 #   4. 生成 MSI 单用户安装包 Craftools-v<version>-win-x64.msi（需 WiX 7，可 -SkipMsi 跳过）
 #   5. 生成 MSIX 商店/侧载包 Craftools-v<version>-win-x64.msix（需 Windows SDK MakeAppx，可 -SkipMsix 跳过）
@@ -24,6 +24,22 @@ try {
         & (Join-Path $scripts "test.ps1") -Mirror:$Mirror
         if ($LASTEXITCODE -ne 0) { throw "tests failed ($LASTEXITCODE)" }
     }
+
+    $artifactDir = [System.IO.Path]::GetFullPath((Join-Path $root $OutDir))
+    $rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd('\', '/')
+    $artifactTrimmed = $artifactDir.TrimEnd('\', '/')
+    $sep = [System.IO.Path]::DirectorySeparatorChar
+    if (
+        $artifactTrimmed -ieq $rootFull -or
+        $rootFull.StartsWith($artifactTrimmed + $sep, [System.StringComparison]::OrdinalIgnoreCase)
+    ) {
+        throw "refuse to clear unsafe OutDir: $artifactDir"
+    }
+    # 每次打包前清空输出目录，避免旧版本产物混入本次结果。
+    if (Test-Path -LiteralPath $artifactDir) {
+        Remove-Item -LiteralPath $artifactDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
 
     & (Join-Path $scripts "package-release.ps1") -OutDir $OutDir -Mirror:$Mirror
     if ($LASTEXITCODE -ne 0) { throw "package-release failed ($LASTEXITCODE)" }
@@ -45,7 +61,6 @@ try {
     $m = [regex]::Match($cargoToml, 'version\s*=\s*"([^"]+)"')
     if (-not $m.Success) { throw "cannot read version from Cargo.toml" }
     $version = $m.Groups[1].Value
-    $artifactDir = Join-Path $root $OutDir
     $zip = Join-Path $artifactDir "Craftools-v$version-win-x64.zip"
     $installer = Join-Path $artifactDir "Craftools-v$version-win-x64-setup.exe"
     $msi = Join-Path $artifactDir "Craftools-v$version-win-x64.msi"
