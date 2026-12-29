@@ -458,6 +458,25 @@ impl<'a, 'b> Ui<'a, 'b> {
         self.text(text, Rect::new(x + 9.0, ty, tw + 6.0, 16.0), 11.0, normal(), fg, TextAlign::Leading);
         w
     }
+    /// 状态栏等窄条区域用的紧凑徽章：字号 10、左右内边距各 6，返回占用宽度。
+    pub fn badge_compact_at(&mut self, x: f32, y: f32, height: f32, text: &str, tone: BadgeTone) -> f32 {
+        let p = self.palette;
+        let (fg, bg) = match tone {
+            BadgeTone::Neutral => (p.text_secondary, p.surface_alt),
+            BadgeTone::Muted => (p.text_muted, p.surface_alt),
+            BadgeTone::Success => (p.success, p.success_soft),
+            BadgeTone::Warning => (p.warning, p.warning_soft),
+            BadgeTone::Danger => (p.danger, p.danger_soft),
+            BadgeTone::Accent => (p.accent, p.accent_soft),
+        };
+        let tw = self.measure(text, 10.0, normal());
+        let w = tw + 12.0;
+        let rect = Rect::new(x, y, w, height);
+        self.fill_rounded(rect, (height * 0.3).clamp(4.0, 6.0), bg);
+        let ty = Ui::vtop(y, height, 10.0);
+        self.text(text, Rect::new(x + 6.0, ty, tw + 4.0, 14.0), 10.0, normal(), fg, TextAlign::Leading);
+        w
+    }
 }
 
 #[cfg(test)]

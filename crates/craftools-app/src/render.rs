@@ -140,24 +140,12 @@ fn mock_launcher_model() -> LauncherModel {
         pinned_notes: Vec::new(),
         recording: false,
         awake: false,
-        status_badges: vec![
-            StatusBadge {
-                text: "820000 条目".to_string(),
-                tone: BadgeTone::Neutral,
-            },
-            StatusBadge {
-                text: "缓存 34.4 MB".to_string(),
-                tone: BadgeTone::Muted,
-            },
-            StatusBadge {
-                text: "内存 48.0 MB".to_string(),
-                tone: BadgeTone::Muted,
-            },
-            StatusBadge {
-                text: "索引就绪".to_string(),
-                tone: BadgeTone::Success,
-            },
-        ],
+        status_badges: vec![StatusBadge {
+            text: "索引".to_string(),
+            tone: BadgeTone::Success,
+        }],
+        status_summary: "820k条目 · 内存 48.0 MB".to_string(),
+        clock: "2026-12-29 21:05".to_string(),
         scanning: false,
         scan_progress: 0.0,
         status: Some(StatusLine {

@@ -228,6 +228,10 @@ pub struct LauncherModel {
     pub recording: bool,
     pub awake: bool,
     pub status_badges: Vec<StatusBadge>,
+    /// 状态栏统计摘要（条目/缓存/内存/已排除），以弱化文本单行展示，避免多个徽章并排显拥挤。
+    pub status_summary: String,
+    /// 状态栏右侧的本地日期时间（`YYYY-MM-DD HH:MM`），空串时不显示。
+    pub clock: String,
     pub scanning: bool,
     /// 0..=1，扫描进度（无总数时为 0）。
     pub scan_progress: f32,
@@ -773,9 +777,29 @@ pub fn draw_launcher_window(
             wrap: false,
             font_size: 13.5,
             framed: false,
-            placeholder: "搜索文件、应用、命令、书签、笔记…  支持 ext: / content: / app: / cmd: / bm: / note: / 1+2*3",
+            placeholder: "搜索文件、应用、命令、书签、笔记…",
         },
     );
+    // 空输入时把操作快捷键提示放在搜索框正文容器右侧，避免与占位文案冲突。
+    if !has_any {
+        let hint = "Enter 打开 · Ctrl+Enter 定位 · Ctrl+Shift+C 复制路径 · Tab 预览";
+        let hw = ui.measure(hint, 10.0, NORMAL);
+        let pw = ui.measure("搜索文件、应用、命令、书签、笔记…", 13.5, NORMAL);
+        let hint_x = search_rect.right() - 10.0 - hw;
+        if hint_x >= search_rect.x + 40.0 + pw + 12.0 {
+            ui.text_row(
+                hint,
+                hint_x,
+                cy - 9.0,
+                hw + 4.0,
+                18.0,
+                10.0,
+                NORMAL,
+                p.text_muted,
+                TextAlign::Leading,
+            );
+        }
+    }
     if edit_resp.changed {
         let q = state.editor.text();
         state.pending_query = Some(q.clone());
@@ -1388,32 +1412,52 @@ pub fn draw_launcher_window(
         }
     }
 
-    // 5) 状态栏
+    // 5) 状态栏：左侧紧凑徽章 + 统计摘要，右侧日期时间。
     let status_y = height - STATUS_H - 2.0;
     let mut sx = PAD + 4.0;
     for badge in &model.status_badges {
-        let w = ui.badge_at(sx, status_y + 2.0, 20.0, &badge.text, badge.tone);
-        sx += w + 6.0;
+        let w = ui.badge_compact_at(sx, status_y + 3.0, 18.0, &badge.text, badge.tone);
+        sx += w + 4.0;
     }
     if model.scanning && model.scan_progress > 0.0 {
-        let bar = Rect::new(sx, status_y + 10.0, 96.0, 5.0);
+        let bar = Rect::new(sx, status_y + 9.0, 84.0, 5.0);
         ui.progress_bar(bar, model.scan_progress);
-        sx += bar.w + 6.0;
+        sx += bar.w + 4.0;
     }
-    let hint = "Enter 打开 · Ctrl+Enter 定位 · Ctrl+Shift+C 复制路径 · Tab 预览";
-    let hw = ui.measure(hint, 10.0, NORMAL);
-    if width - sx - PAD - 8.0 >= hw + 24.0 {
+    let right_edge = width - PAD - 4.0;
+    let mut clock_x = right_edge;
+    if !model.clock.is_empty() {
+        let cw = ui.measure(&model.clock, 10.5, NORMAL);
+        clock_x = (right_edge - cw).max(sx);
         ui.text_row(
-            hint,
-            width - PAD - 4.0 - hw,
-            status_y + 4.0,
-            hw + 4.0,
+            &model.clock,
+            clock_x,
+            status_y + 3.0,
+            cw + 4.0,
             18.0,
-            10.0,
+            10.5,
             NORMAL,
-            p.text_muted,
+            p.text_secondary,
             TextAlign::Leading,
         );
+    }
+    let stats_limit = clock_x - 10.0;
+    if !model.status_summary.is_empty() {
+        let summary = elide(&ui, &model.status_summary, 10.0, NORMAL, (stats_limit - sx).max(0.0));
+        let sw = ui.measure(&summary, 10.0, NORMAL);
+        if stats_limit - sx >= sw {
+            ui.text_row(
+                &summary,
+                sx,
+                status_y + 3.0,
+                sw + 4.0,
+                18.0,
+                10.0,
+                NORMAL,
+                p.text_muted,
+                TextAlign::Leading,
+            );
+        }
     }
 
     // 6) Toast（错误/状态反馈）

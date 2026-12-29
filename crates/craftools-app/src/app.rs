@@ -338,30 +338,18 @@ impl CraftoolsApp {
             })
             .collect();
         let mut status_badges: Vec<craftools_ui::launcher::StatusBadge> = Vec::new();
+        let mut summary_parts: Vec<String> = Vec::new();
         let memory_bytes = self.memory_bytes();
         let stats_opt = self.status_stats();
         let mut scanning = false;
         let mut scan_progress = 0.0f32;
         if let Some(stats) = stats_opt {
-            status_badges.push(craftools_ui::launcher::StatusBadge {
-                text: format!("{} 条目", stats.entries),
-                tone: craftools_ui::BadgeTone::Neutral,
-            });
-            status_badges.push(craftools_ui::launcher::StatusBadge {
-                text: format!("缓存 {}", crate::util::format_mb(stats.cache_bytes)),
-                tone: craftools_ui::BadgeTone::Muted,
-            });
+            let mut push_stat = |text: String| {
+                summary_parts.push(craftools_core::i18n::translate(&text).into_owned());
+            };
+            push_stat(compact_entries_label(stats.entries));
             if memory_bytes > 0 {
-                status_badges.push(craftools_ui::launcher::StatusBadge {
-                    text: format!("内存 {}", crate::util::format_mb(memory_bytes)),
-                    tone: craftools_ui::BadgeTone::Muted,
-                });
-            }
-            if stats.excluded_entries > 0 {
-                status_badges.push(craftools_ui::launcher::StatusBadge {
-                    text: format!("已排除 {}", stats.excluded_entries),
-                    tone: craftools_ui::BadgeTone::Muted,
-                });
+                push_stat(format!("内存 {}", crate::util::format_mb(memory_bytes)));
             }
             if stats.scanning {
                 scanning = true;
@@ -384,7 +372,7 @@ impl CraftoolsApp {
                 });
             } else {
                 status_badges.push(craftools_ui::launcher::StatusBadge {
-                    text: "索引就绪".to_string(),
+                    text: "索引".to_string(),
                     tone: craftools_ui::BadgeTone::Success,
                 });
             }
@@ -396,13 +384,13 @@ impl CraftoolsApp {
         }
         if self.recorder.is_some() {
             status_badges.push(craftools_ui::launcher::StatusBadge {
-                text: "● 录屏中".to_string(),
+                text: "录屏中".to_string(),
                 tone: craftools_ui::BadgeTone::Danger,
             });
         }
         if self.awake.status().is_on() {
             status_badges.push(craftools_ui::launcher::StatusBadge {
-                text: "保持唤醒".to_string(),
+                text: awake_badge_text_for(craftools_core::i18n::current(), self.config.awake_minutes),
                 tone: craftools_ui::BadgeTone::Success,
             });
         }
@@ -440,6 +428,11 @@ impl CraftoolsApp {
             recording: self.recorder.is_some(),
             awake: self.awake.status().is_on(),
             status_badges,
+            status_summary: summary_parts.join(" · "),
+            clock: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| crate::util::format_unix_time(d.as_secs() as u32))
+                .unwrap_or_default(),
             scanning,
             scan_progress,
             status,
@@ -2372,9 +2365,47 @@ pub fn build_engine(config: &AppConfig) -> anyhow::Result<Arc<SearchEngine>> {
     Ok(engine)
 }
 
+/// 状态栏条目数缩写：千级以上取整为 `k`（如 774646 → `774k条目`），以下显示原数。
+fn compact_entries_label(entries: u64) -> String {
+    if entries >= 1000 {
+        format!("{}k条目", entries / 1000)
+    } else {
+        format!("{}条目", entries)
+    }
+}
+
+/// 状态栏「保持唤醒」徽章：中文紧凑写为 `唤醒(30分钟)`/`唤醒(永久)`，英文为 `Awake (30 minutes)`。
+fn awake_badge_text_for(lang: craftools_core::i18n::Language, minutes: Option<u32>) -> String {
+    let raw = crate::hotkeys::awake_option_label(minutes);
+    match lang {
+        craftools_core::i18n::Language::English => {
+            format!("Awake ({})", craftools_core::i18n::translate_for(lang, &raw))
+        }
+        craftools_core::i18n::Language::SimplifiedChinese => format!("唤醒({})", raw.replace(' ', "")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entries_label_abbreviates_thousands_and_keeps_small_counts() {
+        assert_eq!(compact_entries_label(774_646), "774k条目");
+        assert_eq!(compact_entries_label(1000), "1k条目");
+        assert_eq!(compact_entries_label(999), "999条目");
+        assert_eq!(compact_entries_label(0), "0条目");
+    }
+
+    #[test]
+    fn awake_badge_shows_duration_in_compact_chinese_and_english() {
+        let zh = craftools_core::i18n::Language::SimplifiedChinese;
+        let en = craftools_core::i18n::Language::English;
+        assert_eq!(awake_badge_text_for(zh, Some(30)), "唤醒(30分钟)");
+        assert_eq!(awake_badge_text_for(zh, None), "唤醒(永久)");
+        assert_eq!(awake_badge_text_for(en, Some(30)), "Awake (30 minutes)");
+        assert_eq!(awake_badge_text_for(en, None), "Awake (Forever)");
+    }
 
     #[test]
     fn saved_awake_state_is_restored_only_when_enabled_with_a_valid_mode() {
