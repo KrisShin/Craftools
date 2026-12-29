@@ -28,8 +28,17 @@ pub fn pin_image_from_clipboard() -> Result<()> {
     spawn_pin_window(img)
 }
 
-/// 启动一个独立的贴图窗口线程并立即返回。
-pub fn spawn_pin_window(mut img: ImageBuf) -> Result<()> {
+/// 启动一个独立的贴图窗口线程并立即返回（初始位置以光标居中，用于剪贴板贴图）。
+pub fn spawn_pin_window(img: ImageBuf) -> Result<()> {
+    spawn_pin_window_with_origin(img, None)
+}
+
+/// 在指定屏幕坐标（左上角）创建贴图窗口，用于截图选区原位贴图，不跟随鼠标位置。
+pub fn spawn_pin_window_at(img: ImageBuf, origin: (i32, i32)) -> Result<()> {
+    spawn_pin_window_with_origin(img, Some(origin))
+}
+
+fn spawn_pin_window_with_origin(mut img: ImageBuf, origin: Option<(i32, i32)>) -> Result<()> {
     if img.width == 0 || img.height == 0 {
         bail!("图片为空");
     }
@@ -43,7 +52,7 @@ pub fn spawn_pin_window(mut img: ImageBuf) -> Result<()> {
     std::thread::Builder::new()
         .name("craftools-capture-pin".to_string())
         .spawn(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_pin(img)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_pin(img, origin)));
             if r.is_err() {
                 eprintln!("[craftools-capture] 贴图窗口线程异常退出");
             }
@@ -533,22 +542,46 @@ fn apply_pin_region(hwnd: HWND) {
     }
 }
 
-fn run_pin(img: ImageBuf) {
+/// 计算贴图窗口的初始位置、尺寸与缩放。
+/// `origin = Some((x, y))` 时左上角对齐该屏幕坐标（截图原位贴图），超出工作区时夹回工作区；
+/// `origin = None` 时以光标为中心放置（剪贴板贴图）。
+/// 两种方式都按目标显示器工作区 80% 等比缩小超大图像，缩放后保持锚点不变。
+fn initial_pin_layout(
+    img_w: i32,
+    img_h: i32,
+    cursor: (i32, i32),
+    origin: Option<(i32, i32)>,
+    work: RECT,
+) -> (i32, i32, i32, i32, f64) {
+    let work_w = (work.right - work.left).max(1) as f64;
+    let work_h = (work.bottom - work.top).max(1) as f64;
+    let fit = ((work_w * 0.8) / img_w as f64)
+        .min((work_h * 0.8) / img_h as f64)
+        .min(1.0);
+    let zoom = fit.max(0.01);
+    let win_w = ((img_w as f64 * zoom).round() as i32).max(1);
+    let win_h = ((img_h as f64 * zoom).round() as i32).max(1);
+    let (anchor_x, anchor_y) = origin.unwrap_or(cursor);
+    let (raw_x, raw_y) = if origin.is_some() {
+        (anchor_x, anchor_y)
+    } else {
+        (anchor_x - win_w / 2, anchor_y - win_h / 2)
+    };
+    let win_x = raw_x.clamp(work.left, (work.right - win_w).max(work.left));
+    let win_y = raw_y.clamp(work.top, (work.bottom - win_h).max(work.top));
+    (win_x, win_y, win_w, win_h, zoom)
+}
+
+fn run_pin(img: ImageBuf, origin: Option<(i32, i32)>) {
     wutil::ensure_dpi_aware();
     unsafe {
-        // 初始尺寸：原始尺寸；若超过光标所在显示器工作区的 80% 则等比缩小。
-        let (cx, cy) = wutil::cursor_pos();
-        let work = monitor_work_area(cx, cy);
-        let work_w = (work.right - work.left).max(1) as f64;
-        let work_h = (work.bottom - work.top).max(1) as f64;
-        let fit = ((work_w * 0.8) / img.width as f64)
-            .min((work_h * 0.8) / img.height as f64)
-            .min(1.0);
-        let zoom = fit.max(0.01);
-        let win_w = ((img.width as f64 * zoom).round() as i32).max(1);
-        let win_h = ((img.height as f64 * zoom).round() as i32).max(1);
-        let win_x = (cx - win_w / 2).clamp(work.left, (work.right - win_w).max(work.left));
-        let win_y = (cy - win_h / 2).clamp(work.top, (work.bottom - win_h).max(work.top));
+        // 初始尺寸：原始尺寸；若超过目标显示器工作区的 80% 则等比缩小。
+        // 截图贴图按选区原位左上角对齐，剪贴板贴图以光标为中心。
+        let cursor = wutil::cursor_pos();
+        let (anchor_x, anchor_y) = origin.unwrap_or(cursor);
+        let work = monitor_work_area(anchor_x, anchor_y);
+        let (win_x, win_y, win_w, win_h, zoom) =
+            initial_pin_layout(img.width as i32, img.height as i32, cursor, origin, work);
 
         let hinstance = wutil::module_instance();
         let class_name = wutil::wide(PIN_CLASS);
@@ -639,6 +672,34 @@ mod tests {
     fn px(data: &[u8], w: i32, x: i32, y: i32) -> [u8; 4] {
         let i = ((y * w + x) * 4) as usize;
         [data[i], data[i + 1], data[i + 2], data[i + 3]]
+    }
+
+    fn work(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn pin_at_selection_origin_appears_where_screenshot_was_taken() {
+        let area = work(0, 0, 1920, 1080);
+        let (x, y, w, h, zoom) =
+            initial_pin_layout(200, 100, (900, 700), Some((300, 200)), area);
+        assert_eq!((x, y, w, h), (300, 200, 200, 100));
+        assert!((zoom - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn clipboard_pin_without_origin_stays_centered_on_cursor() {
+        let area = work(0, 0, 1920, 1080);
+        let (x, y, w, h, _) = initial_pin_layout(200, 100, (500, 400), None, area);
+        assert_eq!((x, y, w, h), (400, 350, 200, 100));
+    }
+
+    #[test]
+    fn oversized_pin_at_origin_shrinks_into_work_area_anchored_at_selection() {
+        let area = work(0, 0, 1000, 1000);
+        let (x, y, w, h, zoom) = initial_pin_layout(2000, 1000, (10, 10), Some((50, 60)), area);
+        assert_eq!((x, y, w, h), (50, 60, 800, 400));
+        assert!((zoom - 0.4).abs() < 1e-9);
     }
 
     #[test]

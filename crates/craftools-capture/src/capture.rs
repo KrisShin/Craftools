@@ -4038,10 +4038,13 @@ impl Overlay {
                 }
             }
             ButtonAction::Pin => {
-                if let Some(img) = self.composite() {
-                    match pin::spawn_pin_window(img) {
-                        Ok(()) => self.close(),
-                        Err(e) => self.show_error("贴图失败", &e.to_string()),
+                if let Some(sel) = self.sel {
+                    if let Some(img) = self.composite() {
+                        // 贴图窗口出现在截图选区原位置（屏幕坐标左上角），不跟随鼠标位置。
+                        match pin::spawn_pin_window_at(img, (sel.x + self.ox, sel.y + self.oy)) {
+                            Ok(()) => self.close(),
+                            Err(e) => self.show_error("贴图失败", &e.to_string()),
+                        }
                     }
                 }
             }
