@@ -25,7 +25,7 @@ use craftools_drop::{
 };
 use craftools_ui::{
     DropDeviceView, DropFileView, DropIncomingView, DropPinPromptView, DropProgressView,
-    DropResultView, DropStatusTone, DropView,
+    DropResultView, DropStatusTone, DropTransferView, DropView,
 };
 
 use crate::app::{CraftoolsApp, View};
@@ -154,6 +154,25 @@ pub(crate) struct OutcomeNote {
     pub text: String,
 }
 
+/// 传输进度对话框的完成结果：对话框保留该结果直到用户手动关闭。
+#[derive(Clone, Debug)]
+pub(crate) struct TransferDialogDone {
+    pub ok: bool,
+    pub text: String,
+    pub files: Vec<PathBuf>,
+    pub preview_text: Option<String>,
+}
+
+/// 发送/接收进度对话框运行态。
+#[derive(Clone, Debug)]
+pub(crate) struct TransferDialogState {
+    /// 发送端在首次进度事件前还不知道传输 ID；接收会话在创建时即已知。
+    pub session_id: Option<String>,
+    pub incoming: bool,
+    pub peer_alias: String,
+    pub done: Option<TransferDialogDone>,
+}
+
 /// 应用层互传运行态（不含配置），全部字段只由主线程读写。
 pub(crate) struct DropState {
     /// 服务世代号：每次重启/关闭递增，用于丢弃旧世代事件与启动结果。
@@ -172,6 +191,7 @@ pub(crate) struct DropState {
     pub(crate) pin_error: Option<String>,
     pub(crate) last_incoming: Option<LastIncoming>,
     pub(crate) last_outgoing: Option<OutcomeNote>,
+    pub(crate) transfer_dialog: Option<TransferDialogState>,
 }
 
 impl Default for DropState {
@@ -190,6 +210,7 @@ impl Default for DropState {
             pin_error: None,
             last_incoming: None,
             last_outgoing: None,
+            transfer_dialog: None,
         }
     }
 }
@@ -527,6 +548,25 @@ fn pick_drop_files(start_dir: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// 结束事件只写入方向与 session 均匹配的进度对话框；发送端在拿到 transfer_id 前允许空 id。
+fn apply_transfer_dialog_done(
+    dialog: &mut Option<TransferDialogState>,
+    incoming: bool,
+    session_id: &str,
+    done: TransferDialogDone,
+) {
+    if let Some(dlg) = dialog.as_mut() {
+        let matches = dlg.incoming == incoming
+            && dlg
+                .session_id
+                .as_deref()
+                .is_none_or(|id| id.is_empty() || id == session_id);
+        if matches {
+            dlg.done = Some(done);
+        }
+    }
+}
+
 impl CraftoolsApp {
     /// 初始化互传运行态：配置启用时在后台启动服务，否则保持停止且不创建任何 socket。
     pub(crate) fn init_drop_runtime(&mut self) {
@@ -545,6 +585,7 @@ impl CraftoolsApp {
         self.drop.snapshot = None;
         self.drop.start_error = None;
         self.drop.pending_incoming = None;
+        self.drop.transfer_dialog = None;
         self.sync_drop_modal_flag();
         self.drop.refreshing_until = None;
         self.drop.last_send_attempt = None;
@@ -688,7 +729,7 @@ impl CraftoolsApp {
                 self.refresh_drop_snapshot();
             }
             DropEvent::OutgoingFinished {
-                session_id: _,
+                session_id,
                 ok,
                 error,
                 skipped_files,
@@ -703,6 +744,7 @@ impl CraftoolsApp {
                     } else {
                         format!("发送完成，但以下文件未被接收：{}", skipped_files.join("、"))
                     };
+                    self.finish_transfer_dialog(false, &session_id, true, text.clone(), Vec::new(), None);
                     self.drop.last_outgoing = Some(OutcomeNote {
                         ok: true,
                         text: text.clone(),
@@ -718,6 +760,11 @@ impl CraftoolsApp {
                             self.drop.pin_prompt = Some(attempt);
                             self.drop.pin_error = Some(err);
                             self.drop.last_outgoing = None;
+                            // 收起进度窗回到设置页的 PIN 补输卡片。
+                            if self.drop.transfer_dialog.as_ref().is_some_and(|d| !d.incoming) {
+                                self.drop.transfer_dialog = None;
+                                self.sync_drop_modal_flag();
+                            }
                             self.focus_drop_settings();
                             if !self.window_visible {
                                 notify = Some(("对方需要 PIN，请在设置中重新发送".to_string(), None));
@@ -726,6 +773,7 @@ impl CraftoolsApp {
                         } else {
                             self.drop.last_send_attempt = None;
                             let text = outgoing_error_text(&err);
+                            self.finish_transfer_dialog(false, &session_id, false, text.clone(), Vec::new(), None);
                             self.drop.last_outgoing = Some(OutcomeNote {
                                 ok: false,
                                 text: text.clone(),
@@ -735,6 +783,7 @@ impl CraftoolsApp {
                     } else {
                         self.drop.last_send_attempt = None;
                         let text = outgoing_error_text(&err);
+                        self.finish_transfer_dialog(false, &session_id, false, text.clone(), Vec::new(), None);
                         self.drop.last_outgoing = Some(OutcomeNote {
                             ok: false,
                             text: text.clone(),
@@ -780,7 +829,7 @@ impl CraftoolsApp {
                         if copied {
                             "已接收文字消息，已复制到剪贴板".to_string()
                         } else {
-                            format!("已接收文字消息到 {dir}")
+                            "已接收文字消息".to_string()
                         }
                     } else if n == 1 {
                         format!("已接收文件到 {dir}")
@@ -791,9 +840,17 @@ impl CraftoolsApp {
                         ok: true,
                         files: files.clone(),
                         error: None,
-                        preview_text,
+                        preview_text: preview_text.clone(),
                         inline_message: is_inline_message,
                     });
+                    self.finish_transfer_dialog(
+                        true,
+                        &session_id,
+                        true,
+                        text.clone(),
+                        files.clone(),
+                        preview_text,
+                    );
                     if !self.window_visible {
                         notify = Some((text.clone(), files.first().cloned()));
                     }
@@ -809,13 +866,55 @@ impl CraftoolsApp {
                         inline_message: false,
                     });
                     let display = incoming_failure_text(&err);
+                    self.finish_transfer_dialog(
+                        true,
+                        &session_id,
+                        false,
+                        display.clone(),
+                        Vec::new(),
+                        None,
+                    );
                     if !neutral && !self.window_visible {
                         notify = Some((display.clone(), None));
                     }
                     self.set_status(display, neutral);
                 }
             }
-            DropEvent::Progress(_) => self.refresh_drop_snapshot(),
+            DropEvent::Progress(p) => {
+                self.refresh_drop_snapshot();
+                let incoming = p.direction == TransferDirection::Incoming;
+                if let Some(dlg) = self.drop.transfer_dialog.as_mut() {
+                    if dlg.incoming == incoming && dlg.session_id.is_none() {
+                        dlg.session_id = Some(p.session_id.clone());
+                    }
+                } else {
+                    // 自动接收（未开启接收前确认）或未预期的新传输：同样弹出进度对话框。
+                    let peer_alias = if incoming {
+                        self.drop
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.active_incoming.as_ref())
+                            .map(|r| r.sender.alias.clone())
+                            .unwrap_or_default()
+                    } else {
+                        self.drop
+                            .last_send_attempt
+                            .as_ref()
+                            .map(|a| a.device_alias.clone())
+                            .unwrap_or_default()
+                    };
+                    self.drop.transfer_dialog = Some(TransferDialogState {
+                        session_id: Some(p.session_id.clone()),
+                        incoming,
+                        peer_alias,
+                        done: None,
+                    });
+                    self.sync_drop_modal_flag();
+                    if incoming {
+                        self.focus_drop_settings();
+                    }
+                }
+            }
             DropEvent::DeviceFound(_) | DropEvent::DeviceLost(_) => {
                 self.drop.refreshing_until = None;
                 self.refresh_drop_snapshot();
@@ -828,12 +927,44 @@ impl CraftoolsApp {
         self.settings_dirty = true;
     }
 
-    /// 同步设置窗口的「接收确认待处理」标记：待处理期间失焦不自动隐藏。
+    /// 将对应方向的传输进度对话框切换为完成结果并保留显示，直到用户点击「关闭」。
+    fn finish_transfer_dialog(
+        &mut self,
+        incoming: bool,
+        session_id: &str,
+        ok: bool,
+        text: String,
+        files: Vec<PathBuf>,
+        preview_text: Option<String>,
+    ) {
+        apply_transfer_dialog_done(
+            &mut self.drop.transfer_dialog,
+            incoming,
+            session_id,
+            TransferDialogDone {
+                ok,
+                text,
+                files,
+                preview_text,
+            },
+        );
+    }
+
+    /// 关闭传输进度/结果对话框（不影响底部最近一次结果卡片）。
+    pub(crate) fn drop_dismiss_transfer_dialog(&mut self) {
+        if self.drop.transfer_dialog.take().is_some() {
+            self.sync_drop_modal_flag();
+            self.settings_dirty = true;
+            self.refresh_drop_snapshot();
+        }
+    }
+
+    /// 同步设置窗口的「接收确认/传输进度对话框」标记：对话框显示期间失焦不自动隐藏。
     fn sync_drop_modal_flag(&self) {
         if let Some(handle) = &self.settings_window {
-            handle
-                .bridge
-                .set_incoming_modal(self.drop.pending_incoming.is_some());
+            let active =
+                self.drop.pending_incoming.is_some() || self.drop.transfer_dialog.is_some();
+            handle.bridge.set_incoming_modal(active);
         }
     }
 
@@ -1001,6 +1132,38 @@ impl CraftoolsApp {
             }
         });
 
+        let transfer = state.transfer_dialog.as_ref().map(|dlg| {
+            let source = if dlg.incoming {
+                &incoming_src
+            } else {
+                &outgoing_src
+            };
+            let items = match &dlg.session_id {
+                Some(id) => {
+                    let filtered: Vec<TransferProgress> = source
+                        .iter()
+                        .filter(|p| &p.session_id == id)
+                        .cloned()
+                        .collect();
+                    aggregate_progress(&filtered)
+                }
+                None => Vec::new(),
+            };
+            let result = dlg.done.as_ref().map(|d| DropResultView {
+                ok: d.ok,
+                text: d.text.clone(),
+                can_reveal: d.ok && dlg.incoming && !d.files.is_empty(),
+                text_preview: d.preview_text.as_deref().map(|t| preview_excerpt(t, 480)),
+            });
+            DropTransferView {
+                session_id: dlg.session_id.clone().unwrap_or_default(),
+                incoming: dlg.incoming,
+                peer_alias: dlg.peer_alias.clone(),
+                items,
+                result,
+            }
+        });
+
         let default_receive = craftools_core::paths::default_drop_receive_dir()
             .display()
             .to_string();
@@ -1039,6 +1202,7 @@ impl CraftoolsApp {
             encryption: cfg.drop_encryption,
             devices,
             incoming,
+            transfer,
             outgoing: aggregate_progress(&outgoing_src),
             incoming_progress: aggregate_progress(&incoming_src),
             pin_prompt,
@@ -1270,6 +1434,15 @@ impl CraftoolsApp {
             files: files.clone(),
         });
         self.drop.last_outgoing = None;
+        // 弹出紧凑进度窗口，传输期间与完成后都停留在窗口中展示进度/结果。
+        self.drop.transfer_dialog = Some(TransferDialogState {
+            session_id: None,
+            incoming: false,
+            peer_alias: dev.alias.clone(),
+            done: None,
+        });
+        self.sync_drop_modal_flag();
+        self.focus_drop_settings();
         let cmd = DropCommand::SendFiles {
             device_fingerprint: dev.fingerprint,
             files,
@@ -1282,16 +1455,24 @@ impl CraftoolsApp {
     }
 
     pub(crate) fn drop_accept_incoming(&mut self, session_id: String) {
-        let Some(is_message) = self
+        let Some(req) = self
             .drop
             .pending_incoming
             .as_ref()
             .filter(|r| r.session_id == session_id)
-            .map(|r| r.is_inline_text_message())
+            .cloned()
         else {
             return;
         };
+        let is_message = req.is_inline_text_message();
         self.drop.pending_incoming = None;
+        // 接受后不关闭紧凑窗口，直接切换为进度对话框；传输完成后保留结果直到用户关闭。
+        self.drop.transfer_dialog = Some(TransferDialogState {
+            session_id: Some(session_id.clone()),
+            incoming: true,
+            peer_alias: req.sender.alias,
+            done: None,
+        });
         self.sync_drop_modal_flag();
         if let Some(svc) = &self.drop.service {
             svc.command(DropCommand::AcceptIncoming(session_id));
@@ -1355,6 +1536,14 @@ impl CraftoolsApp {
         self.drop.pin_error = None;
         self.drop.last_send_attempt = Some(attempt.clone());
         self.drop.last_outgoing = None;
+        self.drop.transfer_dialog = Some(TransferDialogState {
+            session_id: None,
+            incoming: false,
+            peer_alias: attempt.device_alias.clone(),
+            done: None,
+        });
+        self.sync_drop_modal_flag();
+        self.focus_drop_settings();
         let cmd = DropCommand::SendFiles {
             device_fingerprint: attempt.device_fingerprint,
             files: attempt.files,
@@ -1412,6 +1601,7 @@ impl CraftoolsApp {
         self.drop.generation = self.drop.generation.wrapping_add(1);
         self.drop.starting = false;
         self.drop.pending_incoming = None;
+        self.drop.transfer_dialog = None;
         self.sync_drop_modal_flag();
         if let Some(svc) = self.drop.service.take() {
             let (tx, rx) = mpsc::channel();
@@ -1443,6 +1633,74 @@ mod tests {
             bytes_total: total,
             speed_bps: speed,
         }
+    }
+
+    #[test]
+    fn transfer_dialog_result_only_applies_to_matching_direction_and_session() {
+        let mut dialog = Some(TransferDialogState {
+            session_id: None,
+            incoming: false,
+            peer_alias: "Pixel 8".to_string(),
+            done: None,
+        });
+        apply_transfer_dialog_done(
+            &mut dialog,
+            false,
+            "send-1",
+            TransferDialogDone {
+                ok: true,
+                text: "文件发送完成".to_string(),
+                files: Vec::new(),
+                preview_text: None,
+            },
+        );
+        assert_eq!(dialog.as_ref().unwrap().done.as_ref().unwrap().text, "文件发送完成");
+
+        let mut incoming = Some(TransferDialogState {
+            session_id: Some("recv-1".to_string()),
+            incoming: true,
+            peer_alias: "小米手机".to_string(),
+            done: None,
+        });
+        apply_transfer_dialog_done(
+            &mut incoming,
+            true,
+            "other-session",
+            TransferDialogDone {
+                ok: true,
+                text: "不应写入".to_string(),
+                files: Vec::new(),
+                preview_text: None,
+            },
+        );
+        assert!(incoming.as_ref().unwrap().done.is_none());
+        apply_transfer_dialog_done(
+            &mut incoming,
+            false,
+            "recv-1",
+            TransferDialogDone {
+                ok: true,
+                text: "方向不匹配也不写入".to_string(),
+                files: Vec::new(),
+                preview_text: None,
+            },
+        );
+        assert!(incoming.as_ref().unwrap().done.is_none());
+        apply_transfer_dialog_done(
+            &mut incoming,
+            true,
+            "recv-1",
+            TransferDialogDone {
+                ok: true,
+                text: "已接收文字消息，已复制到剪贴板".to_string(),
+                files: vec![PathBuf::from("a.txt")],
+                preview_text: Some("hello".to_string()),
+            },
+        );
+        let done = incoming.as_ref().unwrap().done.as_ref().unwrap();
+        assert!(done.ok);
+        assert_eq!(done.files.len(), 1);
+        assert_eq!(done.preview_text.as_deref(), Some("hello"));
     }
 
     #[test]

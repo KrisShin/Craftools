@@ -1199,6 +1199,7 @@ impl CraftoolsApp {
             SettingsCommand::DropAcceptIncoming { session_id } => self.drop_accept_incoming(session_id),
             SettingsCommand::DropRejectIncoming { session_id } => self.drop_reject_incoming(session_id),
             SettingsCommand::DropCancelTransfer { session_id } => self.drop_cancel_transfer(session_id),
+            SettingsCommand::DropDismissTransfer => self.drop_dismiss_transfer_dialog(),
             SettingsCommand::DropSubmitSendPin { pin } => self.drop_submit_send_pin(pin),
             SettingsCommand::DropCancelSendPin => self.drop_cancel_send_pin(),
             SettingsCommand::DropRevealLastIncoming => self.drop_reveal_last_incoming(),

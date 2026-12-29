@@ -196,6 +196,20 @@ fn read_json_body(
     head: &RequestHead,
     reader: &mut BufReader<Connection>,
 ) -> Result<Vec<u8>, Response> {
+    if head.chunked {
+        if wants_continue(head) && http::write_continue(reader.get_mut()).is_err() {
+            return Err(Response::text(400, "failed to send 100 Continue"));
+        }
+        let mut body = Vec::new();
+        let mut chunked = http::ChunkedBody::new(&mut *reader).take(MAX_JSON_BODY as u64 + 1);
+        chunked
+            .read_to_end(&mut body)
+            .map_err(|_| Response::text(400, "读取请求体失败"))?;
+        if body.len() > MAX_JSON_BODY {
+            return Err(Response::text(413, "request body too large"));
+        }
+        return Ok(body);
+    }
     let Some(len) = head.content_length else {
         return Err(Response::text(400, "Content-Length required"));
     };
@@ -465,7 +479,8 @@ fn wait_for_confirmation(inner: &Inner, session_id: &str) -> WaitOutcome {
     }
 }
 
-/// 文字消息内联 preview 已包含完整内容：接受后直接写文件并返回 204（双方无需上传阶段）。
+/// 文字消息内联 preview 已包含完整内容：接受后不落盘（一次性接收，只通过事件交给界面展示/复制），
+/// 并向发送端返回 204 跳过上传阶段。
 fn try_finish_inline_text(inner: &Inner, session_id: &str) -> Option<Response> {
     let (state, text) = {
         let mut guard = lock(&inner.active_incoming);
@@ -485,47 +500,14 @@ fn try_finish_inline_text(inner: &Inner, session_id: &str) -> Option<Response> {
     };
     cleanup_session_temp_files(&state);
     inner.remove_progress(session_id);
-    let safe_name = state
-        .files
-        .first()
-        .map(|f| f.safe_name.clone())
-        .unwrap_or_else(|| "message.txt".to_string());
-    match publish_inline_text(&inner.opts.receive_dir, &safe_name, &text) {
-        Ok(path) => {
-            inner.emit(DropEvent::IncomingFinished {
-                session_id: session_id.to_string(),
-                files: vec![path],
-                ok: true,
-                error: None,
-                inline_text: Some(text),
-            });
-            Some(Response::empty(204))
-        }
-        Err(_) => {
-            inner.emit(DropEvent::IncomingFinished {
-                session_id: session_id.to_string(),
-                files: Vec::new(),
-                ok: false,
-                error: Some("保存文字消息失败".to_string()),
-                inline_text: None,
-            });
-            Some(Response::text(500, "failed to save message"))
-        }
-    }
-}
-
-fn publish_inline_text(dir: &Path, safe_name: &str, text: &str) -> io::Result<PathBuf> {
-    let rand = random_hex(8)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "failed to generate temp name"))?;
-    let temp_path = dir.join(format!(".{rand}.craftools-part"));
-    fs::write(&temp_path, text.as_bytes())?;
-    match publish_file(&temp_path, dir, safe_name) {
-        Ok(path) => Ok(path),
-        Err(err) => {
-            let _ = fs::remove_file(&temp_path);
-            Err(err)
-        }
-    }
+    inner.emit(DropEvent::IncomingFinished {
+        session_id: session_id.to_string(),
+        files: Vec::new(),
+        ok: true,
+        error: None,
+        inline_text: Some(text),
+    });
+    Some(Response::empty(204))
 }
 
 fn prepare_ok_response(inner: &Inner, session_id: &str) -> Response {
@@ -593,6 +575,20 @@ struct UploadPlan {
     file: File,
 }
 
+enum UploadBody<'a> {
+    Raw(&'a mut BufReader<Connection>),
+    Chunked(http::ChunkedBody<&'a mut BufReader<Connection>>),
+}
+
+impl Read for UploadBody<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Raw(reader) => reader.read(buf),
+            Self::Chunked(body) => body.read(buf),
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn discard_small_request_body(head: &RequestHead, reader: &mut BufReader<Connection>) {
     const MAX_DRAIN_BYTES: u64 = 4 * 1024 * 1024;
@@ -648,11 +644,13 @@ fn create_upload_plan(
     if state.files[idx].status != FileStatus::Pending {
         return Err(Response::text(409, "file is not pending"));
     }
-    let Some(body_len) = head.content_length else {
-        return Err(Response::text(411, "Content-Length required"));
-    };
-    if body_len != state.files[idx].size {
-        return Err(Response::text(400, "Content-Length does not match file size"));
+    if !head.chunked {
+        let Some(body_len) = head.content_length else {
+            return Err(Response::text(411, "Content-Length required"));
+        };
+        if body_len != state.files[idx].size {
+            return Err(Response::text(400, "Content-Length does not match file size"));
+        }
     }
     let Ok(rand) = random_hex(8) else {
         return Err(Response::text(500, "failed to generate temp name"));
@@ -750,6 +748,11 @@ fn handle_upload(
     let mut done = 0u64;
     let mut buffer = vec![0u8; 64 * 1024];
     let mut stream_error: Option<StreamError> = None;
+    let mut body = if head.chunked {
+        UploadBody::Chunked(http::ChunkedBody::new(&mut *reader))
+    } else {
+        UploadBody::Raw(reader)
+    };
     while done < plan.size {
         if plan.cancel.load(Ordering::Relaxed) {
             stream_error = Some(StreamError::Cancelled);
@@ -760,7 +763,7 @@ fn handle_upload(
             break;
         }
         let want = ((plan.size - done) as usize).min(buffer.len());
-        match reader.read(&mut buffer[..want]) {
+        match body.read(&mut buffer[..want]) {
             Ok(0) => {
                 stream_error = Some(StreamError::Truncated);
                 break;
@@ -812,6 +815,18 @@ fn handle_upload(
         return Response::text(500, "failed to flush temp file");
     }
     drop(file);
+
+    // chunked 请求没有长度头：声明大小读满后必须确认流恰好结束，防止对端发来超出文件声明的数据。
+    if head.chunked {
+        let mut probe = [0u8; 1];
+        match body.read(&mut probe) {
+            Ok(0) => {}
+            _ => {
+                fail_upload(inner, &plan.session_id, &plan.file_id, &plan.temp_path);
+                return Response::text(400, "request body does not match file size");
+            }
+        }
+    }
 
     if let Some(expected) = &plan.sha256 {
         let actual = hex_encode(&hasher.finalize());

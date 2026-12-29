@@ -7,9 +7,10 @@
 use craftools_ui::image::BgraImage;
 use craftools_ui::input::Modifiers;
 use craftools_ui::settings::{
-    draw_settings_window, AwakeModeOption, AwakeOptionView, AwakeView, BookmarkView, DropDeviceView,
-    DropFileView, DropIncomingView, DropPinPromptView, DropProgressView, DropResultView,
-    DropStatusTone, DropView, DurationChoice, FilmstripView, HotkeyRowView, IndexView, PackStatusView,
+    draw_settings_window, transfer_dialog_size, AwakeModeOption, AwakeOptionView, AwakeView,
+    BookmarkView, DropDeviceView, DropFileView, DropIncomingView, DropPinPromptView,
+    DropProgressView, DropResultView, DropStatusTone, DropTransferView, DropView, DurationChoice,
+    FilmstripView, HotkeyRowView, IndexView, PackStatusView,
     PackView, RuleView, SettingsCommand,
     SettingsModel, SettingsNoteView, SettingsState, SettingsTab, ThemeOption, TrayChoiceView,
     TrayMenuOptionView, UpdateView, VideoClipView, VideoEditorView,
@@ -209,7 +210,7 @@ fn base_model(tab: SettingsTab) -> SettingsModel {
         RuleView { id: "appdata".to_string(), pattern: r"C:\Users\*\AppData".to_string(), kind_label: "路径前缀".to_string(), enabled: false },
     ];
     SettingsModel {
-        version: "0.9.4".to_string(),
+        version: "0.9.5".to_string(),
         tab,
         tab_nonce: 1,
         status: Some(craftools_ui::settings::SettingsStatus { text: "设置已保存".to_string(), ok: true }),
@@ -621,6 +622,7 @@ fn running_drop_view() -> DropView {
             },
         ],
         incoming: None,
+        transfer: None,
         outgoing: vec![DropProgressView {
             session_id: "send-1".to_string(),
             title: "设计稿.zip".to_string(),
@@ -696,6 +698,89 @@ fn drop_incoming_text_message() -> DropIncomingView {
         text_preview: Some("你好，LocalSend！".to_string()),
         is_text_message: true,
     }
+}
+
+#[test]
+fn drop_transfer_dialog_shows_progress_and_keeps_result_until_closed() {
+    let view = DropTransferView {
+        session_id: "send-1".to_string(),
+        incoming: false,
+        peer_alias: "Pixel 8".to_string(),
+        items: vec![DropProgressView {
+            session_id: "send-1".to_string(),
+            title: "设计稿.zip".to_string(),
+            detail: "1.2 MB / 10.0 MB · 2.4 MB/s".to_string(),
+            fraction: 0.12,
+        }],
+        result: None,
+    };
+    let (dw, dh) = transfer_dialog_size(&view);
+    assert_eq!(dw, 640.0);
+    let mut model = base_model(SettingsTab::Drop);
+    model.drop = running_drop_view();
+    model.drop.transfer = Some(view);
+    let mut h = Harness::new(model);
+    h.idle();
+    let off = h.render_sized(dw, dh, &FrameInput::default());
+    assert_eq!(off.size_px(), (dw as u32, dh as u32));
+    assert!(h.take_commands().is_empty(), "仅渲染进度对话框不应发送命令");
+    let rgba = off.read_rgba().expect("读取像素");
+    let mut min_l = 255u8;
+    let mut max_l = 0u8;
+    for px in rgba.as_chunks::<4>().0.iter().step_by(17) {
+        let l = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+        min_l = min_l.min(l);
+        max_l = max_l.max(l);
+    }
+    assert!(max_l.saturating_sub(min_l) > 40, "进度对话框应渲染层次");
+    // 取消按钮位于卡片右下角（Harness::click 按默认 W×H 画布渲染，底部 14 留白 + 30 按钮高）。
+    let button_y = H - 14.0 - 15.0;
+    h.click(W - 16.0 - 32.0, button_y);
+    assert_eq!(
+        h.take_commands(),
+        vec![SettingsCommand::DropCancelTransfer {
+            session_id: "send-1".to_string()
+        }],
+        "进度中点击取消应上报取消会话"
+    );
+
+    // 完成后结果保留在对话框中，直到点击关闭；文字结果提供复制入口。
+    let done = DropTransferView {
+        session_id: "recv-1".to_string(),
+        incoming: true,
+        peer_alias: "小米手机".to_string(),
+        items: Vec::new(),
+        result: Some(DropResultView {
+            ok: true,
+            text: "已接收文字消息，已复制到剪贴板".to_string(),
+            can_reveal: true,
+            text_preview: Some("你好，LocalSend！".to_string()),
+        }),
+    };
+    let (dw, dh) = transfer_dialog_size(&done);
+    let mut model = base_model(SettingsTab::Drop);
+    model.drop = running_drop_view();
+    model.drop.transfer = Some(done);
+    let mut h = Harness::new(model);
+    h.idle();
+    let off = h.render_sized(dw, dh, &FrameInput::default());
+    assert_eq!(off.size_px(), (dw as u32, dh as u32));
+    assert!(h.take_commands().is_empty());
+    let button_y = H - 14.0 - 15.0;
+    // 关闭按钮在最右侧。
+    h.click(W - 16.0 - 32.0, button_y);
+    assert_eq!(
+        h.take_commands(),
+        vec![SettingsCommand::DropDismissTransfer],
+        "完成态点击关闭只应关闭对话框"
+    );
+    // 复制文字按钮位于关闭按钮左侧（宽约 100）。
+    h.click(W - 16.0 - 64.0 - 8.0 - 50.0, button_y);
+    assert_eq!(
+        h.take_commands(),
+        vec![SettingsCommand::DropCopyLastIncomingText],
+        "完成态应可直接复制收到的文字"
+    );
 }
 
 #[test]

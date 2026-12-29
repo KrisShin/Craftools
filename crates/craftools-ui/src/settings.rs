@@ -432,6 +432,16 @@ pub struct DropResultView {
     pub text_preview: Option<String>,
 }
 
+/// 独立传输进度对话框：接收/发送期间展示进度，完成后保留结果直到用户关闭。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropTransferView {
+    pub session_id: String,
+    pub incoming: bool,
+    pub peer_alias: String,
+    pub items: Vec<DropProgressView>,
+    pub result: Option<DropResultView>,
+}
+
 /// 设置页「LocalSend」分组的完整只读视图。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DropView {
@@ -452,6 +462,7 @@ pub struct DropView {
     pub encryption: bool,
     pub devices: Vec<DropDeviceView>,
     pub incoming: Option<DropIncomingView>,
+    pub transfer: Option<DropTransferView>,
     pub outgoing: Vec<DropProgressView>,
     pub incoming_progress: Vec<DropProgressView>,
     pub pin_prompt: Option<DropPinPromptView>,
@@ -479,6 +490,7 @@ impl Default for DropView {
             encryption: true,
             devices: Vec::new(),
             incoming: None,
+            transfer: None,
             outgoing: Vec::new(),
             incoming_progress: Vec::new(),
             pin_prompt: None,
@@ -715,6 +727,7 @@ pub enum SettingsCommand {
     DropCancelTransfer {
         session_id: String,
     },
+    DropDismissTransfer,
     DropSubmitSendPin {
         pin: String,
     },
@@ -1314,7 +1327,7 @@ pub fn draw_settings_window(
     let width = canvas.width;
     let height = canvas.height;
     let dpi = canvas.dpi;
-    let modal_open = model.drop.incoming.is_some();
+    let modal_open = model.drop.incoming.is_some() || model.drop.transfer.is_some();
     unsafe {
         if draw_wallpaper {
             draw_wallpaper_bitmap(canvas);
@@ -1435,6 +1448,11 @@ pub fn draw_settings_window(
             .iter()
             .any(|ev| matches!(ev, InputEvent::KeyDown { vk, .. } if *vk == VK_ESCAPE));
         draw_drop_incoming_modal(&mut ui, state, p, inv, width, height, esc_pressed);
+        ui.end_frame();
+        return;
+    }
+    if let Some(view) = &model.drop.transfer {
+        draw_drop_transfer_modal(&mut ui, state, p, view, width, height);
         ui.end_frame();
         return;
     }
@@ -2997,9 +3015,9 @@ fn tab_video(
 fn incoming_hint_text(inv: &DropIncomingView, is_text: bool) -> &'static str {
     if is_text {
         if inv.pin_required {
-            "已启用 PIN 保护；接受后将复制文字到剪贴板并保存为 UTF-8 文本文件，不会自动打开或执行。"
+            "已启用 PIN 保护；接受后将复制文字到剪贴板；文字消息为一次性接收，不会保存到接收目录。"
         } else {
-            "接受后将复制文字到剪贴板并保存为 UTF-8 文本文件，不会自动打开或执行。"
+            "接受后将复制文字到剪贴板；文字消息为一次性接收，不会保存到接收目录。"
         }
     } else if inv.pin_required {
         "已启用 PIN 保护：发送方需输入本机 PIN 才能完成传输。"
@@ -3229,12 +3247,7 @@ fn draw_drop_incoming_modal(
             .first()
             .map(|f| f.size_label.as_str())
             .unwrap_or(inv.total_size.as_str());
-        let file_name = inv
-            .files
-            .first()
-            .map(|f| f.name.as_str())
-            .unwrap_or("message.txt");
-        let meta = format!("文字消息 · {size_label} · 保存为 {file_name}");
+        let meta = format!("文字消息 · {size_label} · 一次性接收，不保存文件");
         let meta = elide(ui, &meta, 10.5, NORMAL, inner_w);
         ui.text_row(&meta, ix, cy, inner_w, 18.0, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
     } else {
@@ -3305,6 +3318,249 @@ fn draw_drop_incoming_modal(
         state.push(SettingsCommand::DropRejectIncoming {
             session_id: inv.session_id.clone(),
         });
+    }
+}
+
+fn transfer_peer_line(view: &DropTransferView) -> String {
+    let alias = view.peer_alias.trim();
+    if alias.is_empty() {
+        String::new()
+    } else if view.incoming {
+        format!("来自 {alias}")
+    } else {
+        format!("发送到 {alias}")
+    }
+}
+
+/// 按内容自然高度计算传输进度对话框尺寸（逻辑 DIP）。
+pub fn transfer_dialog_size(view: &DropTransferView) -> (f32, f32) {
+    const WIDTH: f32 = 640.0;
+    const MARGIN: f32 = 10.0;
+    let inner_w = (WIDTH - MARGIN * 2.0) - 32.0;
+    let peer = transfer_peer_line(view);
+    let peer_h = if peer.is_empty() {
+        0.0
+    } else {
+        estimated_wrapped_height(&peer, inner_w, 11.5) + 8.0
+    };
+    let body_h = if let Some(r) = &view.result {
+        let text_h = estimated_wrapped_height(&r.text, inner_w, 12.0);
+        let preview_h = r
+            .text_preview
+            .as_deref()
+            .map(|t| {
+                let content =
+                    estimated_wrapped_height(t, (inner_w - 24.0).max(60.0), 11.5).max(16.0);
+                (content + 20.0).clamp(58.0, 180.0) + 8.0
+            })
+            .unwrap_or(0.0);
+        text_h + preview_h
+    } else if view.items.is_empty() {
+        28.0
+    } else {
+        view.items.len() as f32 * 50.0
+            + view.items.len().saturating_sub(1) as f32 * 6.0
+    };
+    let card_h = 14.0 + 28.0 + 8.0 + peer_h + body_h + 12.0 + BUTTON_H + 14.0;
+    (WIDTH, (card_h + MARGIN * 2.0).ceil())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_drop_transfer_modal(
+    ui: &mut Ui<'_, '_>,
+    state: &mut SettingsState,
+    p: &Palette,
+    view: &DropTransferView,
+    width: f32,
+    height: f32,
+) {
+    let inner_w = (width - 32.0).max(120.0);
+    let card_h = height.max(1.0);
+    let card_spec = modal_glass_spec(p);
+    let recessed_spec = modal_recessed_spec(p);
+    ui.glass(Rect::new(0.0, 0.0, width, card_h), 14.0, &card_spec);
+    let ix = 16.0;
+    let mut cy = 14.0;
+    let (title, tone) = match &view.result {
+        Some(r) if r.ok => (
+            if view.incoming { "接收完成" } else { "发送完成" },
+            BadgeTone::Success,
+        ),
+        Some(_) => (
+            if view.incoming { "接收未完成" } else { "发送失败" },
+            BadgeTone::Danger,
+        ),
+        None => (
+            if view.incoming { "正在接收" } else { "正在发送" },
+            BadgeTone::Warning,
+        ),
+    };
+    let d = crate::icon::icon_def(IconSlot::SettingsNavDrop);
+    ui.glass(Rect::new(ix, cy, 28.0, 28.0), 8.0, &p.glass.control_active);
+    ui.icon(d.icon, ix + 14.0, cy + 14.0, d.draw_size(), p.accent);
+    let badge_text = if view.result.is_some() {
+        if view.result.as_ref().is_some_and(|r| r.ok) {
+            "成功"
+        } else {
+            "失败"
+        }
+    } else {
+        "进行中"
+    };
+    let badge_w = ui.measure(badge_text, 11.0, NORMAL) + 18.0;
+    ui.text_row(
+        title,
+        ix + 36.0,
+        cy,
+        (inner_w - 36.0 - badge_w - 8.0).max(40.0),
+        28.0,
+        15.0,
+        SEMI,
+        p.text,
+        TextAlign::Leading,
+    );
+    ui.badge_at(ix + inner_w - badge_w, cy + 3.0, 22.0, badge_text, tone);
+    cy += 28.0 + 8.0;
+    let peer = transfer_peer_line(view);
+    if !peer.is_empty() {
+        let peer_h = wrapped_height(ui, &peer, inner_w, 11.5, NORMAL);
+        ui.text_wrapped(
+            &peer,
+            Rect::new(ix, cy, inner_w, peer_h),
+            11.5,
+            NORMAL,
+            p.text_secondary,
+            TextAlign::Leading,
+        );
+        cy += peer_h + 8.0;
+    }
+
+    let foot_y = card_h - 14.0 - BUTTON_H;
+    if let Some(r) = &view.result {
+        let text_h = wrapped_height(ui, &r.text, inner_w, 12.0, NORMAL);
+        ui.text_wrapped(
+            &r.text,
+            Rect::new(ix, cy, inner_w, text_h),
+            12.0,
+            NORMAL,
+            if r.ok { p.text_secondary } else { p.danger },
+            TextAlign::Leading,
+        );
+        cy += text_h;
+        if let Some(preview_text) = r.text_preview.as_deref() {
+            cy += 8.0;
+            let preview_inner_w = (inner_w - 24.0).max(60.0);
+            let preview_content_h =
+                wrapped_height_raw(ui, preview_text, preview_inner_w, 11.5, NORMAL).max(16.0);
+            let preview_box_h = (preview_content_h + 20.0).clamp(58.0, 180.0);
+            ui.glass(Rect::new(ix, cy, inner_w, preview_box_h), 10.0, &recessed_spec);
+            let viewport =
+                Rect::new(ix + 12.0, cy + 8.0, inner_w - 24.0, (preview_box_h - 16.0).max(8.0));
+            ui.scroll_area(
+                WidgetId::new("drop_transfer_text_scroll"),
+                viewport,
+                preview_content_h,
+                |ui, rect| {
+                    ui.text_wrapped_raw(
+                        preview_text,
+                        Rect::new(rect.x, rect.y + 2.0, rect.w, preview_content_h),
+                        11.5,
+                        NORMAL,
+                        p.text,
+                        TextAlign::Leading,
+                    );
+                },
+            );
+        }
+    } else if view.items.is_empty() {
+        let msg = if view.incoming {
+            "正在等待发送端上传…"
+        } else {
+            "正在准备发送…"
+        };
+        ui.text_row(msg, ix, cy, inner_w, 28.0, 12.0, NORMAL, p.text_secondary, TextAlign::Leading);
+    } else {
+        for (i, row) in view.items.iter().enumerate() {
+            ui.glass(Rect::new(ix, cy, inner_w, 50.0), 8.0, &recessed_spec);
+            let title = elide(ui, &row.title, 12.5, SEMI, inner_w - 24.0);
+            ui.text_row(&title, ix + 12.0, cy + 5.0, inner_w - 24.0, 18.0, 12.5, SEMI, p.text, TextAlign::Leading);
+            let detail = elide(ui, &row.detail, 10.5, NORMAL, inner_w - 24.0);
+            ui.text_row(&detail, ix + 12.0, cy + 22.0, inner_w - 24.0, 15.0, 10.5, NORMAL, p.text_secondary, TextAlign::Leading);
+            ui.progress_bar(Rect::new(ix + 12.0, cy + 40.0, inner_w - 24.0, 5.0), row.fraction);
+            cy += 50.0 + if i + 1 < view.items.len() { 6.0 } else { 0.0 };
+        }
+    }
+
+    let button_y = foot_y;
+    if let Some(r) = &view.result {
+        let close_w = button_width(ui, "关闭", None);
+        let (close_clicked, _) = draw_button(
+            ui,
+            action_id("drop_transfer_close"),
+            ix + inner_w - close_w,
+            button_y,
+            "关闭",
+            ButtonStyle::Primary,
+            None,
+            true,
+        );
+        if close_clicked {
+            state.push(SettingsCommand::DropDismissTransfer);
+        }
+        let mut bx = ix + inner_w - close_w - 8.0;
+        if r.text_preview.is_some() {
+            let copy_w = button_width(ui, "复制文字", Some(IconSlot::ButtonCopyText));
+            bx -= copy_w;
+            let (clicked, _) = draw_button(
+                ui,
+                action_id("drop_transfer_copy"),
+                bx,
+                button_y,
+                "复制文字",
+                ButtonStyle::Secondary,
+                Some(IconSlot::ButtonCopyText),
+                true,
+            );
+            if clicked {
+                state.push(SettingsCommand::DropCopyLastIncomingText);
+            }
+            bx -= 8.0;
+        }
+        if r.can_reveal {
+            let reveal_w =
+                button_width(ui, "打开所在文件夹", Some(IconSlot::ButtonFolderText));
+            bx -= reveal_w;
+            let (clicked, _) = draw_button(
+                ui,
+                action_id("drop_transfer_reveal"),
+                bx,
+                button_y,
+                "打开所在文件夹",
+                ButtonStyle::Secondary,
+                Some(IconSlot::ButtonFolderText),
+                true,
+            );
+            if clicked {
+                state.push(SettingsCommand::DropRevealLastIncoming);
+            }
+        }
+    } else if !view.session_id.is_empty() {
+        let cancel_w = button_width(ui, "取消", None);
+        let (clicked, _) = draw_button(
+            ui,
+            action_id("drop_transfer_cancel"),
+            ix + inner_w - cancel_w,
+            button_y,
+            "取消",
+            ButtonStyle::Secondary,
+            None,
+            true,
+        );
+        if clicked {
+            state.push(SettingsCommand::DropCancelTransfer {
+                session_id: view.session_id.clone(),
+            });
+        }
     }
 }
 
@@ -4876,7 +5132,12 @@ where
         // 接收确认模态使用独立小窗：出现时记住设置窗口原位置/尺寸并切到紧凑对话框，
         // 确认结束后恢复；避免大尺寸空设置窗在收文件时抢占屏幕。
         let model = bridge.model();
-        let incoming_size = model.drop.incoming.as_ref().map(incoming_dialog_size);
+        let incoming_size = model
+            .drop
+            .incoming
+            .as_ref()
+            .map(incoming_dialog_size)
+            .or_else(|| model.drop.transfer.as_ref().map(transfer_dialog_size));
         let want_modal = incoming_size.is_some();
         let want_modal_size = incoming_size.unwrap_or((640.0, 420.0));
         if want_modal != modal_active {

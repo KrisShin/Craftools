@@ -2,8 +2,9 @@
 //!
 //! 不引入 hyper/tiny_http 等依赖：LocalSend v2 只需要 5 个固定路由 + 原始二进制上传，
 //! 单连接单请求（响应带 `Connection: close`）让内存与状态机保持可控。所有长度限制集中在这里：
-//! 请求行 ≤ 8 KiB、头部总计 ≤ 64 KiB、拒绝 `Transfer-Encoding`（上传必须带 Content-Length），
-//! 避免缓慢/超大请求占用工作线程与内存。
+//! 请求行 ≤ 8 KiB、头部总计 ≤ 64 KiB；支持 `Transfer-Encoding: chunked`（部分 LocalSend
+//! 手机端上传文件时不带 Content-Length），其余传输编码与 chunked+Content-Length 混用一律拒绝，
+//! 避免请求走私与缓慢/超大请求占用工作线程与内存。
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::Serialize;
@@ -43,6 +44,7 @@ pub(crate) struct RequestHead {
     pub query: HashMap<String, String>,
     pub headers: HashMap<String, String>,
     pub content_length: Option<u64>,
+    pub chunked: bool,
 }
 
 impl RequestHead {
@@ -209,6 +211,7 @@ pub(crate) fn read_request_head<R: BufRead>(reader: &mut R) -> Result<RequestHea
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut total_header_bytes = 0usize;
     let mut header_count = 0usize;
+    let mut chunked = false;
     loop {
         let line = match read_line_limited(reader, MAX_REQUEST_LINE) {
             Ok(Some(line)) => trim_line_end(line),
@@ -249,10 +252,17 @@ pub(crate) fn read_request_head<R: BufRead>(reader: &mut R) -> Result<RequestHea
         }
         let lower = name.to_ascii_lowercase();
         if lower == "transfer-encoding" {
-            return Err(HeadError::new(
-                400,
-                "Transfer-Encoding is not supported; use Content-Length",
-            ));
+            if headers.contains_key(&lower) {
+                return Err(HeadError::new(400, "duplicate Transfer-Encoding"));
+            }
+            if value.trim().eq_ignore_ascii_case("chunked") {
+                chunked = true;
+            } else {
+                return Err(HeadError::new(
+                    400,
+                    "Transfer-Encoding is not supported; use Content-Length",
+                ));
+            }
         }
         if lower == "content-length" {
             if headers.contains_key(&lower) {
@@ -273,6 +283,12 @@ pub(crate) fn read_request_head<R: BufRead>(reader: &mut R) -> Result<RequestHea
     if content_length.is_some_and(|n| n > i64::MAX as u64) {
         return Err(HeadError::new(400, "Content-Length too large"));
     }
+    if chunked && content_length.is_some() {
+        return Err(HeadError::new(
+            400,
+            "Transfer-Encoding cannot be combined with Content-Length",
+        ));
+    }
 
     Ok(RequestHead {
         method: method.to_string(),
@@ -280,7 +296,123 @@ pub(crate) fn read_request_head<R: BufRead>(reader: &mut R) -> Result<RequestHea
         query,
         headers,
         content_length,
+        chunked,
     })
+}
+
+/// `Transfer-Encoding: chunked` 请求体解码器：边读边解码，不按 chunk-size 预分配内存。
+pub(crate) struct ChunkedBody<R: BufRead> {
+    reader: R,
+    remaining: u64,
+    finished: bool,
+}
+
+impl<R: BufRead> ChunkedBody<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader,
+            remaining: 0,
+            finished: false,
+        }
+    }
+
+    fn read_line_limited(&mut self, max: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let available = self.reader.fill_buf()?;
+            if available.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF in chunked body",
+                ));
+            }
+            let newline = available.iter().position(|&b| b == b'\n');
+            let take = newline.map_or(available.len(), |pos| pos + 1);
+            if out.len() + take > max {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "chunked line too long",
+                ));
+            }
+            out.extend_from_slice(&available[..take]);
+            self.reader.consume(take);
+            if newline.is_some() {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn next_chunk(&mut self) -> io::Result<()> {
+        let mut line = self.read_line_limited(1024)?;
+        while matches!(line.last(), Some(b'\n' | b'\r')) {
+            line.pop();
+        }
+        let size_part = line
+            .split(|&b| b == b';')
+            .next()
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<_>>();
+        if size_part.is_empty() || !size_part.iter().all(u8::is_ascii_hexdigit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid chunk size",
+            ));
+        }
+        let size_text = std::str::from_utf8(&size_part)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        let size = u64::from_str_radix(size_text, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        if size == 0 {
+            loop {
+                let trailer = self.read_line_limited(8192)?;
+                if trailer == b"\r\n" || trailer == b"\n" {
+                    break;
+                }
+            }
+            self.finished = true;
+            self.remaining = 0;
+        } else {
+            self.remaining = size;
+        }
+        Ok(())
+    }
+}
+
+impl<R: BufRead> Read for ChunkedBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.finished || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            self.next_chunk()?;
+            if self.finished {
+                return Ok(0);
+            }
+        }
+        let want = buf.len().min(self.remaining.min(usize::MAX as u64) as usize);
+        let n = self.reader.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated chunk",
+            ));
+        }
+        self.remaining -= n as u64;
+        if self.remaining == 0 {
+            let mut crlf = [0u8; 2];
+            self.reader.read_exact(&mut crlf)?;
+            if &crlf != b"\r\n" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing CRLF after chunk",
+                ));
+            }
+        }
+        Ok(n)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -399,9 +531,38 @@ mod tests {
     }
 
     #[test]
-    fn chunked_transfer_encoding_is_rejected() {
-        let err = parse("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap_err();
-        assert_eq!(err.status, 400);
+    fn chunked_transfer_encoding_is_parsed_and_unsupported_codings_are_rejected() {
+        let head = parse("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        assert!(head.chunked);
+        assert_eq!(head.content_length, None);
+
+        for raw in [
+            "POST /x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n",
+            "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            assert_eq!(parse(raw).unwrap_err().status, 400, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn chunked_body_decodes_multiple_chunks_extensions_and_trailers() {
+        let raw = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: y\r\n\r\n";
+        let mut body = ChunkedBody::new(Cursor::new(raw.to_vec()));
+        let mut out = Vec::new();
+        body.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"hello world");
+    }
+
+    #[test]
+    fn malformed_chunked_body_is_rejected() {
+        let mut bad = ChunkedBody::new(Cursor::new(b"zz\r\n".to_vec()));
+        let mut out = Vec::new();
+        assert!(bad.read_to_end(&mut out).is_err());
+        let mut short = ChunkedBody::new(Cursor::new(b"5\r\nhel".to_vec()));
+        assert!(short.read_to_end(&mut out).is_err());
+        let mut no_crlf = ChunkedBody::new(Cursor::new(b"3\r\nabcXX0\r\n\r\n".to_vec()));
+        assert!(no_crlf.read_to_end(&mut out).is_err());
     }
 
     #[test]

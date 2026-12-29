@@ -432,11 +432,11 @@ fn oversized_json_and_chunked_uploads_are_rejected_by_http_limits() {
     );
     let chunked = raw_http_exchange(
         node.port,
-        b"POST /api/localsend/v2/register HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"POST /api/localsend/v2/register HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n",
     );
     assert!(
         chunked.starts_with("HTTP/1.1 400"),
-        "chunked 请求应返回 400: {chunked}"
+        "不支持的 Transfer-Encoding 应返回 400: {chunked}"
     );
     let not_found = raw_http_exchange(
         node.port,
@@ -445,6 +445,99 @@ fn oversized_json_and_chunked_uploads_are_rejected_by_http_limits() {
     assert!(
         not_found.starts_with("HTTP/1.1 404"),
         "未开放网页下载应返回 404: {not_found}"
+    );
+}
+
+#[test]
+fn chunked_upload_without_content_length_is_accepted_and_saved() {
+    let node = Node::start("chunked-upload", |opts| {
+        opts.encryption = false;
+        opts.allow_legacy_http = true;
+    });
+    let mut files = BTreeMap::new();
+    files.insert(
+        "f1".to_string(),
+        metadata("f1", "chunked.txt", b"hello world", Some(sha256_hex(b"hello world"))),
+    );
+    let prepare_body = serde_json::to_vec(&crate::model::PrepareUploadRequest {
+        info: fake_sender("http"),
+        files,
+    })
+    .unwrap();
+    let mut request = b"POST /api/localsend/v2/prepare-upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    let (first, second) = prepare_body.split_at(prepare_body.len() / 2);
+    for part in [first, second] {
+        request.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+        request.extend_from_slice(part);
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"0\r\n\r\n");
+    let response = raw_http_exchange(node.port, &request);
+    assert!(response.starts_with("HTTP/1.1 200"), "prepare 应成功: {response}");
+    let body = response.split_once("\r\n\r\n").unwrap().1;
+    let prepared: PrepareUploadResponse = serde_json::from_str(body).unwrap();
+    let token = prepared.files.get("f1").unwrap();
+
+    let upload_req = format!(
+        "POST /api/localsend/v2/upload?sessionId={}&fileId=f1&token={} HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        prepared.session_id, token
+    );
+    let uploaded = raw_http_exchange(node.port, upload_req.as_bytes());
+    assert!(uploaded.starts_with("HTTP/1.1 200"), "chunked 上传应成功: {uploaded}");
+    assert_eq!(
+        fs::read(node.receive_dir.join("chunked.txt")).unwrap(),
+        b"hello world"
+    );
+    assert!(dir_has_no_part_files(&node.receive_dir));
+}
+
+#[test]
+fn chunked_upload_with_mismatched_body_size_is_rejected_without_publishing() {
+    let failed_upload = |tag: &str, name: &str, declared: &[u8], chunks: &str| {
+        let node = Node::start(tag, |opts| {
+            opts.encryption = false;
+            opts.allow_legacy_http = true;
+        });
+        let mut files = BTreeMap::new();
+        files.insert(
+            "f1".to_string(),
+            metadata("f1", name, declared, Some(sha256_hex(declared))),
+        );
+        let json = serde_json::to_vec(&crate::model::PrepareUploadRequest {
+            info: fake_sender("http"),
+            files,
+        })
+        .unwrap();
+        let mut req = format!(
+            "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            json.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&json);
+        let resp = raw_http_exchange(node.port, &req);
+        assert!(resp.starts_with("HTTP/1.1 200"), "prepare 应成功: {resp}");
+        let body = resp.split_once("\r\n\r\n").unwrap().1;
+        let prepared: PrepareUploadResponse = serde_json::from_str(body).unwrap();
+        let token = prepared.files.get("f1").unwrap();
+        let upload_req = format!(
+            "POST /api/localsend/v2/upload?sessionId={}&fileId=f1&token={} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}",
+            prepared.session_id, token
+        );
+        let uploaded = raw_http_exchange(node.port, upload_req.as_bytes());
+        assert!(
+            uploaded.starts_with("HTTP/1.1 400"),
+            "{tag} 应返回 400: {uploaded}"
+        );
+        assert!(!node.receive_dir.join(name).exists());
+        assert!(dir_has_no_part_files(&node.receive_dir));
+    };
+
+    failed_upload("chunked-short", "short.txt", b"hello", "3\r\nhel\r\n0\r\n\r\n");
+    failed_upload(
+        "chunked-oversize",
+        "long.txt",
+        b"hello",
+        "6\r\nhello!\r\n0\r\n\r\n",
     );
 }
 
@@ -575,7 +668,7 @@ fn inline_text_detection_requires_single_plain_text_preview_within_limit() {
 }
 
 #[test]
-fn inline_text_message_is_saved_without_upload_and_returns_204() {
+fn inline_text_message_is_not_saved_to_receive_dir_and_returns_204_without_upload() {
     let node = Node::start("inline-auto", |_| {});
     let fp = node.fingerprint();
     let text = "你好，LocalSend 文字消息\n第二行";
@@ -595,10 +688,15 @@ fn inline_text_message_is_saved_without_upload_and_returns_204() {
     let resp = prepare(node.port, &fp, files, None);
     assert_eq!(resp.status, 204, "文字消息应返回 204 无需上传");
     assert!(resp.body.is_empty());
-    let saved = node
-        .receive_dir
-        .join("582d636e-0000-4000-8000-000000000000.txt");
-    assert_eq!(fs::read(&saved).unwrap(), text.as_bytes());
+    let entries: Vec<_> = fs::read_dir(&node.receive_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name())
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "内联文字消息应一次性接收，不写入接收目录: {entries:?}"
+    );
     assert!(dir_has_no_part_files(&node.receive_dir));
     assert!(node.svc.snapshot().active_incoming.is_none());
     let (ok, err) = wait_incoming_finished(&node.rx, Duration::from_secs(5));
@@ -638,7 +736,11 @@ fn inline_text_message_shows_preview_before_accept_and_copies_content_after_acce
     node.svc.command(DropCommand::AcceptIncoming(request.session_id.clone()));
     let resp = handle.join().expect("prepare 线程结束");
     assert_eq!(resp.status, 204);
-    assert_eq!(fs::read(node.receive_dir.join("message.txt")).unwrap(), text.as_bytes());
+    assert!(
+        !node.receive_dir.join("message.txt").exists(),
+        "接受内联文字消息只做一次性传输，不应落盘"
+    );
+    assert!(dir_has_no_part_files(&node.receive_dir));
     match wait_for_inline_finished(&node.rx, Duration::from_secs(5)) {
         (ok, error, inline) => {
             assert!(ok);
