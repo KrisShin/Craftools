@@ -9,9 +9,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, SYSTEMTIME, WPARAM,
+    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, SYSTEMTIME, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
@@ -29,9 +31,10 @@ use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW, AO_NONE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, FindWindowW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
-    LoadIconW, MsgWaitForMultipleObjects, PeekMessageW, PostThreadMessageW, SetForegroundWindow,
-    SetWindowTextW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SW_SHOWNORMAL,
+    DispatchMessageW, FindWindowW, GetClassNameW, GetClientRect, GetForegroundWindow,
+    GetWindowRect, IsWindowVisible, LoadIconW, MsgWaitForMultipleObjects, PeekMessageW,
+    PostThreadMessageW, SetForegroundWindow, SetWindowTextW, TranslateMessage, MSG, PM_NOREMOVE,
+    PM_REMOVE, QS_ALLINPUT, SW_SHOWNORMAL,
 };
 
 #[link(name = "user32")]
@@ -41,6 +44,60 @@ extern "system" {
 
 const CF_UNICODETEXT: u32 = 13;
 const WM_APP_WAKE: u32 = 0x8001;
+
+/// 前台窗口客户区是否覆盖其所在显示器（含无边框全屏与全屏视频）。
+///
+/// 判断用客户区而不是窗口矩形：最大化窗口的窗口矩形会超出屏幕边缘（不可见边框），
+/// 但客户区不含任务栏，不会被误判为全屏；桌面/任务栏等壳层窗口直接排除。
+pub fn is_foreground_fullscreen() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(fg, &mut class).max(0) as usize;
+        let len = len.min(class.len());
+        if let Ok(name) = String::from_utf16(&class[..len]) {
+            if matches!(
+                name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(fg, &mut rc).is_err() {
+            return false;
+        }
+        let mut tl = POINT { x: rc.left, y: rc.top };
+        let mut br = POINT { x: rc.right, y: rc.bottom };
+        if !ClientToScreen(fg, &mut tl).as_bool() || !ClientToScreen(fg, &mut br).as_bool() {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        rect_covers_monitor((tl.x, tl.y, br.x, br.y), (m.left, m.top, m.right, m.bottom))
+    }
+}
+
+/// 客户区 `(left, top, right, bottom)` 是否完整覆盖显示器矩形。
+pub(crate) fn rect_covers_monitor(
+    client: (i32, i32, i32, i32),
+    monitor: (i32, i32, i32, i32),
+) -> bool {
+    client.0 <= monitor.0
+        && client.1 <= monitor.1
+        && client.2 >= monitor.2
+        && client.3 >= monitor.3
+}
 
 /// 主循环线程 id（0 表示尚未启动）；跨线程唤醒通过 `PostThreadMessageW` 投递消息，
 /// 不依赖任何窗口句柄，因此主窗口隐藏或尚未创建时同样可唤醒。
@@ -524,5 +581,26 @@ mod tests {
             private < total,
             "private working set ({private}) should exclude shared pages from total working set ({total})"
         );
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::rect_covers_monitor;
+
+    #[test]
+    fn fullscreen_cover_accepts_client_area_matching_or_exceeding_monitor() {
+        let mon = (0, 0, 2560, 1440);
+        assert!(rect_covers_monitor((0, 0, 2560, 1440), mon));
+        assert!(rect_covers_monitor((-8, -8, 2568, 1448), mon), "无边框全屏可能略超出显示器");
+    }
+
+    #[test]
+    fn fullscreen_cover_rejects_maximized_window_with_taskbar_area() {
+        let mon = (0, 0, 2560, 1440);
+        // 最大化窗口客户区高度扣除了任务栏高度，不应判定为全屏。
+        assert!(!rect_covers_monitor((0, 0, 2560, 1392), mon));
+        assert!(!rect_covers_monitor((100, 100, 1200, 900), mon));
+        assert!(!rect_covers_monitor((0, 0, 2560, 1440), (1920, 0, 4480, 1440)));
     }
 }

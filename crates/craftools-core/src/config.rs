@@ -137,6 +137,12 @@ pub struct AppConfig {
     /// 是否使用 HTTPS 自签证书与对端指纹校验；默认 true
     #[serde(default = "default_true")]
     pub drop_encryption: bool,
+    /// 是否启用「找鼠标」功能；关闭后不监听连按手势也不注册快捷键。
+    #[serde(default = "default_true")]
+    pub find_mouse_enabled: bool,
+    /// 前台窗口为全屏应用时是否不触发找鼠标（默认 true，即全屏下默认不触发）。
+    #[serde(default = "default_true")]
+    pub find_mouse_ignore_fullscreen: bool,
 }
 
 fn default_theme() -> String {
@@ -260,6 +266,8 @@ impl Default for AppConfig {
             drop_require_confirm: true,
             drop_pin: None,
             drop_encryption: true,
+            find_mouse_enabled: true,
+            find_mouse_ignore_fullscreen: true,
         }
     }
 }

@@ -102,6 +102,7 @@ fn main() {
         emitter.clone(),
         config.hotkeys.clone(),
         Arc::clone(&awake_state),
+        config.find_mouse_enabled,
     );
     *tray_handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
 

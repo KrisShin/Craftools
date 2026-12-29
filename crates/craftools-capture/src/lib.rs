@@ -6,6 +6,7 @@
 //! - [`start_region_select_for_record`]：录屏选区浮层，拖拽选区完成后经 `on_action(Record(rect))` 回传；
 //! - [`pin_image_from_clipboard`]：读取剪贴板图片并在独立线程创建置顶贴图窗口；
 //! - [`pin_image_bytes`]：直接用 BGRA 像素创建贴图窗口（供合成结果/外部调用）；
+//! - [`find_mouse`]：在光标所在显示器上显示压暗 + 聚光灯动画以定位鼠标；
 //! - [`ocr_available`]：OCR 能力是否可用（已安装 PP-OCRv6 组件包或系统 OCR 语言包）。
 
 mod annot;
@@ -13,6 +14,7 @@ mod bgra;
 mod capture;
 mod clipboard;
 mod draw;
+mod find_mouse;
 mod gdi;
 mod ocr;
 mod ort;
@@ -33,6 +35,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 
 pub use bgra::ImageBuf;
+pub use find_mouse::find_mouse;
 pub use pin::{pin_image_bytes, pin_image_from_clipboard};
 
 /// OCR 能力是否可用（已安装 PP-OCRv6 组件包，或系统 Windows OCR 语言包可用）；

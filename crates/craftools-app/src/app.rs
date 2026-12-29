@@ -677,6 +677,10 @@ impl CraftoolsApp {
 
     /// 更新一个全局热键并持久化、通知托盘线程热重载。空字符串表示清除绑定。
     pub(crate) fn set_hotkey(&mut self, action: &'static str, binding: String) -> bool {
+        if binding.trim().is_empty() && !HotkeyConfig::can_clear(action) {
+            self.set_status("找鼠标不能取消快捷键，可在快捷键页关闭功能", false);
+            return false;
+        }
         let normalized = if binding.trim().is_empty() {
             String::new()
         } else {
@@ -695,12 +699,13 @@ impl CraftoolsApp {
             return false;
         }
         if let Some(control) = &self.tray_control {
-            control.reload_hotkeys(self.config.hotkeys.clone());
+            control.reload_hotkeys(self.config.hotkeys.clone(), self.config.find_mouse_enabled);
         }
         if normalized.is_empty() {
             self.set_status("已清除快捷键绑定", true);
         } else {
-            self.set_status(format!("快捷键已更新：{normalized}"), true);
+            let shown = craftools_core::hotkeys::display_binding(&normalized);
+            self.set_status(format!("快捷键已更新：{shown}"), true);
         }
         true
     }
@@ -1567,6 +1572,19 @@ impl CraftoolsApp {
                 });
             }
             AppEvent::ToggleRecord => self.toggle_record(),
+            AppEvent::FindMouse => {
+                if !self.config.find_mouse_enabled || self.hotkey_capture.is_some() {
+                    return;
+                }
+                if self.config.find_mouse_ignore_fullscreen
+                    && crate::winutil::is_foreground_fullscreen()
+                {
+                    return;
+                }
+                if let Err(e) = craftools_capture::find_mouse() {
+                    self.set_status(format!("找鼠标失败: {e:#}"), false);
+                }
+            }
             AppEvent::CaptureAction(action) => match action {
                 CaptureAction::Record(rect) => self.begin_recording_countdown(rect),
                 CaptureAction::TextRecognized { text, engine } => {

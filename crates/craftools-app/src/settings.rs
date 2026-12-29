@@ -345,8 +345,9 @@ impl CraftoolsApp {
             .map(|&id| HotkeyRowView {
                 action: id.to_string(),
                 label: crate::hotkeys::hotkey_action_label(id).to_string(),
-                binding: self.config.hotkeys.binding(id).to_string(),
+                binding: craftools_core::hotkeys::display_binding(self.config.hotkeys.binding(id)),
                 recording: self.hotkey_capture == Some(id),
+                can_clear: craftools_core::hotkeys::HotkeyConfig::can_clear(id),
             })
             .collect();
         let update = match &self.settings.update {
@@ -438,6 +439,8 @@ impl CraftoolsApp {
                 })
                 .collect(),
             hotkeys,
+            find_mouse_enabled: self.config.find_mouse_enabled,
+            find_mouse_ignore_fullscreen: self.config.find_mouse_ignore_fullscreen,
             drop: self.build_drop_view(),
             data_dir: craftools_core::paths::data_dir().display().to_string(),
             log_file: craftools_core::paths::logs_dir()
@@ -806,6 +809,38 @@ impl CraftoolsApp {
                     );
                 }
             }
+            SettingsCommand::SetFindMouseEnabled(enabled) => {
+                self.config.find_mouse_enabled = enabled;
+                if self.persist_config() {
+                    if let Some(control) = &self.tray_control {
+                        control.reload_hotkeys(
+                            self.config.hotkeys.clone(),
+                            self.config.find_mouse_enabled,
+                        );
+                    }
+                    self.set_status(
+                        if enabled {
+                            "已启用找鼠标"
+                        } else {
+                            "已关闭找鼠标功能"
+                        },
+                        true,
+                    );
+                }
+            }
+            SettingsCommand::SetFindMouseIgnoreFullscreen(ignore) => {
+                self.config.find_mouse_ignore_fullscreen = ignore;
+                if self.persist_config() {
+                    self.set_status(
+                        if ignore {
+                            "全屏应用下不触发找鼠标"
+                        } else {
+                            "全屏应用下也允许触发找鼠标"
+                        },
+                        true,
+                    );
+                }
+            }
             SettingsCommand::AddBookmark { name, url } => {
                 let name = name.trim().to_string();
                 let url = url.trim().to_string();
@@ -1138,7 +1173,11 @@ impl CraftoolsApp {
                     .copied()
                     .find(|id| *id == action)
                 {
-                    self.set_hotkey(id, String::new());
+                    if !craftools_core::hotkeys::HotkeyConfig::can_clear(id) {
+                        self.set_status("找鼠标不能取消快捷键，可在上方关闭功能", false);
+                    } else {
+                        self.set_hotkey(id, String::new());
+                    }
                 }
             }
             SettingsCommand::HotkeyResetDefault(action) => {
@@ -1154,6 +1193,14 @@ impl CraftoolsApp {
             SettingsCommand::HotkeyCapture { vk, ctrl, shift, alt } => {
                 if let Some(action) = self.hotkey_capture {
                     if let Some(binding) = hotkey_from_vk(ctrl, alt, shift, vk) {
+                        self.hotkey_capture = None;
+                        self.set_hotkey(action, binding);
+                    }
+                }
+            }
+            SettingsCommand::HotkeyTapGesture { binding } => {
+                if let Some(action) = self.hotkey_capture {
+                    if action == "find_mouse" {
                         self.hotkey_capture = None;
                         self.set_hotkey(action, binding);
                     }

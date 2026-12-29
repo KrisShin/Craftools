@@ -352,6 +352,7 @@ fn mock_hotkeys() -> Vec<HotkeyRowView> {
         ("drop", "开启/关闭 LocalSend", ""),
         ("rebuild", "重建搜索索引", ""),
         ("update", "检查更新", ""),
+        ("find_mouse", "找鼠标", "Ctrl×3"),
     ]
     .into_iter()
     .map(|(action, label, binding)| HotkeyRowView {
@@ -359,6 +360,7 @@ fn mock_hotkeys() -> Vec<HotkeyRowView> {
         label: label.to_string(),
         binding: binding.to_string(),
         recording: false,
+        can_clear: action != "find_mouse",
     })
     .collect()
 }

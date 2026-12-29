@@ -960,6 +960,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = wp.0 as u32;
+                // 修饰键单独按住时的系统自动重复事件丢弃：否则录制「连按 3 次修饰键」手势时
+                // 一次长按会被误判为连续多次按键；普通字符/导航键的自动重复保持原样。
+                let is_repeat = (lp.0 as u32 & (1 << 30)) != 0;
+                if is_repeat
+                    && matches!(
+                        vk,
+                        0x10 | 0x11 | 0x12 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5
+                    )
+                {
+                    return LRESULT(0);
+                }
                 // 按住 Alt 的任何按键（如 Alt+F1 录制快捷键）由系统投递 WM_SYSKEYDOWN 而非
                 // WM_KEYDOWN；除 Alt+F4 保留关闭窗口语义外，与普通按键一样作为 KeyDown 消费。
                 if msg == WM_SYSKEYDOWN && vk == VK_F4.0 as u32 && current_modifiers().alt {

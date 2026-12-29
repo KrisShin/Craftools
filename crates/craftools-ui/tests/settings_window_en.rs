@@ -164,18 +164,22 @@ fn base_model(tab: SettingsTab) -> SettingsModel {
                 selected: true,
             },
         ],
+        find_mouse_enabled: true,
+        find_mouse_ignore_fullscreen: true,
         hotkeys: vec![
             HotkeyRowView {
                 action: "toggle_search".to_string(),
                 label: "显示/隐藏启动器".to_string(),
                 binding: "Alt+Space".to_string(),
                 recording: false,
+                can_clear: true,
             },
             HotkeyRowView {
                 action: "screenshot".to_string(),
                 label: "区域截图".to_string(),
                 binding: "Ctrl+Shift+A".to_string(),
                 recording: false,
+                can_clear: true,
             },
         ],
         drop: Default::default(),

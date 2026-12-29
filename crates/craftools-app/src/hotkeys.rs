@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use craftools_core::hotkeys::{HotkeyConfig, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+use craftools_core::hotkeys::{
+    parse_tap_gesture, HotkeyConfig, TapTracker, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+};
 use craftools_core::i18n::translate;
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
@@ -46,15 +48,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, EnumThreadWindows, GetClassNameW, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HMENU, LoadIconW,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HMENU, KBDLLHOOKSTRUCT, LoadIconW,
     NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetMenuInfo, SetWindowLongPtrW, SetWindowsHookExW, SystemParametersInfoW, TrackPopupMenu,
     TranslateMessage, UnhookWindowsHookEx, IDI_APPLICATION, MENU_ITEM_FLAGS, MENUINFO, MF_CHECKED,
     MF_OWNERDRAW, MF_POPUP, MIM_APPLYTOSUBMENUS, MIM_BACKGROUND, MSG, SPI_GETNONCLIENTMETRICS,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TRACK_POPUP_MENU_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WNDCLASSW, WNDPROC, GWLP_WNDPROC, HCBT_CREATEWND, HHOOK, WH_CBT, WM_ENTERMENULOOP,
-    WM_INITMENUPOPUP, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SIZE,
-    WM_WINDOWPOSCHANGED,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TRACK_POPUP_MENU_FLAGS, WH_KEYBOARD_LL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WNDCLASSW, WNDPROC, GWLP_WNDPROC, HCBT_CREATEWND, HHOOK, WH_CBT,
+    WM_ENTERMENULOOP, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_NCPAINT, WM_PAINT,
+    WM_PRINT, WM_PRINTCLIENT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
 };
 
 #[link(name = "user32")]
@@ -291,6 +293,8 @@ pub enum AppEvent {
     ToggleTheme,
     RebuildIndex,
     CheckUpdate,
+    /// 「找鼠标」：连按修饰键手势或自定义快捷键触发。
+    FindMouse,
     Quit,
     TrayLeftClick,
     HotkeysRegistered { failed: Vec<String> },
@@ -338,6 +342,8 @@ thread_local! {
     static EMITTER: RefCell<Option<Emitter>> = const { RefCell::new(None) };
     static AWAKE_STATE: RefCell<Option<Arc<Mutex<TrayAwakeState>>>> = const { RefCell::new(None) };
     static HOTKEY_CFG: RefCell<Option<Arc<Mutex<HotkeyConfig>>>> = const { RefCell::new(None) };
+    /// 找鼠标连按手势追踪器；仅在启用手势绑定时存在（低级键盘钩子回调在本线程执行）。
+    static FIND_MOUSE_TAP: RefCell<Option<TapTracker>> = const { RefCell::new(None) };
     static BALLOON_REVEAL: RefCell<Option<Arc<Mutex<Option<PathBuf>>>>> = const { RefCell::new(None) };
     /// 托盘右键菜单使用自绘项以收紧行高与左右留白；菜单项把地址交给 Win32 菜单，
     /// Vec 增长时 Box 让每个元素地址保持稳定（因此不能直接存成 Vec<TrayMenuDrawItem>）。
@@ -677,13 +683,16 @@ fn emit(ev: AppEvent) {
 pub struct TrayControl {
     hwnd: Arc<Mutex<Option<isize>>>,
     hotkeys: Arc<Mutex<HotkeyConfig>>,
+    /// 找鼠标功能开关（关闭后不注册其快捷键也不安装连按手势钩子）。
+    find_mouse_enabled: Arc<AtomicBool>,
     /// 当前显示的气泡通知对应的待定位文件；用户点击气泡时由托盘线程取走。
     balloon_reveal: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl TrayControl {
-    pub fn reload_hotkeys(&self, cfg: HotkeyConfig) {
+    pub fn reload_hotkeys(&self, cfg: HotkeyConfig, find_mouse_enabled: bool) {
         *self.hotkeys.lock().unwrap_or_else(|p| p.into_inner()) = cfg;
+        self.find_mouse_enabled.store(find_mouse_enabled, Ordering::SeqCst);
         if let Some(h) = *self.hwnd.lock().unwrap_or_else(|p| p.into_inner()) {
             unsafe {
                 let _ = PostMessageW(HWND(h as _), WM_TRAY_RELOAD_HOTKEYS, WPARAM(0), LPARAM(0));
@@ -809,14 +818,17 @@ pub fn spawn_hotkey_tray(
     emitter: Emitter,
     config: HotkeyConfig,
     awake_state: Arc<Mutex<TrayAwakeState>>,
+    find_mouse_enabled: bool,
 ) -> TrayHandle {
     let hwnd_slot: Arc<Mutex<Option<isize>>> = Arc::new(Mutex::new(None));
     let hotkeys = Arc::new(Mutex::new(config));
+    let find_mouse_flag = Arc::new(AtomicBool::new(find_mouse_enabled));
     let balloon_reveal: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
     let control = TrayControl {
         hwnd: Arc::clone(&hwnd_slot),
         hotkeys: Arc::clone(&hotkeys),
+        find_mouse_enabled: Arc::clone(&find_mouse_flag),
         balloon_reveal: Arc::clone(&balloon_reveal),
     };
     let stop_flag = Arc::clone(&stop);
@@ -830,6 +842,7 @@ pub fn spawn_hotkey_tray(
                     hotkeys,
                     awake_state,
                     balloon_reveal,
+                    find_mouse_flag,
                     stop_flag,
                 )
             }));
@@ -864,6 +877,7 @@ pub fn hotkey_action_label(action: &str) -> &'static str {
         "drop" => "开启/关闭 LocalSend",
         "rebuild" => "重建搜索索引",
         "update" => "检查更新",
+        "find_mouse" => "找鼠标",
         _ => "自定义快捷键",
     }
 }
@@ -879,15 +893,81 @@ fn hotkey_event(action: &str) -> Option<AppEvent> {
         "drop" => Some(AppEvent::ToggleDrop),
         "rebuild" => Some(AppEvent::RebuildIndex),
         "update" => Some(AppEvent::CheckUpdate),
+        "find_mouse" => Some(AppEvent::FindMouse),
         _ => None,
     }
 }
 
-fn register_hotkeys(cfg: &HotkeyConfig) -> Vec<String> {
+/// 低级键盘钩子：只跟踪找鼠标连按手势并投递给主循环，所有按键原样放行（不拦截输入）。
+unsafe extern "system" fn find_mouse_keyboard_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let msg = wparam.0 as u32;
+        let triggered = FIND_MOUSE_TAP.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let Some(tracker) = guard.as_mut() else {
+                return false;
+            };
+            match msg {
+                WM_KEYDOWN | WM_SYSKEYDOWN => tracker.on_key_down(info.vkCode),
+                WM_KEYUP | WM_SYSKEYUP => {
+                    tracker.on_key_up(info.vkCode);
+                    false
+                }
+                _ => false,
+            }
+        });
+        if triggered {
+            emit(AppEvent::FindMouse);
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// 按当前配置同步找鼠标连按手势钩子：仅在功能启用且绑定为连按手势时安装。
+fn sync_find_mouse_hook(current: &mut Option<HHOOK>, cfg: &HotkeyConfig, enabled: bool) {
+    if let Some(hook) = current.take() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+    let gesture = if enabled {
+        parse_tap_gesture(cfg.binding("find_mouse"))
+    } else {
+        None
+    };
+    FIND_MOUSE_TAP.with(|cell| *cell.borrow_mut() = gesture.map(TapTracker::new));
+    let Some(_) = gesture else {
+        return;
+    };
+    unsafe {
+        let hinstance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(find_mouse_keyboard_hook), hinstance, 0) {
+            Ok(hook) => *current = Some(hook),
+            Err(e) => {
+                craftools_core::log_warn!("安装找鼠标键盘钩子失败: {e}");
+                FIND_MOUSE_TAP.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+    }
+}
+
+fn register_hotkeys(cfg: &HotkeyConfig, find_mouse_enabled: bool) -> Vec<String> {
     let mut failed = Vec::new();
     for (idx, action) in craftools_core::hotkeys::HOTKEY_ACTIONS.iter().enumerate() {
+        if *action == "find_mouse" && !find_mouse_enabled {
+            continue;
+        }
         let label = cfg.binding(action);
         if label.trim().is_empty() {
+            continue;
+        }
+        // 连按手势由低级键盘钩子识别，不走 RegisterHotKey。
+        if parse_tap_gesture(label).is_some() {
             continue;
         }
         let Some((mods, vk)) = craftools_core::hotkeys::parse(label) else {
@@ -934,12 +1014,14 @@ fn run_tray_thread(
     hotkeys: Arc<Mutex<HotkeyConfig>>,
     awake_state: Arc<Mutex<TrayAwakeState>>,
     balloon_reveal: Arc<Mutex<Option<PathBuf>>>,
+    find_mouse_enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     EMITTER.with(|cell| *cell.borrow_mut() = Some(emitter.clone()));
     AWAKE_STATE.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&awake_state)));
     HOTKEY_CFG.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&hotkeys)));
     BALLOON_REVEAL.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&balloon_reveal)));
+    let mut find_mouse_hook: Option<HHOOK> = None;
 
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
@@ -989,7 +1071,9 @@ fn run_tray_thread(
         craftools_core::log_info!("托盘消息窗口已创建: hwnd=0x{:x}", hwnd.0 as usize);
 
         let cfg = hotkeys.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let failed = register_hotkeys(&cfg);
+        let find_mouse_on = find_mouse_enabled.load(Ordering::SeqCst);
+        let failed = register_hotkeys(&cfg, find_mouse_on);
+        sync_find_mouse_hook(&mut find_mouse_hook, &cfg, find_mouse_on);
         emitter.send(AppEvent::HotkeysRegistered { failed });
 
         let hicon = crate::winutil::app_icon().unwrap_or_else(|| {
@@ -1046,7 +1130,9 @@ fn run_tray_thread(
                 WM_TRAY_RELOAD_HOTKEYS => {
                     unregister_hotkeys();
                     let cfg = hotkeys.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                    let failed = register_hotkeys(&cfg);
+                    let find_mouse_on = find_mouse_enabled.load(Ordering::SeqCst);
+                    let failed = register_hotkeys(&cfg, find_mouse_on);
+                    sync_find_mouse_hook(&mut find_mouse_hook, &cfg, find_mouse_on);
                     emit(AppEvent::HotkeysRegistered { failed });
                     continue;
                 }
@@ -1062,6 +1148,10 @@ fn run_tray_thread(
 
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         unregister_hotkeys();
+        if let Some(hook) = find_mouse_hook.take() {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        FIND_MOUSE_TAP.with(|cell| *cell.borrow_mut() = None);
         let _ = DestroyWindow(hwnd);
         *hwnd_slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
         EMITTER.with(|cell| *cell.borrow_mut() = None);

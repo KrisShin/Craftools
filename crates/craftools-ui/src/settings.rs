@@ -531,6 +531,8 @@ pub struct HotkeyRowView {
     pub label: String,
     pub binding: String,
     pub recording: bool,
+    /// 是否允许清除绑定（找鼠标只能通过功能开关关闭，不允许清除快捷键）。
+    pub can_clear: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -592,6 +594,10 @@ pub struct SettingsModel {
     pub tray_click_actions: Vec<TrayChoiceView>,
     pub tray_menu_options: Vec<TrayMenuOptionView>,
     pub hotkeys: Vec<HotkeyRowView>,
+    /// 是否启用「找鼠标」功能。
+    pub find_mouse_enabled: bool,
+    /// 前台全屏应用下是否不触发找鼠标。
+    pub find_mouse_ignore_fullscreen: bool,
     // LocalSend
     pub drop: DropView,
     // 关于与更新
@@ -638,6 +644,8 @@ impl Default for SettingsModel {
             tray_click_actions: Vec::new(),
             tray_menu_options: Vec::new(),
             hotkeys: Vec::new(),
+            find_mouse_enabled: true,
+            find_mouse_ignore_fullscreen: true,
             drop: DropView::default(),
             data_dir: String::new(),
             log_file: String::new(),
@@ -654,6 +662,8 @@ pub enum SettingsCommand {
     SetStartWithWindows(bool),
     SetKeepLastResults(bool),
     SetNotificationsEnabled(bool),
+    SetFindMouseEnabled(bool),
+    SetFindMouseIgnoreFullscreen(bool),
     SetBackgroundOpacity(u8),
     SetBackgroundBlur(u8),
     AddBookmark { name: String, url: String },
@@ -738,6 +748,8 @@ pub enum SettingsCommand {
     HotkeyCancelRecord,
     HotkeyClear(String),
     HotkeyResetDefault(String),
+    /// 录制时识别到连按修饰键手势（如 `Ctrl*3`）。
+    HotkeyTapGesture { binding: String },
     HotkeyCapture { vk: u32, ctrl: bool, shift: bool, alt: bool },
     CheckUpdate,
     DownloadUpdate,
@@ -878,6 +890,10 @@ pub struct SettingsState {
     last_model_bg_opacity: u8,
     local_bg_blur: u8,
     last_model_bg_blur: u8,
+    /// 找鼠标快捷键录制中的连按修饰键计数（最近按下的修饰键、次数与时间）。
+    tap_modifier_vk: u32,
+    tap_count: u8,
+    tap_last_at: Option<std::time::Instant>,
     timeline_drag: Option<TimelineDrag>,
     /// 每页上一次绘制的实际内容底部（用于滚动区域高度与滚动条）。
     content_heights: HashMap<SettingsTab, f32>,
@@ -959,6 +975,9 @@ impl SettingsState {
             last_model_bg_opacity: 50,
             local_bg_blur: 60,
             last_model_bg_blur: 60,
+            tap_modifier_vk: 0,
+            tap_count: 0,
+            tap_last_at: None,
             timeline_drag: None,
             content_heights: HashMap::new(),
             commands: Vec::new(),
@@ -993,14 +1012,26 @@ impl SettingsState {
     }
 
     /// 处理快捷键录制期间的键盘事件；返回 true 表示按键已被录制逻辑消费。
-    fn capture_hotkey_event(&mut self, vk: u32, modifiers: crate::input::Modifiers) -> bool {
+    /// `recording_action` 为当前正在录制的动作 id：仅「找鼠标」接受连按修饰键手势。
+    fn capture_hotkey_event(
+        &mut self,
+        vk: u32,
+        modifiers: crate::input::Modifiers,
+        recording_action: Option<&str>,
+    ) -> bool {
         if vk == VK_ESCAPE {
             self.push(SettingsCommand::HotkeyCancelRecord);
             return true;
         }
-        if matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU) {
+        if matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU | 0xA0..=0xA5) {
+            if recording_action == Some("find_mouse") {
+                if let Some(binding) = self.record_modifier_tap(vk) {
+                    self.push(SettingsCommand::HotkeyTapGesture { binding });
+                }
+            }
             return true;
         }
+        self.reset_tap_recording();
         self.push(SettingsCommand::HotkeyCapture {
             vk,
             ctrl: modifiers.ctrl,
@@ -1008,6 +1039,42 @@ impl SettingsState {
             alt: modifiers.alt,
         });
         true
+    }
+
+    fn reset_tap_recording(&mut self) {
+        self.tap_modifier_vk = 0;
+        self.tap_count = 0;
+        self.tap_last_at = None;
+    }
+
+    /// 记录一次修饰键按下；在间隔阈值内连按同一修饰键 3 次后返回 `Ctrl*3` 等绑定。
+    fn record_modifier_tap(&mut self, vk: u32) -> Option<String> {
+        let now = std::time::Instant::now();
+        let gap = std::time::Duration::from_millis(
+            craftools_core::hotkeys::TAP_GESTURE_MAX_GAP_MS,
+        );
+        let within_gap = self
+            .tap_last_at
+            .map(|last| now.saturating_duration_since(last) <= gap)
+            .unwrap_or(false);
+        if self.tap_modifier_vk == vk && within_gap {
+            self.tap_count = self.tap_count.saturating_add(1);
+        } else {
+            self.tap_modifier_vk = vk;
+            self.tap_count = 1;
+        }
+        self.tap_last_at = Some(now);
+        if self.tap_count < craftools_core::hotkeys::TAP_GESTURE_COUNT {
+            return None;
+        }
+        self.reset_tap_recording();
+        let label = match vk {
+            VK_CONTROL | 0xA2 | 0xA3 => "Ctrl",
+            VK_SHIFT | 0xA0 | 0xA1 => "Shift",
+            VK_MENU | 0xA4 | 0xA5 => "Alt",
+            _ => return None,
+        };
+        Some(format!("{label}*{}", craftools_core::hotkeys::TAP_GESTURE_COUNT))
     }
 }
 
@@ -1456,12 +1523,17 @@ pub fn draw_settings_window(
         ui.end_frame();
         return;
     }
-    // 快捷键录制期间捕获按键（Esc 取消，纯修饰键忽略）。
+    // 快捷键录制期间捕获按键（Esc 取消，纯修饰键忽略；找鼠标支持连按修饰键 3 次）。
     let recording = model.hotkeys.iter().any(|h| h.recording);
-    if recording {
+    let recording_action = model
+        .hotkeys
+        .iter()
+        .find(|h| h.recording)
+        .map(|h| h.action.clone());
+    if let Some(recording_action) = recording_action {
         for ev in &input.events {
             if let InputEvent::KeyDown { vk, modifiers } = ev {
-                if state.capture_hotkey_event(*vk, *modifiers) {
+                if state.capture_hotkey_event(*vk, *modifiers, Some(recording_action.as_str())) {
                     break;
                 }
             }
@@ -4641,7 +4713,43 @@ fn tab_shortcuts(
     let iw = w - CARD_PAD * 2.0;
     let d_tray = "选择单击任务栏托盘图标时执行的动作，立即生效并保存";
     let d_menu = "搜索、截图、保持唤醒、设置、退出固定显示；勾选其他功能加入右键菜单，立即生效并保存";
-    let d_keys = "点击「录制」按下新组合键，Esc 取消；清除后不注册";
+    let d_keys = "点击「录制」按下新组合键，Esc 取消；清除后不注册。「找鼠标」默认连按 3 次 Ctrl，可改绑但不可清除，可在上方关闭功能";
+    // 「找鼠标」卡片：功能开关与全屏触发策略。
+    let fm_desc = "触发后当前屏幕压暗，在鼠标位置显示聚光灯圆环并自动淡出。默认连按 3 次 Ctrl 触发，可在下方快捷键列表改绑（不能清除）。全屏应用下默认不触发。";
+    let fm_desc_h = wrapped_height(ui, fm_desc, iw, 11.0, NORMAL);
+    let fm_h = CARD_PAD + 28.0 + 8.0 + 30.0 + 4.0 + 30.0 + 4.0 + fm_desc_h + CARD_PAD;
+    card(ui, p, x, y, w, fm_h);
+    let mut fy = y + CARD_PAD;
+    card_header(ui, p, IconSlot::SettingsNavShortcuts, "找鼠标", ix, fy);
+    fy += 28.0 + 8.0;
+    let mut fm_enabled = model.find_mouse_enabled;
+    if checkbox_row(
+        ui,
+        action_id("find_mouse_enabled"),
+        ix,
+        fy + 2.0,
+        iw,
+        &mut fm_enabled,
+        "启用找鼠标",
+    ) {
+        state.push(SettingsCommand::SetFindMouseEnabled(fm_enabled));
+    }
+    fy += 30.0 + 4.0;
+    let mut fm_ignore_fullscreen = model.find_mouse_ignore_fullscreen;
+    if checkbox_row(
+        ui,
+        action_id("find_mouse_ignore_fullscreen"),
+        ix,
+        fy + 2.0,
+        iw,
+        &mut fm_ignore_fullscreen,
+        "全屏应用下不触发",
+    ) {
+        state.push(SettingsCommand::SetFindMouseIgnoreFullscreen(fm_ignore_fullscreen));
+    }
+    fy += 30.0 + 4.0;
+    ui.text_wrapped(fm_desc, Rect::new(ix, fy, iw, fm_desc_h), 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+    let y = y + fm_h + GAP;
     let h1 = 20.0 + 4.0 + wrapped_height(ui, d_tray, iw, 11.5, NORMAL);
     let h2 = 20.0 + 4.0 + wrapped_height(ui, d_menu, iw, 11.5, NORMAL);
     let h3 = 20.0 + 4.0 + wrapped_height(ui, d_keys, iw, 11.5, NORMAL);
@@ -4728,7 +4836,11 @@ fn tab_shortcuts(
         };
         ui.glass(chip, 7.0, &spec);
         let key_text = if row.recording {
-            "请按下快捷键…".to_string()
+            if row.action == "find_mouse" {
+                "请按快捷键或连按 Ctrl 3 次…".to_string()
+            } else {
+                "请按下快捷键…".to_string()
+            }
         } else if row.binding.is_empty() {
             "未设置".to_string()
         } else {
@@ -4757,7 +4869,7 @@ fn tab_shortcuts(
                 state.push(SettingsCommand::HotkeyStartRecord(row.action.clone()));
             }
             bx -= 4.0;
-            if !row.binding.is_empty() {
+            if row.can_clear && !row.binding.is_empty() {
                 let cw = small_btn_w(ui, "清除");
                 bx -= cw;
                 if small_btn(ui, item_id("hk_clear", i), bx, btn_y, "清除", ButtonStyle::Ghost) {
@@ -5240,15 +5352,44 @@ mod tests {
     fn hotkey_capture_ignores_modifier_only_keys_and_esc_cancels() {
         let mut state = SettingsState::new();
         let mods = crate::input::Modifiers { ctrl: true, shift: false, alt: false };
-        assert!(state.capture_hotkey_event(VK_CONTROL, mods));
+        assert!(state.capture_hotkey_event(VK_CONTROL, mods, Some("screenshot")));
         assert!(state.take_commands().is_empty());
-        assert!(state.capture_hotkey_event(0x70, mods));
+        assert!(state.capture_hotkey_event(0x70, mods, Some("screenshot")));
         assert_eq!(
             state.take_commands(),
             vec![SettingsCommand::HotkeyCapture { vk: 0x70, ctrl: true, shift: false, alt: false }]
         );
-        assert!(state.capture_hotkey_event(VK_ESCAPE, crate::input::Modifiers::default()));
+        assert!(state.capture_hotkey_event(
+            VK_ESCAPE,
+            crate::input::Modifiers::default(),
+            Some("screenshot"),
+        ));
         assert_eq!(state.take_commands(), vec![SettingsCommand::HotkeyCancelRecord]);
+    }
+
+    #[test]
+    fn recording_find_mouse_accepts_triple_ctrl_tap_as_binding() {
+        let mut state = SettingsState::new();
+        let mods = crate::input::Modifiers { ctrl: true, shift: false, alt: false };
+        assert!(state.capture_hotkey_event(VK_CONTROL, mods, Some("find_mouse")));
+        assert!(state.take_commands().is_empty());
+        assert!(state.capture_hotkey_event(VK_CONTROL, mods, Some("find_mouse")));
+        assert!(state.take_commands().is_empty());
+        assert!(state.capture_hotkey_event(VK_CONTROL, mods, Some("find_mouse")));
+        assert_eq!(
+            state.take_commands(),
+            vec![SettingsCommand::HotkeyTapGesture { binding: "Ctrl*3".to_string() }]
+        );
+        // 普通组合键仍按常规方式录制；非找鼠标动作不接收连按手势。
+        assert!(state.capture_hotkey_event(0x77, mods, Some("find_mouse")));
+        assert_eq!(
+            state.take_commands(),
+            vec![SettingsCommand::HotkeyCapture { vk: 0x77, ctrl: true, shift: false, alt: false }]
+        );
+        state.capture_hotkey_event(VK_CONTROL, mods, Some("screenshot"));
+        state.capture_hotkey_event(VK_CONTROL, mods, Some("screenshot"));
+        state.capture_hotkey_event(VK_CONTROL, mods, Some("screenshot"));
+        assert!(state.take_commands().is_empty(), "仅找鼠标支持连按手势绑定");
     }
 
     #[test]

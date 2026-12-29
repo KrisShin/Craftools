@@ -1,11 +1,134 @@
 //! 全局热键配置与字符串解析（与 Win32 MOD_* / VK_* 对应，避免 craftools-core 依赖 UI 框架）。
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
+
+/// 「找鼠标」默认绑定：连按 3 次 Ctrl。该动作支持组合键或连按修饰键手势，且不能清除。
+pub const FIND_MOUSE_DEFAULT_BINDING: &str = "Ctrl*3";
+pub const TAP_GESTURE_COUNT: u8 = 3;
+/// 相邻两次按键的最大间隔；超过则按新的一次连按重新计数。
+pub const TAP_GESTURE_MAX_GAP_MS: u64 = 450;
+
+/// 连按手势的修饰键类型（手势只支持修饰键，避免连按字母在打字时误触发）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapModifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Win,
+}
+
+impl TapModifier {
+    pub fn label(self) -> &'static str {
+        match self {
+            TapModifier::Ctrl => "Ctrl",
+            TapModifier::Alt => "Alt",
+            TapModifier::Shift => "Shift",
+            TapModifier::Win => "Win",
+        }
+    }
+
+    /// 低级键盘钩子收到的虚拟键码（左右键与其泛化码）是否属于该修饰键。
+    pub fn matches_vk(self, vk: u32) -> bool {
+        match self {
+            TapModifier::Ctrl => matches!(vk, 0x11 | 0xA2 | 0xA3),
+            TapModifier::Alt => matches!(vk, 0x12 | 0xA4 | 0xA5),
+            TapModifier::Shift => matches!(vk, 0x10 | 0xA0 | 0xA1),
+            TapModifier::Win => matches!(vk, 0x5B | 0x5C),
+        }
+    }
+}
+
+/// 解析连按手势绑定（如 `Ctrl*3`，大小写不敏感）；仅支持连按 3 次修饰键。
+pub fn parse_tap_gesture(s: &str) -> Option<TapModifier> {
+    let s = s.trim();
+    let (key, times) = s.split_once('*').or_else(|| s.split_once('×'))?;
+    if times.trim() != TAP_GESTURE_COUNT.to_string() {
+        return None;
+    }
+    match key.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Some(TapModifier::Ctrl),
+        "alt" => Some(TapModifier::Alt),
+        "shift" => Some(TapModifier::Shift),
+        "win" | "meta" | "super" => Some(TapModifier::Win),
+        _ => None,
+    }
+}
+
+pub fn format_tap_gesture(m: TapModifier) -> String {
+    format!("{}*{}", m.label(), TAP_GESTURE_COUNT)
+}
+
+/// 展示用绑定文案：连按手势显示为 `Ctrl×3`，其余原样返回。
+pub fn display_binding(binding: &str) -> String {
+    match parse_tap_gesture(binding) {
+        Some(m) => format!("{}×{}", m.label(), TAP_GESTURE_COUNT),
+        None => binding.to_string(),
+    }
+}
+
+/// 连按修饰键状态机：同一次按下（含自动重复）只计一次；间隔超过阈值或中间按下其他键即重新计数。
+#[derive(Clone, Debug)]
+pub struct TapTracker {
+    target: TapModifier,
+    count: u8,
+    last_press: Option<Instant>,
+    key_down: bool,
+}
+
+impl TapTracker {
+    pub fn new(target: TapModifier) -> Self {
+        Self {
+            target,
+            count: 0,
+            last_press: None,
+            key_down: false,
+        }
+    }
+
+    /// 返回 true 表示本次按下完成了连按 3 次。
+    pub fn on_key_down_at(&mut self, vk: u32, now: Instant) -> bool {
+        if self.target.matches_vk(vk) {
+            if self.key_down {
+                return false;
+            }
+            self.key_down = true;
+            let within_gap = self
+                .last_press
+                .map(|t| {
+                    now.saturating_duration_since(t) <= Duration::from_millis(TAP_GESTURE_MAX_GAP_MS)
+                })
+                .unwrap_or(false);
+            self.count = if within_gap { self.count.saturating_add(1) } else { 1 };
+            self.last_press = Some(now);
+            if self.count >= TAP_GESTURE_COUNT {
+                self.count = 0;
+                self.last_press = None;
+                return true;
+            }
+        } else {
+            self.count = 0;
+            self.last_press = None;
+        }
+        false
+    }
+
+    pub fn on_key_down(&mut self, vk: u32) -> bool {
+        self.on_key_down_at(vk, Instant::now())
+    }
+
+    pub fn on_key_up(&mut self, vk: u32) {
+        if self.target.matches_vk(vk) {
+            self.key_down = false;
+        }
+    }
+}
 
 /// 可自定义全局热键集合。字符串格式如 `Alt+Space`、`Ctrl+Shift+F1`、`F3`；
 /// 空字符串表示未绑定（不注册到系统，不占用组合键）。
@@ -33,6 +156,9 @@ pub struct HotkeyConfig {
     pub rebuild: String,
     #[serde(default)]
     pub update: String,
+    /// 找鼠标：支持组合键或连按修饰键手势（默认 `Ctrl*3`）；不能清除，只能关闭功能。
+    #[serde(default = "default_find_mouse")]
+    pub find_mouse: String,
 }
 
 fn default_search() -> String {
@@ -47,10 +173,13 @@ fn default_pin() -> String {
 fn default_record() -> String {
     "F9".to_string()
 }
+fn default_find_mouse() -> String {
+    FIND_MOUSE_DEFAULT_BINDING.to_string()
+}
 
 /// 全部可自定义动作的 id 列表（用于 UI 与托盘线程注册顺序保持一致）。
 /// 深色/浅色主题切换与退出 Craftools 已移出可自定义快捷键范围。
-pub const HOTKEY_ACTIONS: [&str; 9] = [
+pub const HOTKEY_ACTIONS: [&str; 10] = [
     "search",
     "screenshot",
     "pin",
@@ -60,6 +189,7 @@ pub const HOTKEY_ACTIONS: [&str; 9] = [
     "drop",
     "rebuild",
     "update",
+    "find_mouse",
 ];
 
 impl Default for HotkeyConfig {
@@ -74,6 +204,7 @@ impl Default for HotkeyConfig {
             drop: String::new(),
             rebuild: String::new(),
             update: String::new(),
+            find_mouse: default_find_mouse(),
         }
     }
 }
@@ -100,11 +231,19 @@ impl HotkeyConfig {
             "drop" => &self.drop,
             "rebuild" => &self.rebuild,
             "update" => &self.update,
+            "find_mouse" => {
+                // 找鼠标不允许取消绑定：配置被手工清空时回退到默认连按 Ctrl 3 次。
+                if self.find_mouse.trim().is_empty() {
+                    FIND_MOUSE_DEFAULT_BINDING
+                } else {
+                    &self.find_mouse
+                }
+            }
             _ => "",
         }
     }
 
-    /// 写入指定动作的热键绑定；未知动作返回 false。
+    /// 写入指定动作的热键绑定；未知动作返回 false。`find_mouse` 不能清空。
     pub fn set_binding(&mut self, action: &str, binding: String) -> bool {
         match action {
             "search" => self.search = binding,
@@ -116,9 +255,20 @@ impl HotkeyConfig {
             "drop" => self.drop = binding,
             "rebuild" => self.rebuild = binding,
             "update" => self.update = binding,
+            "find_mouse" => {
+                if binding.trim().is_empty() {
+                    return false;
+                }
+                self.find_mouse = binding;
+            }
             _ => return false,
         }
         true
+    }
+
+    /// 是否允许清除绑定；`find_mouse` 只能通过功能开关关闭，不允许取消快捷键。
+    pub fn can_clear(action: &str) -> bool {
+        action != "find_mouse"
     }
 
     /// 指定动作的出厂默认绑定。
@@ -137,8 +287,11 @@ impl HotkeyConfig {
             .collect()
     }
 
-    /// 规范化为可显示/可比较的标准写法，非法返回 `None`。
+    /// 规范化为可显示/可比较的标准写法（支持普通组合键与 `Ctrl*3` 连按手势），非法返回 `None`。
     pub fn normalize(s: &str) -> Option<String> {
+        if let Some(m) = parse_tap_gesture(s) {
+            return Some(format_tap_gesture(m));
+        }
         let (mods, vk) = parse(s)?;
         format_binding(mods, vk)
     }
@@ -322,7 +475,10 @@ mod tests {
         }
         for id in HOTKEY_ACTIONS {
             let b = cfg.binding(id);
-            assert!(b.is_empty() || parse(b).is_some(), "invalid binding for {id}: {b}");
+            assert!(
+                b.is_empty() || parse(b).is_some() || parse_tap_gesture(b).is_some(),
+                "invalid binding for {id}: {b}"
+            );
         }
     }
 
@@ -350,7 +506,9 @@ mod tests {
         assert_eq!(cfg.awake, "");
         assert_eq!(cfg.drop, "");
         assert_eq!(cfg.update, "");
-        assert_eq!(cfg.active_bindings().len(), 4);
+        // 旧配置没有 find_mouse 字段时采用默认连按 Ctrl 3 次。
+        assert_eq!(cfg.find_mouse, "Ctrl*3");
+        assert_eq!(cfg.active_bindings().len(), 5);
     }
 
     #[test]
@@ -361,7 +519,68 @@ mod tests {
         assert!(!HOTKEY_ACTIONS.contains(&"theme"));
         assert!(!HOTKEY_ACTIONS.contains(&"quit"));
         let active = cfg.active_bindings();
-        assert_eq!(active.len(), 4);
+        assert_eq!(active.len(), 5);
         assert!(active.iter().all(|(id, _)| *id != "theme" && *id != "quit"));
+    }
+
+    #[test]
+    fn tap_gesture_bindings_normalize_and_display_readably() {
+        assert_eq!(parse_tap_gesture("Ctrl*3"), Some(TapModifier::Ctrl));
+        assert_eq!(parse_tap_gesture("alt * 3"), Some(TapModifier::Alt));
+        assert_eq!(parse_tap_gesture("Shift×3"), Some(TapModifier::Shift));
+        assert_eq!(parse_tap_gesture("Ctrl*2"), None);
+        assert_eq!(parse_tap_gesture("A*3"), None);
+        assert_eq!(HotkeyConfig::normalize("ctrl*3").as_deref(), Some("Ctrl*3"));
+        assert_eq!(display_binding("Ctrl*3"), "Ctrl×3");
+        assert_eq!(display_binding("Alt+Space"), "Alt+Space");
+    }
+
+    #[test]
+    fn find_mouse_binding_cannot_be_cleared_and_falls_back_to_triple_ctrl() {
+        let mut cfg = HotkeyConfig::default();
+        assert_eq!(cfg.binding("find_mouse"), "Ctrl*3");
+        assert!(!HotkeyConfig::can_clear("find_mouse"));
+        assert!(!cfg.set_binding("find_mouse", String::new()));
+        assert_eq!(cfg.binding("find_mouse"), "Ctrl*3");
+        assert!(cfg.set_binding("find_mouse", "Alt+F8".into()));
+        assert_eq!(cfg.binding("find_mouse"), "Alt+F8");
+        // 手工编辑配置把字段清空时仍回退到默认绑定。
+        cfg.find_mouse = "  ".into();
+        assert_eq!(cfg.binding("find_mouse"), "Ctrl*3");
+    }
+
+    #[test]
+    fn tap_tracker_requires_three_quick_presses_without_other_keys() {
+        let t0 = Instant::now();
+        let mut tracker = TapTracker::new(TapModifier::Ctrl);
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        // 按下-抬起为一拍；同一拍内自动重复不计。
+        assert!(!tracker.on_key_down_at(0xA2, ms(0)));
+        assert!(!tracker.on_key_down_at(0xA2, ms(10)));
+        tracker.on_key_up(0xA2);
+        assert!(!tracker.on_key_down_at(0xA3, ms(120)));
+        tracker.on_key_up(0xA3);
+        assert!(tracker.on_key_down_at(0xA2, ms(240)));
+        tracker.on_key_up(0xA2);
+
+        // 间隔超过阈值重新计数。
+        assert!(!tracker.on_key_down_at(0xA2, ms(1000)));
+        tracker.on_key_up(0xA2);
+        assert!(!tracker.on_key_down_at(0xA2, ms(1100)));
+        tracker.on_key_up(0xA2);
+        assert!(tracker.on_key_down_at(0xA2, ms(1200)));
+
+        // 中间按下其他键会打断连按计数。
+        assert!(!tracker.on_key_down_at(0xA2, ms(2000)));
+        tracker.on_key_up(0xA2);
+        assert!(!tracker.on_key_down_at(0x43, ms(2050)));
+        assert!(!tracker.on_key_down_at(0xA2, ms(2100)));
+        tracker.on_key_up(0xA2);
+        assert!(!tracker.on_key_down_at(0xA2, ms(2200)));
+        tracker.on_key_up(0xA2);
+        assert!(
+            tracker.on_key_down_at(0xA2, ms(2300)),
+            "被打断后重新连按三次才触发"
+        );
     }
 }
