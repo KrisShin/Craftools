@@ -332,8 +332,8 @@ fn clicking_result_row_selects_and_double_click_activates() {
 fn clicking_pinned_note_pill_requests_unpin() {
     let mut h = Harness::new(base_model());
     h.idle();
-    // 置顶笔记条位于分类胶囊行下方；取第一个胶囊内的位置。
-    h.click(48.0, 158.0);
+    // 置顶笔记条位于分类胶囊行下方；取第一个胶囊内的位置（按当前顶栏/搜索框/面板间距）。
+    h.click(48.0, 174.0);
     assert_eq!(h.take_commands(), vec![LauncherCommand::UnpinNote(42)]);
 }
 

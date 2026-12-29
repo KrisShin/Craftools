@@ -386,6 +386,13 @@ impl<'a, 'b> Ui<'a, 'b> {
         }
     }
 
+    pub fn gradient_rounded_v(&self, rect: Rect, radius: f32, top: Color, bottom: Color) {
+        unsafe {
+            let rr = draw::rounded_rect(rect.x, rect.y, rect.right(), rect.bottom(), radius);
+            draw::fill_rr_gradient_v(self.canvas.rt, &rr, top, bottom);
+        }
+    }
+
     // ---------- 文本 ----------
 
     /// 取（并缓存）指定样式的 DirectWrite 文本格式。

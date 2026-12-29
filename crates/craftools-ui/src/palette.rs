@@ -67,10 +67,12 @@ pub struct Palette {
     pub text_secondary: Color,
     pub text_muted: Color,
     pub accent: Color,
-    /// 强调渐变末端色（品牌蓝 → 青紫）。
+    /// 强调渐变末端色（珊瑚橙 → 琥珀金）。
     pub accent2: Color,
     pub accent_soft: Color,
     pub accent_text: Color,
+    /// 柔和选中态（淡色玻璃底板）上的文字色：深色主题用浅色字，浅色主题用深墨色字。
+    pub selection_text: Color,
     pub success: Color,
     pub success_soft: Color,
     pub warning: Color,
@@ -107,43 +109,45 @@ pub struct Palette {
 
 impl Palette {
     pub fn dark() -> Self {
-        let accent = Color::from_rgb(92, 136, 255);
-        let accent2 = Color::from_rgb(74, 154, 255);
+        // Ember · 余烬玻璃：紫黑曜石底板 + 珊瑚橙 → 琥珀金渐变强调色。
+        let accent = Color::from_rgb(255, 112, 80);
+        let accent2 = Color::from_rgb(255, 186, 80);
         let glass = GlassSystem::dark(true).with_accent(accent, accent2, true);
         Self {
-            bg: Color::from_rgb(12, 17, 29),
-            surface: Color::from_rgb(20, 27, 44),
-            surface_alt: Color::from_rgb(27, 36, 57),
-            surface_hover: Color::from_rgb(36, 48, 74),
-            border: Color::from_rgb(40, 53, 78),
-            border_strong: Color::from_rgb(64, 84, 122),
-            text: Color::from_rgb(238, 244, 255),
-            text_secondary: Color::from_rgb(174, 189, 214),
-            text_muted: Color::from_rgb(122, 139, 168),
+            bg: Color::from_rgb(18, 16, 24),
+            surface: Color::from_rgb(28, 24, 36),
+            surface_alt: Color::from_rgb(40, 34, 50),
+            surface_hover: Color::from_rgb(54, 46, 64),
+            border: Color::from_rgb(68, 58, 80),
+            border_strong: Color::from_rgb(104, 88, 118),
+            text: Color::from_rgb(255, 247, 238),
+            text_secondary: Color::from_rgb(216, 202, 192),
+            text_muted: Color::from_rgb(156, 140, 142),
             accent,
             accent2,
-            accent_soft: Color::from_rgb(35, 54, 98),
-            accent_text: Color::WHITE,
-            success: Color::from_rgb(52, 199, 123),
-            success_soft: Color::from_rgb(27, 66, 51),
-            warning: Color::from_rgb(246, 179, 82),
-            warning_soft: Color::from_rgb(78, 57, 30),
-            danger: Color::from_rgb(244, 100, 105),
-            danger_soft: Color::from_rgb(79, 38, 44),
-            icon_folder: Color::from_rgb(250, 190, 88),
-            icon_image: Color::from_rgb(96, 200, 190),
-            icon_video: Color::from_rgb(192, 132, 252),
-            icon_code: Color::from_rgb(112, 168, 255),
-            icon_doc: Color::from_rgb(130, 180, 240),
-            icon_archive: Color::from_rgb(232, 152, 118),
-            icon_app: Color::from_rgb(122, 205, 140),
-            icon_file: Color::from_rgb(150, 166, 192),
+            accent_soft: Color::from_rgb(74, 38, 30),
+            accent_text: Color::from_rgb(30, 18, 12),
+            selection_text: Color::from_rgb(255, 247, 238),
+            success: Color::from_rgb(94, 226, 160),
+            success_soft: Color::from_rgb(22, 60, 46),
+            warning: Color::from_rgb(255, 200, 87),
+            warning_soft: Color::from_rgb(72, 52, 18),
+            danger: Color::from_rgb(255, 106, 128),
+            danger_soft: Color::from_rgb(78, 26, 40),
+            icon_folder: Color::from_rgb(255, 186, 80),
+            icon_image: Color::from_rgb(255, 130, 160),
+            icon_video: Color::from_rgb(167, 139, 250),
+            icon_code: Color::from_rgb(255, 150, 105),
+            icon_doc: Color::from_rgb(255, 206, 120),
+            icon_archive: Color::from_rgb(255, 146, 86),
+            icon_app: Color::from_rgb(255, 112, 80),
+            icon_file: Color::from_rgb(156, 140, 142),
             glass_bg: glass.window.top,
             glass_card: glass.panel.top,
-            glass_edge: premul(150, 180, 230, 90),
+            glass_edge: premul(255, 214, 190, 70),
             glass_rim: glass.window.rim_a,
             glass_specular: glass.window.specular,
-            glass_popup: premul(20, 27, 44, 236),
+            glass_popup: premul(34, 28, 42, 244),
             liquid: true,
             glass_opacity: 50,
             glass_blur: 60,
@@ -152,43 +156,45 @@ impl Palette {
     }
 
     pub fn light() -> Self {
-        let accent = Color::from_rgb(48, 100, 242);
-        let accent2 = Color::from_rgb(60, 140, 250);
+        // 浅色 Ember 用暖象牙白层次，共享同一套珊瑚橙 → 琥珀金强调色。
+        let accent = Color::from_rgb(255, 112, 80);
+        let accent2 = Color::from_rgb(255, 186, 80);
         let glass = GlassSystem::light(true).with_accent(accent, accent2, false);
         Self {
-            bg: Color::from_rgb(241, 245, 252),
+            bg: Color::from_rgb(250, 246, 240),
             surface: Color::WHITE,
-            surface_alt: Color::from_rgb(247, 250, 255),
-            surface_hover: Color::from_rgb(232, 240, 253),
-            border: Color::from_rgb(218, 227, 242),
-            border_strong: Color::from_rgb(185, 200, 224),
-            text: Color::from_rgb(26, 36, 56),
-            text_secondary: Color::from_rgb(82, 98, 126),
-            text_muted: Color::from_rgb(126, 142, 168),
+            surface_alt: Color::from_rgb(244, 238, 231),
+            surface_hover: Color::from_rgb(237, 228, 220),
+            border: Color::from_rgb(228, 216, 205),
+            border_strong: Color::from_rgb(196, 176, 160),
+            text: Color::from_rgb(38, 24, 18),
+            text_secondary: Color::from_rgb(100, 78, 66),
+            text_muted: Color::from_rgb(150, 128, 114),
             accent,
             accent2,
-            accent_soft: Color::from_rgb(224, 234, 255),
-            accent_text: Color::WHITE,
-            success: Color::from_rgb(22, 163, 96),
-            success_soft: Color::from_rgb(222, 246, 233),
-            warning: Color::from_rgb(202, 130, 22),
-            warning_soft: Color::from_rgb(254, 243, 222),
-            danger: Color::from_rgb(220, 62, 72),
-            danger_soft: Color::from_rgb(254, 232, 234),
-            icon_folder: Color::from_rgb(224, 152, 36),
-            icon_image: Color::from_rgb(20, 158, 148),
-            icon_video: Color::from_rgb(147, 82, 220),
-            icon_code: Color::from_rgb(45, 108, 223),
-            icon_doc: Color::from_rgb(74, 124, 190),
-            icon_archive: Color::from_rgb(205, 113, 72),
-            icon_app: Color::from_rgb(34, 150, 78),
-            icon_file: Color::from_rgb(120, 136, 162),
+            accent_soft: Color::from_rgb(255, 231, 220),
+            accent_text: Color::from_rgb(30, 18, 12),
+            selection_text: Color::from_rgb(32, 18, 12),
+            success: Color::from_rgb(5, 150, 105),
+            success_soft: Color::from_rgb(219, 251, 236),
+            warning: Color::from_rgb(217, 119, 6),
+            warning_soft: Color::from_rgb(255, 243, 214),
+            danger: Color::from_rgb(225, 29, 72),
+            danger_soft: Color::from_rgb(255, 228, 236),
+            icon_folder: Color::from_rgb(217, 119, 6),
+            icon_image: Color::from_rgb(219, 39, 119),
+            icon_video: Color::from_rgb(124, 92, 240),
+            icon_code: Color::from_rgb(234, 88, 12),
+            icon_doc: Color::from_rgb(202, 138, 4),
+            icon_archive: Color::from_rgb(234, 88, 12),
+            icon_app: Color::from_rgb(234, 88, 12),
+            icon_file: Color::from_rgb(150, 128, 114),
             glass_bg: glass.window.top,
             glass_card: glass.panel.top,
-            glass_edge: premul(170, 190, 225, 120),
+            glass_edge: premul(235, 205, 180, 96),
             glass_rim: glass.window.rim_a,
             glass_specular: glass.window.specular,
-            glass_popup: premul(247, 249, 253, 248),
+            glass_popup: premul(255, 250, 244, 250),
             liquid: true,
             glass_opacity: 50,
             glass_blur: 60,
@@ -219,6 +225,7 @@ impl Palette {
         self.accent = Color::from_rgb(a1[0], a1[1], a1[2]);
         self.accent2 = Color::from_rgb(a2[0], a2[1], a2[2]);
         self.accent_text = accent_text_for(a1);
+        self.selection_text = if dark { Color::from_rgb(255, 247, 238) } else { Color::from_rgb(32, 18, 12) };
         let bg = [self.bg.r, self.bg.g, self.bg.b];
         let soft = mix_rgb(bg, a1, if dark { 0.28 } else { 0.18 });
         self.accent_soft = Color::from_rgb(soft[0], soft[1], soft[2]);
@@ -241,22 +248,22 @@ impl Palette {
         self.glass_edge = if liquid {
             self.glass.panel.rim_b
         } else if dark {
-            Color::from_rgb(40, 53, 78)
+            Color::from_rgb(68, 58, 80)
         } else {
-            Color::from_rgb(218, 227, 242)
+            Color::from_rgb(228, 216, 205)
         };
         self.glass_rim = self.glass.window.rim_a;
         self.glass_specular = self.glass.window.specular;
         self.glass_popup = if liquid {
             if dark {
-                premul(20, 27, 44, 244)
+                premul(34, 28, 42, 244)
             } else {
-                premul(247, 249, 253, 248)
+                premul(255, 250, 244, 250)
             }
         } else if dark {
-            Color::from_rgba_premultiplied(18, 25, 42, 250)
+            Color::from_rgba_premultiplied(32, 27, 40, 250)
         } else {
-            Color::from_rgba_premultiplied(240, 243, 248, 250)
+            Color::from_rgba_premultiplied(252, 247, 240, 250)
         };
         self
     }
@@ -464,7 +471,7 @@ mod tests {
         let denser = Palette::dark().with_glass_tuning(80);
         assert_eq!(Palette::dark().with_glass_tuning(50).glass_bg, base.glass_bg);
         assert!(lighter.glass.window.top.a < base.glass.window.top.a);
-        assert!(denser.glass.window.top.a > base.glass.window.top.a);
+        assert_eq!(denser.glass.window.top.a, base.glass.window.top.a, "默认不透明度已是纯色不透明，再调高保持不透明");
         assert!(denser.glass.panel.top.a > base.glass.panel.top.a);
         // 控件与强调色不随背景不透明度缩放，保证按钮与文字仍可读。
         assert_eq!(denser.glass.accent.top, base.glass.accent.top);
@@ -505,12 +512,15 @@ mod tests {
     fn dark_and_light_palettes_expose_matching_glass_fields() {
         let d = Palette::dark();
         assert!(d.is_dark());
-        assert_eq!(d.text, Color::from_rgb(238, 244, 255));
+        assert_eq!(d.text, Color::from_rgb(255, 247, 238));
         assert_eq!(d.glass_bg, d.glass.window.top);
-        assert_eq!(d.glass.accent.top, premul(92, 136, 255, 236));
+        assert_eq!(d.glass.accent.top, premul(255, 112, 80, 236));
+        assert_eq!(d.accent_text, Color::from_rgb(30, 18, 12), "明亮珊瑚橙上的文字应使用暖黑墨色");
+        assert_eq!(d.selection_text, Color::from_rgb(255, 247, 238), "深色主题柔和选中态应使用浅色文字");
         let l = Palette::light();
         assert!(!l.is_dark());
-        assert_eq!(l.bg, Color::from_rgb(241, 245, 252));
+        assert_eq!(l.bg, Color::from_rgb(250, 246, 240));
+        assert_eq!(l.selection_text, Color::from_rgb(32, 18, 12), "浅色主题柔和选中态应使用深墨色文字");
         assert_eq!(l.material(Material::Window).top, l.glass_bg);
     }
 
@@ -519,8 +529,8 @@ mod tests {
         let d = Palette::dark().with_liquid(false);
         assert!(!d.liquid);
         assert!(!d.glass.window.glass);
-        assert_eq!(d.glass_edge, Color::from_rgb(40, 53, 78));
-        assert_eq!(d.glass_popup, Color::from_rgba_premultiplied(18, 25, 42, 250));
+        assert_eq!(d.glass_edge, Color::from_rgb(68, 58, 80));
+        assert_eq!(d.glass_popup, Color::from_rgba_premultiplied(32, 27, 40, 250));
         let back = d.with_liquid(true);
         assert!(back.glass.window.glass);
     }
@@ -543,7 +553,7 @@ mod tests {
         let dark = Palette::for_mode_with_accent(ThemeMode::Dark, Some([0, 120, 212]));
         let (d1, _) = derive_system_accent([0, 120, 212], true);
         assert_eq!(dark.glass.accent.top, premul(d1[0], d1[1], d1[2], 236));
-        assert_eq!(dark.glass.control_active.top, premul(d1[0], d1[1], d1[2], 118));
+        assert_eq!(dark.glass.control_active.top, premul(d1[0], d1[1], d1[2], 78));
     }
 
     #[test]

@@ -956,7 +956,7 @@ pub fn draw_recognize_window(
                 let stroke = if selected { p.accent } else { p.border };
                 ui.fill_rounded(rect, 6.0, fill);
                 ui.stroke_rounded(rect, 6.0, stroke, 1.0);
-                let fg = if selected { p.accent_text } else { p.text };
+                let fg = if selected { p.selection_text } else { p.text };
                 ui.text_row_raw(&token.text, rect.x, rect.y, rect.w, rect.h, 13.5, NORMAL, fg, TextAlign::Center);
             }
         });

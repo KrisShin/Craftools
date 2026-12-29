@@ -53,7 +53,7 @@ fn offscreen_gallery_renders_rich_pixels_for_all_theme_variants() {
 }
 
 #[test]
-fn frosted_fallback_is_more_opaque_than_liquid_on_window_glass() {
+fn window_glass_background_is_opaque_for_liquid_and_frosted() {
     let liquid = render(ThemeMode::Dark, true, 320.0, 240.0, 1.0, false);
     let frosted = render(ThemeMode::Dark, false, 320.0, 240.0, 1.0, false);
     let l_px = liquid.read_rgba().unwrap();
@@ -72,8 +72,8 @@ fn frosted_fallback_is_more_opaque_than_liquid_on_window_glass() {
     }
     let l_avg = l_sum as f64 / n as f64;
     let f_avg = f_sum as f64 / n as f64;
-    assert!(l_avg > 60.0, "液态玻璃窗口底板应带透明度，实测 {l_avg:.1}");
-    assert!(f_avg > l_avg + 60.0, "毛玻璃兜底应显著更不透明：liquid={l_avg:.1} frosted={f_avg:.1}");
+    assert!(l_avg > 240.0, "液态玻璃窗口底板应为不透明纯色，实测 alpha {l_avg:.1}");
+    assert!(f_avg > 240.0, "毛玻璃兜底窗口底板应为不透明纯色，实测 alpha {f_avg:.1}");
 }
 
 #[test]

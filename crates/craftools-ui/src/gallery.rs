@@ -201,7 +201,7 @@ impl G<'_> {
         let w = tw + iw + 24.0;
         let spec = if active { &p.glass.control_active } else { &p.glass.control };
         self.glass_rect(x, y, x + w, y + h, h * 0.5, spec);
-        let fg = if active { p.accent_text } else { p.text_secondary };
+        let fg = if active { p.selection_text } else { p.text_secondary };
         let mut tx = x + 12.0;
         if let Some(slot) = icon {
             self.icon(icons, slot, tx + ic_size * 0.5, y + h * 0.5, p);
@@ -523,12 +523,12 @@ unsafe fn draw_results_panel(g: &G<'_>, icons: &mut IconCache, p: &Palette, x: f
         let chip_spec = if state == 2 { &p.glass.control_hover } else { &p.glass.control };
         g.glass_rect(chip_x, chip_y, chip_x + 28.0, chip_y + 28.0, 8.0, chip_spec);
         g.icon(icons, ic, chip_x + 14.0, chip_y + 14.0, p);
-        let fg = if state == 2 { p.accent_text } else { p.text };
-        let detail_fg = if state == 2 { p.accent_text } else { p.text_muted };
+        let fg = if state == 2 { p.selection_text } else { p.text };
+        let detail_fg = if state == 2 { p.selection_text } else { p.text_muted };
         g.text(name, &g.tk.f12_5, row_l + 44.0, ry + 4.0, (row_r - row_l - 240.0).max(60.0), 17.0, fg);
         g.text(detail, &g.tk.f10_5, row_l + 44.0, ry + 20.5, (row_r - row_l - 240.0).max(60.0), 15.0, detail_fg);
         let size_ty = G::vtop(ry, row_h, 11.5);
-        g.text(size, &g.tk.r11_5, rx - 202.0 - 80.0, size_ty, 80.0, 16.0, if state == 2 { p.accent_text } else { p.text_secondary });
+        g.text(size, &g.tk.r11_5, rx - 202.0 - 80.0, size_ty, 80.0, 16.0, if state == 2 { p.selection_text } else { p.text_secondary });
         g.text(time, &g.tk.r11_5, rx - 98.0 - 88.0, size_ty, 88.0, 16.0, detail_fg);
         ry += row_h;
     }

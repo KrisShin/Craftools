@@ -46,11 +46,11 @@ pub const DEFAULT_WIDTH: f32 = 860.0;
 pub const DEFAULT_HEIGHT: f32 = 580.0;
 pub const MIN_WIDTH: f32 = 640.0;
 pub const MIN_HEIGHT: f32 = 420.0;
-pub const PAD: f32 = 10.0;
-pub const TOP_BAR_H: f32 = 40.0;
-pub const SEARCH_H: f32 = 38.0;
-pub const STATUS_H: f32 = 24.0;
-pub const ROW_H: f32 = 38.0;
+pub const PAD: f32 = 12.0;
+pub const TOP_BAR_H: f32 = 44.0;
+pub const SEARCH_H: f32 = 48.0;
+pub const STATUS_H: f32 = 26.0;
+pub const ROW_H: f32 = 42.0;
 pub const ROW_GAP: f32 = 2.0;
 /// 顶部可拖动区域高度与右侧图标按钮区宽度（与 WindowHost 的 WM_NCHITTEST 配合）。
 pub const DRAG_BAND: f32 = 50.0;
@@ -522,6 +522,61 @@ fn pill_width(ui: &Ui<'_, '_>, label: &str, icon: Option<IconSlot>) -> f32 {
     (tw + 26.0 + ic).max(if icon.is_some() { 56.0 } else { 40.0 })
 }
 
+/// 不翻译、从中间省略（用于文件路径）：保留盘符/开头与末尾文件名，超宽时用省略号替换中段，
+/// 避免长路径挤压右侧大小/时间列。空间不足时优先保住末尾文件名。
+fn elide_middle_raw(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> String {
+    elide_middle_with(text, max_w, |s| ui.measure_raw(s, size, weight))
+}
+
+/// 从中间省略的纯算法部分：`measure` 返回给定字符串的绘制宽度（像素）。
+fn elide_middle_with(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
+    if max_w <= 16.0 || text.is_empty() {
+        return String::new();
+    }
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let ell = '…';
+    let ell_w = measure(&ell.to_string());
+    let budget = max_w - ell_w;
+    if budget <= 0.0 || chars.len() <= 2 {
+        return ell.to_string();
+    }
+    // 先为末尾（文件名）预留约 55% 宽度，其余留给开头（盘符与上层目录）。
+    let tail_budget = budget * 0.55;
+    let mut tail_lo = 0usize;
+    let mut tail_hi = chars.len();
+    while tail_lo < tail_hi {
+        let mid = (tail_lo + tail_hi).div_ceil(2);
+        let probe: String = chars[chars.len() - mid..].iter().collect();
+        if measure(&probe) <= tail_budget {
+            tail_lo = mid;
+        } else {
+            tail_hi = mid - 1;
+        }
+    }
+    let tail_n = tail_lo.min(chars.len());
+    let tail_text: String = chars[chars.len() - tail_n..].iter().collect();
+    let head_budget = (max_w - ell_w - measure(&tail_text)).max(0.0);
+    let max_head = chars.len() - tail_n;
+    let mut head_lo = 0usize;
+    let mut head_hi = max_head;
+    while head_lo < head_hi {
+        let mid = (head_lo + head_hi).div_ceil(2);
+        let probe: String = chars[..mid].iter().collect();
+        if measure(&probe) <= head_budget {
+            head_lo = mid;
+        } else {
+            head_hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..head_lo].iter().collect();
+    out.push(ell);
+    out.push_str(&tail_text);
+    out
+}
+
 fn elide(ui: &Ui<'_, '_>, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> String {
     let text = craftools_core::i18n::translate(text);
     elide_raw(ui, text.as_ref(), size, weight, max_w)
@@ -689,28 +744,27 @@ pub fn draw_launcher_window(
         state.selected = model.selected.min(n_items.saturating_sub(1));
     }
 
-    // 2) 顶栏
+    // 2) 顶栏：去掉整条面板边框，改做扁平品牌头部 + 顶部珊瑚→琥珀能量线，减少框线堆叠。
     let avail_w = (width - PAD * 2.0).max(40.0);
-    let top_bar = Rect::new(PAD, 8.0, avail_w, TOP_BAR_H);
-    ui.glass(top_bar, 10.0, p.material(Material::Panel));
-    let logo = Rect::new(top_bar.x + 8.0, top_bar.y + 8.0, 24.0, 24.0);
+    ui.gradient_rounded_h(Rect::new(PAD, 4.0, avail_w, 2.5), 1.25, p.accent, p.accent2);
+    let top_bar = Rect::new(PAD, 10.0, avail_w, TOP_BAR_H - 2.0);
+    let logo = Rect::new(top_bar.x + 2.0, top_bar.y + (top_bar.h - 26.0) * 0.5, 26.0, 26.0);
     ui.brand_logo(logo);
     let brand = "Craftools";
-    let bw = ui.measure(brand, 12.5, SEMI);
-    let mut tx = logo.right() + 7.0;
+    let bw = ui.measure(brand, 15.0, SEMI);
+    let mut tx = logo.right() + 8.0;
     let bar_cy = top_bar.y + top_bar.h * 0.5;
-    ui.text_row(brand, tx, top_bar.y, bw + 4.0, top_bar.h, 12.5, SEMI, p.text, TextAlign::Leading);
-    tx += bw + 5.0;
+    ui.text_row(brand, tx, top_bar.y, bw + 4.0, top_bar.h, 15.0, SEMI, p.text, TextAlign::Leading);
+    tx += bw + 6.0;
     let sub = "· TopUtils";
-    let sw = ui.measure(sub, 10.0, NORMAL);
-    ui.text_row(sub, tx, bar_cy - 10.0, sw + 4.0, 20.0, 10.0, NORMAL, p.text_muted, TextAlign::Leading);
-    tx += sw + 8.0;
+    let sw = ui.measure(sub, 10.5, NORMAL);
+    ui.text_row(sub, tx, bar_cy - 10.0, sw + 4.0, 20.0, 10.5, NORMAL, p.text_muted, TextAlign::Leading);
+    tx += sw + 10.0;
     let ver = format!("v{}", model.version);
-    let vw = ui.measure(&ver, 8.5, NORMAL);
-    ui.text_row(&ver, tx, bar_cy - 9.0, vw + 4.0, 18.0, 8.5, NORMAL, p.text_muted, TextAlign::Leading);
+    ui.badge_at(tx, bar_cy - 9.0, 18.0, &ver, BadgeTone::Accent);
 
-    let btn = 26.0;
-    let gap = 2.0;
+    let btn = 28.0;
+    let gap = 3.0;
     let mut bx = top_bar.right() - 8.0 - btn;
     let mut top_btn = |ui: &mut Ui<'_, '_>, slot: IconSlot, action: TopAction| -> bool {
         let r = Rect::new(bx, bar_cy - btn * 0.5, btn, btn);
@@ -749,13 +803,21 @@ pub fn draw_launcher_window(
         state.push(LauncherCommand::TopAction(TopAction::Awake));
     }
 
-    // 3) 搜索框
-    let search_y = top_bar.bottom() + 8.0;
+    // 3) 搜索框：大圆角命令栏，聚焦时用珊瑚 → 琥珀渐变细环描边，未聚焦用实心抬升底色 + 暖棕细边框。
+    let search_y = top_bar.bottom() + 6.0;
     let search_rect = Rect::new(PAD, search_y, avail_w, SEARCH_H);
     state.last_search_rect = search_rect;
-    ui.glass(search_rect, 10.0, &p.glass.recessed);
+    let search_focused = ui.state.is_focused(search_id());
+    if search_focused {
+        let ring = Rect::new(search_rect.x - 1.0, search_rect.y - 1.0, search_rect.w + 2.0, search_rect.h + 2.0);
+        ui.gradient_rounded_h(ring, 15.0, p.accent, p.accent2);
+        ui.fill_rounded(search_rect, 14.0, p.surface_alt);
+    } else {
+        ui.fill_rounded(search_rect, 14.0, p.surface_alt);
+        ui.stroke_rounded(search_rect, 14.0, p.border, 1.0);
+    }
     let cy = search_rect.y + search_rect.h * 0.5;
-    ui.icon_slot(IconSlot::SearchChip, search_rect.x + 22.0, cy);
+    ui.icon_slot(IconSlot::SearchChip, search_rect.x + 24.0, cy);
     let has_any = !state.editor.is_empty();
     let has_text = !state.editor.text().trim().is_empty();
     let trailing_w = if has_text {
@@ -765,8 +827,8 @@ pub fn draw_launcher_window(
     } else {
         0.0
     };
-    let te_x = search_rect.x + 40.0;
-    let te_w = (search_rect.right() - 8.0 - trailing_w - te_x).max(60.0);
+    let te_x = search_rect.x + 44.0;
+    let te_w = (search_rect.right() - 10.0 - trailing_w - te_x).max(60.0);
     let te_rect = Rect::new(te_x, search_rect.y + 2.0, te_w, search_rect.h - 4.0);
     let edit_resp = ui.text_editor(
         search_id(),
@@ -775,7 +837,7 @@ pub fn draw_launcher_window(
         EditorOptions {
             multiline: false,
             wrap: false,
-            font_size: 13.5,
+            font_size: 14.5,
             framed: false,
             placeholder: "搜索文件、应用、命令、书签、笔记…",
         },
@@ -784,9 +846,9 @@ pub fn draw_launcher_window(
     if !has_any {
         let hint = "Enter 打开 · Ctrl+Enter 定位 · Ctrl+Shift+C 复制路径 · Tab 预览";
         let hw = ui.measure(hint, 10.0, NORMAL);
-        let pw = ui.measure("搜索文件、应用、命令、书签、笔记…", 13.5, NORMAL);
-        let hint_x = search_rect.right() - 10.0 - hw;
-        if hint_x >= search_rect.x + 40.0 + pw + 12.0 {
+        let pw = ui.measure("搜索文件、应用、命令、书签、笔记…", 14.5, NORMAL);
+        let hint_x = search_rect.right() - 14.0 - hw;
+        if hint_x >= search_rect.x + 44.0 + pw + 12.0 {
             ui.text_row(
                 hint,
                 hint_x,
@@ -808,10 +870,6 @@ pub fn draw_launcher_window(
         state.list_mode = false;
         state.scroll_to_selected = true;
         state.push(LauncherCommand::QueryChanged(q));
-    }
-    if ui.state.is_focused(search_id()) {
-        let a = p.accent;
-        ui.stroke_rounded(search_rect, 10.0, Color::premul(a.r, a.g, a.b, 150), 1.0);
     }
     let mut sr = search_rect.right() - 8.0;
     if has_any {
@@ -842,12 +900,12 @@ pub fn draw_launcher_window(
         }
     }
 
-    // 4) 主内容面板
+    // 4) 主内容面板：16px 大圆角 + 暖炭玻璃卡片
     let panel_y = search_y + SEARCH_H + 8.0;
     let panel_h = (height - STATUS_H - panel_y - 2.0).max(100.0);
     let panel = Rect::new(PAD, panel_y, avail_w, panel_h);
-    ui.glass(panel, 10.0, p.material(Material::Panel));
-    let inner = panel.inset(12.0, 10.0);
+    ui.glass(panel, 16.0, p.material(Material::Panel));
+    let inner = panel.inset(14.0, 12.0);
 
     // 分类胶囊行
     let cat_y = inner.y;
@@ -855,7 +913,7 @@ pub fn draw_launcher_window(
     for cat in LauncherCategory::ALL {
         let active = cat == model.category;
         let w = pill_width(&ui, cat.label(), Some(cat.icon_slot(active)));
-        let r = Rect::new(cx, cat_y, w, 28.0);
+        let r = Rect::new(cx, cat_y, w, 30.0);
         if ui.pill(category_id(cat), r, cat.label(), Some(cat.icon_slot(active)), active).clicked {
             state.list_mode = false;
             state.selected = 0;
@@ -893,7 +951,7 @@ pub fn draw_launcher_window(
         }
     }
 
-    let mut body_y = cat_y + 30.0 + 4.0;
+    let mut body_y = cat_y + 32.0 + 4.0;
 
     // 置顶笔记条
     if !model.pinned_notes.is_empty() {
@@ -1210,14 +1268,14 @@ pub fn draw_launcher_window(
                 let hovered = it.hovered;
                 if selected || hovered {
                     ui.state.cursor = CursorKind::Hand;
-                    let fill = if selected {
-                        Color::lerp(p.glass.control_active.top, p.accent, 0.20)
+                    if selected {
+                        ui.glass(rect, 12.0, &p.glass.control_active);
                     } else {
-                        Color::lerp(p.glass.control_hover.top, p.accent, 0.12)
-                    };
-                    let stroke = Color::lerp(p.glass.control_active.rim_b, p.accent, 0.45);
-                    ui.fill_rounded(rect, 12.0, fill);
-                    ui.stroke_rounded(rect, 12.0, stroke, 1.0);
+                        let fill = Color::lerp(p.glass.control_hover.top, p.accent, 0.12);
+                        let stroke = Color::lerp(p.glass.control_active.rim_b, p.accent, 0.45);
+                        ui.fill_rounded(rect, 12.0, fill);
+                        ui.stroke_rounded(rect, 12.0, stroke, 1.0);
+                    }
                 }
                 let cx = rect.x + tile_w * 0.5;
                 let icon_cy = rect.y + 10.0 + icon_sz * 0.5;
@@ -1239,7 +1297,7 @@ pub fn draw_launcher_window(
                     18.0,
                     12.0,
                     SEMI,
-                    p.text,
+                    if selected { p.selection_text } else { p.text },
                     TextAlign::Center,
                 );
                 if it.double_clicked {
@@ -1328,20 +1386,20 @@ pub fn draw_launcher_window(
                         let active = selected || hovered;
                         if active {
                             ui.state.cursor = CursorKind::Hand;
-                            let fill = if selected {
-                                Color::lerp(p.glass.control_active.top, p.accent, 0.20)
-                            } else {
-                                Color::lerp(p.glass.control_hover.top, p.accent, 0.12)
-                            };
-                            let stroke = Color::lerp(p.glass.control_active.rim_b, p.accent, 0.45);
-                            ui.fill_rounded(rect, 10.0, fill);
-                            ui.stroke_rounded(rect, 10.0, stroke, 1.0);
                             if selected {
-                                ui.fill_rounded(
-                                    Rect::new(rect.x + 4.0, rect.y + (ROW_H - 18.0) * 0.5, 3.0, 18.0),
-                                    2.0,
+                                // 选中行使用柔和暖色玻璃底 + 珊瑚→琥珀渐变指示条。
+                                ui.glass(rect, 12.0, &p.glass.control_active);
+                                ui.gradient_rounded_v(
+                                    Rect::new(rect.x + 4.0, rect.y + (ROW_H - 20.0) * 0.5, 3.5, 20.0),
+                                    1.75,
                                     p.accent,
+                                    p.accent2,
                                 );
+                            } else {
+                                let fill = Color::lerp(p.glass.control_hover.top, p.accent, 0.12);
+                                let stroke = Color::lerp(p.glass.control_active.rim_b, p.accent, 0.45);
+                                ui.fill_rounded(rect, 12.0, fill);
+                                ui.stroke_rounded(rect, 12.0, stroke, 1.0);
                             }
                         }
                         let cy = rect.y + ROW_H * 0.5;
@@ -1372,16 +1430,22 @@ pub fn draw_launcher_window(
                         let text_x = icon_tile.right() + 10.0;
                         let name_max = (size_right - text_x - 8.0).max(40.0);
                         let name = elide_raw(ui, &item.name, 13.0, SEMI, name_max);
-                        let detail = elide_raw(ui, &item.detail, 11.0, NORMAL, name_max);
-                        ui.text_row_raw(&name, text_x, cy - 14.0, name_max, 15.0, 13.0, SEMI, p.text, TextAlign::Leading);
-                        ui.text_row_raw(&detail, text_x, cy + 1.0, name_max, 14.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+                        let detail = elide_middle_raw(ui, &item.detail, 11.0, NORMAL, name_max);
+                        let name_fg = if selected { p.selection_text } else { p.text };
+                        let meta_fg = if selected {
+                            Color::lerp(p.selection_text, p.accent2, 0.42)
+                        } else {
+                            p.text_muted
+                        };
+                        ui.text_row_raw(&name, text_x, cy - 14.0, name_max, 15.0, 13.0, SEMI, name_fg, TextAlign::Leading);
+                        ui.text_row_raw(&detail, text_x, cy + 1.0, name_max, 14.0, 11.0, NORMAL, meta_fg, TextAlign::Leading);
                         if !item.size.is_empty() {
                             let sw = ui.measure_raw(&item.size, 11.0, NORMAL);
-                            ui.text_row_raw(&item.size, size_right - sw - 2.0, cy - 8.0, sw + 4.0, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+                            ui.text_row_raw(&item.size, size_right - sw - 2.0, cy - 8.0, sw + 4.0, 16.0, 11.0, NORMAL, meta_fg, TextAlign::Leading);
                         }
                         if !item.time.is_empty() {
                             let tw = ui.measure_raw(&item.time, 11.0, NORMAL);
-                            ui.text_row_raw(&item.time, time_right - tw - 2.0, cy - 8.0, tw + 4.0, 16.0, 11.0, NORMAL, p.text_muted, TextAlign::Leading);
+                            ui.text_row_raw(&item.time, time_right - tw - 2.0, cy - 8.0, tw + 4.0, 16.0, 11.0, NORMAL, meta_fg, TextAlign::Leading);
                         }
                         if active {
                             for (ai, (action, slot, _danger)) in actions.iter().enumerate() {
@@ -1862,6 +1926,18 @@ mod tests {
             selected: 0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn long_paths_elide_in_the_middle_keeping_drive_and_filename() {
+        let text = r"D:\WorkSpace\Craftools\deep\nested\folder\project-plan-2026.pdf";
+        let measure = |s: &str| s.chars().count() as f32 * 10.0;
+        let out = elide_middle_with(text, 300.0, measure);
+        assert!(out.contains('…'), "超宽路径应出现省略号: {out}");
+        assert!(out.starts_with("D:\\"), "应保留盘符与路径开头: {out}");
+        assert!(out.ends_with(".pdf"), "应保留末尾文件名: {out}");
+        assert!(measure(&out) <= 300.0, "省略后宽度不应超过列宽: {out}");
+        assert_eq!(elide_middle_with(r"D:\Docs", 300.0, measure), r"D:\Docs");
     }
 
 

@@ -294,7 +294,7 @@ pub fn draw_widget_gallery(
                 ui.glass(row_rect, 8.0, spec);
             }
             ui.icon_slot(IconSlot::RowDoc, row.x + 16.0, ry + 13.0);
-            let fg = if selected { p.accent_text } else { p.text };
+            let fg = if selected { p.selection_text } else { p.text };
             ui.text_row(
                 &format!("项目文件-{:02}.md", i + 1),
                 row.x + 32.0,
@@ -307,7 +307,7 @@ pub fn draw_widget_gallery(
                 TextAlign::Leading,
             );
             let size_txt = format!("{} KB", 640 + i * 37);
-            ui.text_row(&size_txt, row.right() - 68.0, ry, 60.0, 26.0, 11.0, NORMAL, if selected { p.accent_text } else { p.text_muted }, TextAlign::Trailing);
+            ui.text_row(&size_txt, row.right() - 68.0, ry, 60.0, 26.0, 11.0, NORMAL, if selected { p.selection_text } else { p.text_muted }, TextAlign::Trailing);
         }
     });
 
@@ -346,7 +346,7 @@ pub fn draw_widget_gallery(
         ui.fill_rounded(rect, 6.0, fill);
         ui.stroke_rounded(rect, 6.0, stroke, 1.0);
         let tw = ui.measure(tok, 13.0, NORMAL);
-        let fg = if selected { p.accent_text } else { p.text };
+        let fg = if selected { p.selection_text } else { p.text };
         let ty = Ui::vtop(rect.y, rect.h, 13.0);
         ui.text(tok, Rect::new(rect.x + (rect.w - tw) * 0.5, ty, tw + 8.0, 18.0), 13.0, NORMAL, fg, TextAlign::Leading);
     }

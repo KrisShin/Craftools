@@ -52,7 +52,7 @@ pub struct CraftoolsApp {
     pub(crate) theme_pref: ThemePreference,
     /// 系统当前是否处于浅色应用主题；仅作为 `System` 偏好的解析输入。
     pub(crate) system_light: bool,
-    /// Windows 当前系统强调色（sRGB）；读取失败时为 `None`，视觉回退品牌蓝。
+    /// Windows 当前系统强调色（sRGB）；读取失败时为 `None`，仅用于托盘菜单等系统元素。
     pub(crate) system_accent: Option<[u8; 3]>,
     /// 解析后的实际渲染主题。
     pub(crate) theme: ThemeMode,
@@ -373,7 +373,7 @@ impl CraftoolsApp {
             } else {
                 status_badges.push(craftools_ui::launcher::StatusBadge {
                     text: "索引".to_string(),
-                    tone: craftools_ui::BadgeTone::Success,
+                    tone: craftools_ui::BadgeTone::Accent,
                 });
             }
         } else {
@@ -391,7 +391,7 @@ impl CraftoolsApp {
         if self.awake.status().is_on() {
             status_badges.push(craftools_ui::launcher::StatusBadge {
                 text: awake_badge_text_for(craftools_core::i18n::current(), self.config.awake_minutes),
-                tone: craftools_ui::BadgeTone::Success,
+                tone: craftools_ui::BadgeTone::Warning,
             });
         }
         let status = self.status_msg.as_ref().and_then(|m| {
@@ -820,7 +820,7 @@ impl CraftoolsApp {
     }
 
     /// 接收系统主题与强调色变化通知：深浅色仅在偏好为“跟随系统”时切换实际模式；
-    /// 强调色始终跟随 Windows，无论偏好是跟随系统还是固定深/浅色。
+    /// 界面强调色固定为 Ember 品牌色，系统强调色变化只影响托盘菜单等系统元素。
     pub(crate) fn apply_system_theme(&mut self, system_light: bool, system_accent: Option<[u8; 3]>) {
         let light_changed = self.system_light != system_light;
         let accent_changed = self.system_accent != system_accent;
@@ -842,8 +842,8 @@ impl CraftoolsApp {
                 true,
             );
         } else if accent_changed {
+            // 界面配色不跟随系统强调色，仅刷新托盘菜单配色与窗口重绘。
             self.apply_theme_visual(resolved);
-            self.set_status("已跟随系统强调色更新主题色", true);
         }
     }
 

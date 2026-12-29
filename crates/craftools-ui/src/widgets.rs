@@ -12,6 +12,7 @@
 
 use windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT;
 
+use crate::color::Color;
 use crate::icon::{icon_def, IconSlot};
 use crate::input::CursorKind;
 use crate::ui::{Rect, Response, TextAlign, Ui, WidgetId};
@@ -258,7 +259,8 @@ impl<'a, 'b> Ui<'a, 'b> {
             self.state.cursor = CursorKind::Hand;
         }
         let p = self.palette;
-        let mut spec = if active { p.glass.control_active.clone() } else { p.glass.control.clone() };
+        // 选中的胶囊/单选按钮使用实心珊瑚橙 → 琥珀金渐变，配暖黑墨色文字与图标。
+        let mut spec = if active { p.glass.accent.clone() } else { p.glass.control.clone() };
         if it.hovered && !active {
             spec = spec.hovered(1.0);
         }
@@ -274,17 +276,18 @@ impl<'a, 'b> Ui<'a, 'b> {
         let mut tx = rect.x + ((rect.w - total) * 0.5).max(6.0);
         let (_, cy) = rect.center();
         if let Some(slot) = icon {
-            // 选中胶囊的图标需要白色（Brand），由调用方选择对应的 active 槽位
+            // 选中胶囊的图标使用与文字一致的暖黑墨色，保证渐变底上的高对比。
             let d = icon_def(slot);
             let color = if active { p.accent_text } else { d.color(p) };
             self.icon(d.icon, tx + ic_size * 0.5, cy, d.draw_size(), color);
             tx += ic_size + gap;
         }
         let ty = Ui::vtop(rect.y, rect.h, 12.5);
+        let weight = if active { semi() } else { normal() };
         if raw {
-            self.text_raw(label, Rect::new(tx, ty, tw + 8.0, 18.0), 12.5, normal(), fg, TextAlign::Leading);
+            self.text_raw(label, Rect::new(tx, ty, tw + 8.0, 18.0), 12.5, weight, fg, TextAlign::Leading);
         } else {
-            self.text(label, Rect::new(tx, ty, tw + 8.0, 18.0), 12.5, normal(), fg, TextAlign::Leading);
+            self.text(label, Rect::new(tx, ty, tw + 8.0, 18.0), 12.5, weight, fg, TextAlign::Leading);
         }
         Response {
             rect,
@@ -307,15 +310,18 @@ impl<'a, 'b> Ui<'a, 'b> {
             self.state.cursor = CursorKind::Hand;
         }
         let p = self.palette;
-        let mut spec = if *value { p.glass.control_active.clone() } else { p.glass.control.clone() };
+        let mut spec = if *value { p.glass.accent.clone() } else { p.glass.control.clone() };
         if it.hovered {
-            spec = spec.hovered(1.0);
+            spec = spec.hovered(if *value { 0.5 } else { 1.0 });
+        }
+        if it.active {
+            spec = spec.pressed(1.0);
         }
         self.glass(rect, rect.h * 0.5, &spec);
         let kr = (rect.h * 0.32).min(7.0);
         let kx = if *value { rect.right() - rect.h * 0.5 } else { rect.x + rect.h * 0.5 };
         let (_, cy) = rect.center();
-        self.ellipse_fill(kx, cy, kr, kr, p.accent_text);
+        self.ellipse_fill(kx, cy, kr, kr, if *value { p.accent_text } else { p.text_muted });
         let changed = it.clicked;
         if changed {
             *value = !*value;
@@ -343,13 +349,17 @@ impl<'a, 'b> Ui<'a, 'b> {
         let p = self.palette;
         let (_, cy) = rect.center();
         let box_rect = Rect::new(rect.x, cy - 8.0, 16.0, 16.0);
-        let mut spec = if it.hovered { p.glass.control_active.hovered(0.5) } else { p.glass.control_active.clone() };
+        let mut spec = if *value { p.glass.accent.clone() } else { p.glass.control.clone() };
+        if it.hovered {
+            spec = spec.hovered(if *value { 0.5 } else { 1.0 });
+        }
         if it.active {
             spec = spec.pressed(1.0);
         }
         self.glass(box_rect, 5.0, &spec);
         if *value {
-            self.icon_slot(IconSlot::CheckboxCheck, box_rect.x + 8.0, cy);
+            let d = icon_def(IconSlot::CheckboxCheck);
+            self.icon(d.icon, box_rect.x + 8.0, cy, d.draw_size(), p.accent_text);
         }
         let full = craftools_core::i18n::translate(label);
         let max_w = (rect.w - 22.0).max(0.0);
@@ -397,16 +407,19 @@ impl<'a, 'b> Ui<'a, 'b> {
             *value = frac;
         }
         let frac = value.clamp(0.0, 1.0);
-        let track = Rect::new(track_x, cy - 2.0, track_w, 4.0);
+        let track = Rect::new(track_x, cy - 3.0, track_w, 6.0);
         let p = self.palette;
-        let track_color = crate::color::Color::from_rgba_unmultiplied(p.text_muted.r, p.text_muted.g, p.text_muted.b, 70);
-        self.fill_rounded(track, 2.0, track_color);
+        let track_color = crate::color::Color::from_rgba_unmultiplied(p.text_muted.r, p.text_muted.g, p.text_muted.b, 76);
+        self.fill_rounded(track, 3.0, track_color);
         let kx = track_x + track_w * frac;
-        let fill = Rect::new(track_x, cy - 2.0, (kx - track_x).max(0.0), 4.0);
+        let fill = Rect::new(track_x, cy - 3.0, (kx - track_x).max(0.0), 6.0);
         if fill.w > 0.5 {
-            self.fill_rounded(fill, 2.0, p.accent);
+            self.fill_rounded(fill, 3.0, p.accent);
+            self.gradient_rounded_h(fill, 3.0, p.accent, p.accent2);
         }
-        self.ellipse_fill(kx, cy, 7.0, 7.0, p.accent_text);
+        // 白色滑块 + 珊瑚色外环。
+        self.ellipse_fill(kx, cy, 8.0, 8.0, p.accent);
+        self.ellipse_fill(kx, cy, 5.2, 5.2, Color::WHITE);
         if let Some(l) = value_label {
             let ty = Ui::vtop(rect.y, rect.h, 11.5);
             let lx = track_x + track_w + 8.0;

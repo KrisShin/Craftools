@@ -142,7 +142,7 @@ fn mock_launcher_model() -> LauncherModel {
         awake: false,
         status_badges: vec![StatusBadge {
             text: "索引".to_string(),
-            tone: BadgeTone::Success,
+            tone: BadgeTone::Accent,
         }],
         status_summary: "820k条目 · 内存 48.0 MB".to_string(),
         clock: "2026-12-29 21:05".to_string(),

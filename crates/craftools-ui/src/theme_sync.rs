@@ -29,9 +29,10 @@ impl ThemeSnapshot {
         self.mode == ThemeMode::Dark
     }
 
-    /// 按当前快照构建调色板。
+    /// 按当前快照构建调色板。Ember 使用固定的珊瑚橙 → 琥珀金品牌强调色，
+    /// 不再被 Windows 系统强调色覆盖，保证深浅主题与设计稿观感一致。
     pub fn palette(self) -> Palette {
-        Palette::for_mode_with_accent(self.mode, self.accent)
+        Palette::for_mode(self.mode)
             .with_liquid(self.liquid)
             .with_glass_tuning(self.glass_opacity)
             .with_glass_blur(self.glass_blur)
@@ -186,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn theme_sync_carries_system_accent_color_into_palettes_across_threads() {
+    fn ember_brand_palette_is_not_overridden_by_system_accent() {
         let sync = std::sync::Arc::new(ThemeSync::new_with_accent(
             ThemeMode::Light,
             true,
@@ -199,12 +200,18 @@ mod tests {
             .unwrap();
         assert_eq!(accent, Some([0, 120, 212]));
         let palette = sync.snapshot().palette();
-        assert_eq!(palette.accent, crate::color::Color::from_rgb(0, 120, 212));
+        assert_eq!(
+            palette.accent,
+            crate::color::Color::from_rgb(255, 112, 80),
+            "界面强调色应固定为 Ember 珊瑚橙，而不是被系统强调色替换"
+        );
+        assert_eq!(palette.accent2, crate::color::Color::from_rgb(255, 186, 80));
 
         sync.set_with_accent(ThemeMode::Dark, true, true, Some([255, 255, 0]));
         let snap = sync.snapshot();
         assert_eq!(snap.accent, Some([255, 255, 0]));
         assert_eq!(snap.mode, ThemeMode::Dark);
+        assert_eq!(snap.palette().accent, palette.accent, "切换深浅主题仍共享同一品牌强调色");
 
         sync.set(ThemeMode::Light, false, false);
         assert_eq!(sync.snapshot().accent, Some([255, 255, 0]), "set 保留强调色");

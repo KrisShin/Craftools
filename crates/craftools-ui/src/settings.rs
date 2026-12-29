@@ -49,15 +49,15 @@ pub const DEFAULT_WIDTH: f32 = 980.0;
 pub const DEFAULT_HEIGHT: f32 = 680.0;
 pub const MIN_WIDTH: f32 = 760.0;
 pub const MIN_HEIGHT: f32 = 520.0;
-pub const PAD: f32 = 10.0;
-pub const TOP_BAR_H: f32 = 40.0;
-pub const NAV_W: f32 = 184.0;
+pub const PAD: f32 = 12.0;
+pub const TOP_BAR_H: f32 = 44.0;
+pub const NAV_W: f32 = 204.0;
 pub const FOOTER_H: f32 = 24.0;
 pub const DRAG_BAND: f32 = 50.0;
 pub const DRAG_EXCLUDE_RIGHT: f32 = 84.0;
-const CARD_RADIUS: f32 = 12.0;
-const CARD_PAD: f32 = 14.0;
-const GAP: f32 = 10.0;
+const CARD_RADIUS: f32 = 16.0;
+const CARD_PAD: f32 = 16.0;
+const GAP: f32 = 12.0;
 const EDITOR_H: f32 = 34.0;
 const BUTTON_H: f32 = 30.0;
 const FILMSTRIP_HEIGHT: f32 = 58.0;
@@ -1283,13 +1283,13 @@ fn card(ui: &Ui<'_, '_>, p: &Palette, x: f32, y: f32, w: f32, h: f32) {
 }
 
 fn card_header(ui: &mut Ui<'_, '_>, p: &Palette, slot: IconSlot, title: &str, x: f32, y: f32) -> f32 {
-    let chip = Rect::new(x, y + 1.0, 26.0, 26.0);
-    ui.glass(chip, 8.0, &p.glass.control_active);
+    let chip = Rect::new(x, y + 1.0, 28.0, 28.0);
+    ui.fill_rounded(chip, 9.0, p.accent_soft);
     let d = crate::icon::icon_def(slot);
-    ui.icon(d.icon, chip.x + 13.0, chip.y + 13.0, d.draw_size(), p.accent);
-    let tw = ui.measure(title, 14.5, SEMI);
-    ui.text_row(title, x + 34.0, y, tw + 8.0, 28.0, 14.5, SEMI, p.text, TextAlign::Leading);
-    x + 34.0 + tw + 8.0
+    ui.icon(d.icon, chip.x + 14.0, chip.y + 14.0, d.draw_size(), p.accent);
+    let tw = ui.measure(title, 15.0, SEMI);
+    ui.text_row(title, x + 38.0, y + 1.0, tw + 8.0, 28.0, 15.0, SEMI, p.text, TextAlign::Leading);
+    x + 38.0 + tw + 8.0
 }
 
 fn text_edit_line(
@@ -1548,28 +1548,27 @@ pub fn draw_settings_window(
         }
     }
 
-    // 2) 顶栏
+    // 2) 顶栏：扁平品牌区 + 顶部珊瑚→琥珀能量线，不再画整条面板框
     let avail_w = (width - PAD * 2.0).max(40.0);
-    let top_bar = Rect::new(PAD, 8.0, avail_w, TOP_BAR_H);
-    ui.glass(top_bar, 10.0, p.material(Material::Panel));
+    ui.gradient_rounded_h(Rect::new(PAD, 4.0, avail_w, 2.5), 1.25, p.accent, p.accent2);
+    let top_bar = Rect::new(PAD, 10.0, avail_w, TOP_BAR_H - 2.0);
     let bar_cy = top_bar.y + top_bar.h * 0.5;
-    let back_r = Rect::new(top_bar.x + 8.0, bar_cy - 13.0, 26.0, 26.0);
+    let back_r = Rect::new(top_bar.x + 2.0, bar_cy - 14.0, 28.0, 28.0);
     if ui.icon_button(top_id("back"), back_r, IconSlot::SettingsBack, true).clicked {
         state.push(SettingsCommand::BackToLauncher);
     }
-    let logo = Rect::new(back_r.right() + 6.0, bar_cy - 12.0, 24.0, 24.0);
-    ui.glass(logo, 7.0, &p.glass.accent);
+    let logo = Rect::new(back_r.right() + 8.0, bar_cy - 13.0, 26.0, 26.0);
+    ui.glass(logo, 8.0, &p.glass.accent);
     let sd = crate::icon::icon_def(IconSlot::ButtonSettings);
-    ui.icon(sd.icon, logo.x + 12.0, logo.y + 12.0, sd.draw_size(), p.accent_text);
+    ui.icon(sd.icon, logo.x + 13.0, logo.y + 13.0, sd.draw_size(), p.accent_text);
     let title = "设置";
-    let tw = ui.measure(title, 13.0, SEMI);
-    let mut tx = logo.right() + 7.0;
-    ui.text_row(title, tx, top_bar.y, tw + 4.0, top_bar.h, 13.0, SEMI, p.text, TextAlign::Leading);
-    tx += tw + 8.0;
+    let tw = ui.measure(title, 15.0, SEMI);
+    let mut tx = logo.right() + 8.0;
+    ui.text_row(title, tx, top_bar.y, tw + 4.0, top_bar.h, 15.0, SEMI, p.text, TextAlign::Leading);
+    tx += tw + 10.0;
     let sub = format!("Craftools v{}", model.version);
-    let sw = ui.measure(&sub, 10.0, NORMAL);
-    ui.text_row(&sub, tx, bar_cy - 9.0, sw + 4.0, 18.0, 10.0, NORMAL, p.text_muted, TextAlign::Leading);
-    let btn = 26.0;
+    ui.badge_at(tx, bar_cy - 9.0, 18.0, &sub, BadgeTone::Muted);
+    let btn = 28.0;
     let mut bx = top_bar.right() - 8.0 - btn;
     let close_r = Rect::new(bx, bar_cy - btn * 0.5, btn, btn);
     bx -= btn + 2.0;
@@ -1591,42 +1590,45 @@ pub fn draw_settings_window(
     // 固定 184 DIP 会让文字越过页签底框，因此按最长标签计算并保留左右内边距。
     let max_tab_label_w = SettingsTab::ALL
         .iter()
-        .map(|tab| ui.measure(tab.label(), 12.5, SEMI))
+        .map(|tab| ui.measure(tab.label(), 13.0, SEMI))
         .fold(0.0_f32, f32::max);
     let nav_w = (max_tab_label_w + 45.0 + 10.0 + 8.0).max(NAV_W).ceil();
     let nav_rect = Rect::new(PAD, body_top, nav_w, body_h);
     ui.glass(nav_rect, CARD_RADIUS, p.material(Material::Panel));
     state.last_nav_rects.clear();
-    let mut item_y = nav_rect.y + 10.0;
+    let mut item_y = nav_rect.y + 12.0;
     for &tab in &SettingsTab::ALL {
-        let r = Rect::new(nav_rect.x + 8.0, item_y, nav_w - 16.0, 34.0);
+        let r = Rect::new(nav_rect.x + 10.0, item_y, nav_w - 20.0, 36.0);
         state.last_nav_rects.push((tab, r));
         let active = state.tab == tab;
         let it = ui.interact(nav_id(tab), r, true);
         if it.hovered {
             ui.state.cursor = CursorKind::Hand;
         }
-        let mut spec = if active { p.glass.control_active.clone() } else { p.glass.control.clone() };
-        if it.hovered && !active {
-            spec = spec.hovered(1.0);
+        // 导航项不再每行套边框：仅当前页签使用实心珊瑚→琥珀渐变胶囊，其余为无边框文字行。
+        if active {
+            let mut spec = p.glass.accent.clone();
+            if it.active {
+                spec = spec.pressed(1.0);
+            }
+            ui.glass(r, 11.0, &spec);
+        } else if it.hovered {
+            let spec = if it.active { p.glass.control.pressed(1.0) } else { p.glass.control.hovered(1.0) };
+            ui.glass(r, 11.0, &spec);
         }
-        if it.active {
-            spec = spec.pressed(1.0);
-        }
-        ui.glass(r, 9.0, &spec);
         let d = crate::icon::icon_def(tab.icon_slot());
         let icon_color = if active { p.accent_text } else { p.text_secondary };
-        ui.icon(d.icon, r.x + 20.0, r.y + r.h * 0.5, d.draw_size(), icon_color);
-        let label_color = if active { p.accent_text } else { p.text_secondary };
+        ui.icon(d.icon, r.x + 21.0, r.y + r.h * 0.5, d.draw_size(), icon_color);
+        let label_color = if active { p.accent_text } else if it.hovered { p.text } else { p.text_secondary };
         let weight = if active { SEMI } else { NORMAL };
-        let lw = ui.measure(tab.label(), 12.5, weight);
-        track_label_fit(&ui, state, tab.label(), 12.5, weight, r.w - 37.0);
-        ui.text_row(tab.label(), r.x + 37.0, r.y, lw + 8.0, r.h, 12.5, weight, label_color, TextAlign::Leading);
+        let lw = ui.measure(tab.label(), 13.0, weight);
+        track_label_fit(&ui, state, tab.label(), 13.0, weight, r.w - 40.0);
+        ui.text_row(tab.label(), r.x + 39.0, r.y, lw + 8.0, r.h, 13.0, weight, label_color, TextAlign::Leading);
         if it.clicked && !active {
             state.tab = tab;
             state.push(SettingsCommand::TabChanged(tab));
         }
-        item_y += 38.0;
+        item_y += 40.0;
     }
     item_y += 4.0;
     hairline(&ui, p, nav_rect.x + 12.0, item_y, nav_rect.w - 24.0);
@@ -1634,7 +1636,7 @@ pub fn draw_settings_window(
     let ver_text = format!("Craftools v{}", model.version);
     let vw = ui.measure(&ver_text, 10.5, NORMAL) + 18.0;
     let vx = nav_rect.x + ((nav_rect.w - vw) * 0.5).max(8.0);
-    ui.badge_at(vx, item_y, 22.0, &ver_text, BadgeTone::Muted);
+    ui.badge_at(vx, item_y, 22.0, &ver_text, BadgeTone::Accent);
 
     let content_x = nav_rect.right() + 10.0;
     let content_w = (width - PAD - content_x).max(200.0);
@@ -1642,11 +1644,11 @@ pub fn draw_settings_window(
     let tab = state.tab;
     let title_y = body_top;
     let td = crate::icon::icon_def(tab.icon_slot());
-    ui.glass(Rect::new(content_x, title_y + 1.0, 28.0, 28.0), 8.0, &p.glass.control_active);
-    ui.icon(td.icon, content_x + 14.0, title_y + 15.0, td.draw_size(), p.accent);
-    let lw = ui.measure(tab.label(), 16.0, SEMI);
-    ui.text_row(tab.label(), content_x + 36.0, title_y, lw + 12.0, 30.0, 16.0, SEMI, p.text, TextAlign::Leading);
-    let scroll_top = title_y + 36.0;
+    ui.glass(Rect::new(content_x, title_y + 0.0, 32.0, 32.0), 10.0, &p.glass.accent);
+    ui.icon(td.icon, content_x + 16.0, title_y + 16.0, td.draw_size(), p.accent_text);
+    let lw = ui.measure(tab.label(), 19.0, SEMI);
+    ui.text_row(tab.label(), content_x + 42.0, title_y, lw + 12.0, 32.0, 19.0, SEMI, p.text, TextAlign::Leading);
+    let scroll_top = title_y + 40.0;
     let scroll_h = (footer_y - 6.0 - scroll_top).max(80.0);
     let viewport = Rect::new(content_x, scroll_top, content_w, scroll_h);
     let w = (content_w - 10.0).max(200.0);
@@ -1767,7 +1769,7 @@ fn tab_appearance(
     w: f32,
 ) -> f32 {
     let inner_w = w - CARD_PAD * 2.0;
-    let desc = "「跟随系统」会读取 Windows 设置 › 个性化 › 颜色 中的应用模式，并在系统切换浅色/深色时实时更新启动器、设置页以及识别结果等原生窗口；主题强调色始终跟随 Windows 强调色（读取失败时回退品牌蓝）。顶栏月亮/太阳按钮会切换为固定的浅色或深色主题。";
+    let desc = "「跟随系统」会读取 Windows 设置 › 个性化 › 颜色 中的应用模式，并在系统切换浅色/深色时实时更新启动器、设置页以及识别结果等原生窗口；界面强调色固定使用 Ember 品牌珊瑚橙 → 琥珀金渐变，不随系统强调色变化。顶栏月亮/太阳按钮会切换为固定的浅色或深色主题。";
     let desc_h = wrapped_height(ui, desc, inner_w, 11.5, NORMAL);
     let h = CARD_PAD + 28.0 + 8.0 + desc_h + 10.0 + 28.0 + 10.0 + 18.0 + CARD_PAD;
     card(ui, p, x, y, w, h);
@@ -3169,9 +3171,9 @@ fn modal_glass_spec(p: &Palette) -> MaterialSpec {
     // 着色不透明度合到单张卡片上（深色顶 88/底 119，浅色顶 75/底 102），
     // 保持用户看到的低不透明度有色底板厚度不变，同时去掉最外圈边框容器。
     let (base, mix, top_a, bottom_a) = if dark {
-        ((22, 29, 48), 0.30, 88, 119)
+        ((24, 46, 72), 0.30, 88, 119)
     } else {
-        ((250, 252, 255), 0.14, 75, 102)
+        ((246, 252, 255), 0.14, 75, 102)
     };
     let top = mix_rgb(base, a1, mix);
     let bottom = mix_rgb(base, a2, mix);
@@ -3199,7 +3201,7 @@ fn modal_glass_spec(p: &Palette) -> MaterialSpec {
 fn modal_recessed_spec(p: &Palette) -> MaterialSpec {
     let dark = p.is_dark();
     let a1 = p.accent.to_rgba8();
-    let base = if dark { (18, 25, 42) } else { (255, 255, 255) };
+    let base = if dark { (16, 34, 56) } else { (255, 255, 255) };
     let top = mix_rgb(base, a1, if dark { 0.10 } else { 0.04 });
     let bottom = mix_rgb(base, a1, if dark { 0.06 } else { 0.02 });
     let factor = p.glass_opacity_factor();
