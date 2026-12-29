@@ -58,7 +58,7 @@ impl Harness {
 
 fn base_model(tab: SettingsTab) -> SettingsModel {
     SettingsModel {
-        version: "0.9.4".to_string(),
+        version: "0.9.5".to_string(),
         tab,
         tab_nonce: 1,
         status: Some(SettingsStatus { text: "设置已保存".to_string(), ok: true }),

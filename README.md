@@ -34,26 +34,17 @@ Craftools 是 **TopUtils · 顶尖工具**（[https://toputils.top](https://topu
 
 > 只保留线上最新版与当前待发布版；完整历史见 [docs/release-notes.md](docs/release-notes.md)。
 
+### v0.9.5 (2026-12-29)
+
+- 修复 LocalSend 接收文件失败：部分手机端客户端上传文件时使用分块传输（`Transfer-Encoding: chunked`），此前会被拒绝并提示 400；现在可正常接收文件，并校验实际大小与声明一致。
+- 升级 LocalSend 互传体验：接受接收请求后或开始发送文件时都会显示独立的进度窗口，展示当前文件、已传大小、总大小、速度与进度条，并支持取消；传输完成或失败后窗口保留结果，手动关闭才收起。
+- LocalSend 纯文字消息改为一次性接收：接受后直接复制到剪贴板并在窗口内预览，不再在接收目录保存为文本文件。
+
 ### v0.9.4 (2026-12-28)
 
 - 启动器搜索支持拼音、多关键字与模糊匹配：文件、应用、内置命令、书签与笔记均可按拼音全拼、首字母、首字母/全拼混合与多音字（如 `cq`→重庆、`lvse`→绿色）命中；空格分隔的多个关键字按 AND 匹配且顺序无关；支持单个 ASCII 单词内的缩略子序列（如 `pwsh`→PowerShell、`chn`→changelog）与长词的单字符错漏/替换/相邻换位（如 `reprot`→report）。结果按字面量 > 拼音 > 模糊分层排序，引号短语、路径与通配符仍按字面量匹配；不改变索引缓存格式与体积。
 - 修复检查更新失败：在同时发布 ARM64 与 x64 安装包时，旧更新器会误选 ARM64 压缩包并因校验清单缺少条目而报错。更新器现在按当前系统架构与安装方式选择对应升级包——便携版下载 ZIP 替换程序，exe 安装版静默运行新版安装包覆盖安装，MSI 安装版通过 Windows Installer 覆盖升级；下载后按对应架构的 `SHA256SUMS.txt` / `SHA256SUMS-arm64.txt` 校验，缺少对应安装包时拒绝更新而不会改用其他格式或架构。
 - 注意：v0.9.3 及更早版本内置的旧更新器仍受上述问题影响，从旧版本升级到 v0.9.4 请手动下载对应安装包；安装 v0.9.4 后，后续检查更新会自动选择正确安装包。
-
-### v0.9.3 (2026-12-28)
-
-- 界面渲染整体重构升级为原生 Direct2D / DirectComposition：启动器、设置页、视频编辑、独立预览与 OCR/二维码结果窗口统一改用原生窗口与硬件加速绘制，替换原有的 OpenGL 即时模式界面，窗口显示、拖动与滚动更流畅，高分屏文字与图标更清晰；隐藏窗口时自动释放图形设备与位图缓存，待机内存占用从约 230 MB 降至约 30 MB。
-- 修复设置页「快捷键」页的问题：快捷键列表不再放在独立滚动区域里，全部直接展示并随页面一起滚动，不再固定在窗口上被遮挡。
-- 快捷键设置移除「切换深色/浅色主题」与「退出 Craftools」两个可自定义动作（托盘菜单仍保留这些操作）。
-- 修复快捷键录制无法录入 Alt 组合键的问题：现在可以正常录制 Alt+F1 等带 Alt 的组合键。
-- Microsoft Store / MSIX 版 ARM64 安装包也内置 ONNX Runtime、PP-OCRv6 与 MI-GAN 运行时和模型（ARM64 版使用官方 ARM64 ONNX Runtime 二进制），设置页同样显示「已内置」。
-- 新增英文界面：系统语言不是简体中文时默认使用英文界面；设置页「外观」新增界面语言（跟随系统 / 简体中文 / English），切换立即生效并保存。启动器、设置页、预览、识别结果、托盘菜单与气泡通知、截图/录屏浮层及用户可见提示同步翻译，英文界面下窗口标题与快捷键提示一并切换。
-- 托盘右键菜单跟随系统浅色/深色应用主题与系统强调色，系统切换主题后菜单配色同步更新；修复深色主题下菜单外圈仍显示 1px 浅色边框的问题，并加入圆角；修复「保持唤醒」子菜单出现两个重复箭头的问题。
-- 优化冷启动：托盘图标与全局快捷键不再等待索引初始化、窗口线程和应用列表扫描，应用枚举移至后台并复用单次 COM 初始化，减少托盘图标迟迟不出现的等待。
-- 修复设置页「快捷键」页内容超出卡片底边的问题：托盘左键动作按钮换行后按实际高度计算卡片高度。
-- 修复从中文切换英文界面时设置窗口被自动隐藏的问题：切换界面语言不再关闭设置窗口，窗口标题同步更新为新语言。
-- 优化英文界面设置页布局：侧边栏按标签宽度自适应，背景外观、LocalSend、截图录屏、保持唤醒与视频编辑页的较长标签不再溢出或遮挡相邻控件，窄窗口下保持唤醒模式按钮换行后不再重叠。
-- 修复 OCR / 二维码识别结果窗口在较小窗口下的布局重叠：按可用高度压缩文本编辑区，为底部词语块区域保留空间并避免按钮遮挡。
 
 ## 目录结构
 
@@ -101,7 +92,7 @@ pwsh -NoProfile -File .\scripts\package-release.ps1
 pwsh -NoProfile -File .\scripts\package-release.ps1 -Mirror
 ```
 
-生成 `Output\Craftools-v0.9.4-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
+生成 `Output\Craftools-v0.9.5-win-x64.zip` 与 `Output\SHA256SUMS.txt`（更新器约定的资产名与校验文件）。
 `-Mirror` 只对本次 cargo 命令生效，不写入任何配置文件。
 
 ### NSIS 安装包（单用户，无需管理员权限）
@@ -114,7 +105,7 @@ pwsh -NoProfile -File .\scripts\build-installer.ps1
 pwsh -NoProfile -File .\scripts\build-installer.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.9.4-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
+生成 `Output\Craftools-v0.9.5-win-x64-setup.exe`：默认安装到 `%LOCALAPPDATA%\Programs\Craftools`，创建开始菜单/桌面快捷方式与 HKCU 卸载项；卸载时始终保留用户配置与笔记（`config`、`notes.json`），索引/组件包/日志/更新缓存由确认框询问后清理。安装/卸载前会自动结束运行中的 `Craftools.exe`，安装完成后自动启动（静默安装 `/S` 同样生效）；支持 `/S` 静默安装与 `/S _?=<dir>` 静默卸载。
 
 ### MSI 安装包（单用户，无需管理员权限）
 
@@ -132,7 +123,7 @@ pwsh -NoProfile -File .\scripts\build-msi.ps1
 pwsh -NoProfile -File .\scripts\build-msi.ps1 -SkipBuild
 ```
 
-生成 `Output\Craftools-v0.9.4-win-x64.msi`（并写入 `Output\SHA256SUMS.txt`）：采用 `Scope="perUser"` 的纯当前用户安装，默认目录同为 `%LOCALAPPDATA%\Programs\Craftools`，不请求管理员权限、不写 HKLM、不注册服务；创建开始菜单/桌面快捷方式与当前用户卸载项，安装/卸载前结束运行中的 `Craftools.exe`，安装完成后自动启动（`msiexec /i ... AUTOLAUNCH=0` 可关闭自动启动）。静默安装示例：`msiexec /i Craftools-v0.9.4-win-x64.msi /qn /norestart AUTOLAUNCH=0`。卸载只移除程序、快捷方式、卸载项与 HKCU Run 自启值，始终保留 `%LOCALAPPDATA%\Craftools` 下的配置、笔记、索引与组件包；从旧 NSIS 默认安装覆盖升级时会清理旧版 `Uninstall.exe`、开始菜单旧快捷方式与 HKCU 卸载项（自定义安装目录请先卸载旧版再安装 MSI）。可选参数 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 供 CI 尝试 ARM64 包（本机默认仍为 x64）。
+生成 `Output\Craftools-v0.9.5-win-x64.msi`（并写入 `Output\SHA256SUMS.txt`）：采用 `Scope="perUser"` 的纯当前用户安装，默认目录同为 `%LOCALAPPDATA%\Programs\Craftools`，不请求管理员权限、不写 HKLM、不注册服务；创建开始菜单/桌面快捷方式与当前用户卸载项，安装/卸载前结束运行中的 `Craftools.exe`，安装完成后自动启动（`msiexec /i ... AUTOLAUNCH=0` 可关闭自动启动）。静默安装示例：`msiexec /i Craftools-v0.9.5-win-x64.msi /qn /norestart AUTOLAUNCH=0`。卸载只移除程序、快捷方式、卸载项与 HKCU Run 自启值，始终保留 `%LOCALAPPDATA%\Craftools` 下的配置、笔记、索引与组件包；从旧 NSIS 默认安装覆盖升级时会清理旧版 `Uninstall.exe`、开始菜单旧快捷方式与 HKCU 卸载项（自定义安装目录请先卸载旧版再安装 MSI）。可选参数 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 供 CI 尝试 ARM64 包（本机默认仍为 x64）。
 
 ### MSIX 安装包（Microsoft Store）
 
@@ -149,7 +140,7 @@ pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild -PacksDir "$env:LOCALA
 pwsh -NoProfile -File .\scripts\build-msix.ps1 -SkipBuild -SkipRuntime
 ```
 
-生成 `Output\Craftools-v0.9.4-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`；可选 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 仅供 CI 尝试，本机默认仍是 x64）。**x64 与 ARM64 MSIX 默认都把运行时组件包（ONNX Runtime 1.20.1、PP-OCRv6 模型、MI-GAN 模型）打进包内 `Packs\<id>\<version>\`**：未传 `-PacksDir` 时从魔搭社区 `KrisShin/Craftools-Packs` 下载 3 个 zip 到 `target\packs-cache`，按内嵌 SHA-256 校验后解压，产物体积约 56 MB（解压后约 68 MB）；包内不再需要联网下载可执行 DLL，设置页组件包显示“已内置”且不提供卸载/导入入口，截图 OCR 直接加载包内 `onnxruntime.dll` 与模型。其他安装包（ZIP / NSIS / MSI）保持现有行为（按需安装到 `%LOCALAPPDATA%\Craftools\packs`，或本地 zip 导入）。魔搭 onnxruntime-cpu 组件包只有 x64 DLL，因此 **ARM64 MSIX 的 ONNX Runtime 改用 NuGet 官方 `Microsoft.ML.OnnxRuntime` 1.20.1 的 win-arm64 二进制**（同样按 `Packs\onnxruntime-cpu\1.20.1\` 摊平并附许可证，打包时校验 PE Machine 为 ARM64），PP-OCRv6 与 MI-GAN 模型沿用同一组件包。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；启动时只回读系统真实状态，不覆盖用户在系统「启动应用」里的开关；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。商店提交时需在描述开头披露内置的第三方运行时/模型及其许可证（ONNX Runtime MIT + ThirdPartyNotices、RapidOCR Apache-2.0、MI-GAN MIT；许可证文件已随 `Packs\` 内置于包）。
+生成 `Output\Craftools-v0.9.5-win-x64.msix`（并写入 `Output\SHA256SUMS.txt`；可选 `-Arch arm64 -ExePath <arm64 exe> -SkipBuild` 仅供 CI 尝试，本机默认仍是 x64）。**x64 与 ARM64 MSIX 默认都把运行时组件包（ONNX Runtime 1.20.1、PP-OCRv6 模型、MI-GAN 模型）打进包内 `Packs\<id>\<version>\`**：未传 `-PacksDir` 时从魔搭社区 `KrisShin/Craftools-Packs` 下载 3 个 zip 到 `target\packs-cache`，按内嵌 SHA-256 校验后解压，产物体积约 56 MB（解压后约 68 MB）；包内不再需要联网下载可执行 DLL，设置页组件包显示“已内置”且不提供卸载/导入入口，截图 OCR 直接加载包内 `onnxruntime.dll` 与模型。其他安装包（ZIP / NSIS / MSI）保持现有行为（按需安装到 `%LOCALAPPDATA%\Craftools\packs`，或本地 zip 导入）。魔搭 onnxruntime-cpu 组件包只有 x64 DLL，因此 **ARM64 MSIX 的 ONNX Runtime 改用 NuGet 官方 `Microsoft.ML.OnnxRuntime` 1.20.1 的 win-arm64 二进制**（同样按 `Packs\onnxruntime-cpu\1.20.1\` 摊平并附许可证，打包时校验 PE Machine 为 ARM64），PP-OCRv6 与 MI-GAN 模型沿用同一组件包。包清单声明 `windows.startupTask`（`TaskId=CraftoolsStartup`）：商店版「开机启动」开关走系统启动任务，可在「设置 > 应用 > 启动」中查看；启动时只回读系统真实状态，不覆盖用户在系统「启动应用」里的开关；商店版更新由 Microsoft Store 自动提供，界面不显示手动检查更新；写入 `%LOCALAPPDATA%\Craftools` 的数据会被系统重定向到 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Local\Craftools`。商店提交时需在描述开头披露内置的第三方运行时/模型及其许可证（ONNX Runtime MIT + ThirdPartyNotices、RapidOCR Apache-2.0、MI-GAN MIT；许可证文件已随 `Packs\` 内置于包）。
 
 本地侧载测试（参照 StatViewer 的 `install-msix-local.ps1`；未签名 MSIX 需管理员 PowerShell 写入本机信任存储，或开启开发者模式；脚本会校验清单 Identity Name/Publisher 是否与预占一致）：
 
@@ -198,7 +189,7 @@ push、pull_request 与手动触发均不会运行该工作流。MSIX 默认包�
 
 `GITHUB_TOKEN` 由 Actions 自动注入，无需手动添加；未配置 `ZOHO_MAIL_USER` / `ZOHO_MAIL_SECRET` 时邮件步骤只给出 warning 并跳过，不影响发布。邮件收件人固定为 `krisshin@qq.com`（脚本为根目录 `send-release-summary.ps1`）。
 
-## 当前实现与实测（v0.9.4）
+## 当前实现与实测（v0.9.5）
 
 > 用户可感知的版本变更见「近期更新」与 `docs/release-notes.md`；以下为各模块实现状态与实测数据汇总。
 
@@ -212,7 +203,7 @@ push、pull_request 与手动触发均不会运行该工作流。MSIX 默认包�
 - 界面重构（参考 Tools3000 产品形态，原创实现）：深色/浅色双主题（可切换并持久化，并可跟随 Windows 应用主题与系统强调色）、圆角卡片与强调色控件、命令面板式启动器（品牌头部、快捷操作栏、分类标签、文件类型彩色图标、行内打开/定位/复制路径、Toast 提示、状态徽章与扫描进度条）、左侧导航 + 分组卡片的设置页；内置 50 个自绘 SVG 图标。
 - 启动器增强：`app:` 开始菜单应用搜索、`cmd:` 内置命令（截图/贴图/录屏/保持唤醒/设置/主题/重建索引/检查更新/退出）、`bm:` 本地书签（设置页管理）、`content:` 文本文件内容全文检索（≤ 2 MB，有界扫描）；分类过滤（全部/文件/应用/命令/书签/笔记）；Tab 或 Space 打开/关闭独立预览窗口（启动器结果列表保持满宽，预览窗优先贴在启动器侧边并按屏幕剩余空间放大、置顶不抢焦点、可拖动）；结果图标通过 Windows Shell 提取文件默认打开应用图标/目录与应用图标（含 Store 打包应用徽标，失败回退内置图标）；快捷计算（算术表达式结果置顶，Enter 复制）；快捷笔记（`note:` 前缀查看/搜索/保存，缓存 `%LOCALAPPDATA%\Craftools\notes.json`；旧版已有笔记首次加载默认迁移为固定，固定笔记常驻搜索框下方标签条、点击标签即可解除固定并持久化，解除后仍保留在「笔记」分类与搜索中；点击「笔记」分类空查询列出全部笔记并按固定优先排序；设置页可删除/置顶/编辑多行详细描述，描述参与搜索并显示在结果行与固定标签悬停提示中，固定标签以高亮样式展示）；搜索框右侧「+笔记」将当前输入保存为普通笔记（不清空输入）；图钉按钮将当前输入直接保存为置顶笔记，置顶笔记常显在搜索结果顶部（关键词不匹配也保留），结果行与设置页可解除/重新置顶；修复 `app:` 前缀结果混入命令/书签/笔记；设置页索引仅保留索引状态、重建按钮与跳过搜索黑名单（排除规则），隐藏索引根目录；设置页快捷键列表固定行高垂直对齐；设置页新增「保留上一次搜索结果」开关（关闭后隐藏窗口即清空查询与结果）；顶栏与页脚更紧凑（字号、内边距与按钮尺寸缩小），页脚新增本程序内存占用（专用工作集，与任务管理器一致）显示；配置保存时同步写本地备份 `config.backup.json`，主配置丢失自动恢复，解析失败仍回退默认且不覆盖原文件；安装/升级/覆盖安装与卸载默认保留配置目录与 `notes.json`。
 - 补齐项：设置页显示“本次跳过 N 条排除项”、组件包本地 zip 离线导入、主题与保持唤醒配置持久化。
-- 互传与轻量界面：LocalSend 可识别文字消息（发送端单文件 `text/plain` + `preview` 原始 UTF-8 ≤64 KiB），接收前直接预览文字、接收后复制到剪贴板，普通文件保持原有接收流程并显示类型标签；接收确认改为按内容自适应高度的紧凑对话框（短文本约 640×289，解除设置页最小窗口限制后实际收缩到该尺寸，不再出现全屏黑色背景或下方灰块），深/浅主题均使用低不透明度主题着色玻璃背景；LocalSend 设置页与设备/进度卡片收紧间距（状态与总开关同行、设备名与端口同行、PIN 与确认同行）；托盘右键菜单内容与顺序不变，改为 24 DIP 自绘紧凑排版并使用系统原生菜单字体（按窗口 DPI 读取 `lfMenuFont`）；外观页新增「关闭通知模式」，关闭后任何操作不再弹出系统托盘气泡，并新增「背景外观」卡片的「背景不透明度」「背景模糊」滑块（默认 50% / 60%：两个滑块共同控制窗口最底层的背景层，深色底板黑灰、浅色底板灰白，背景模糊由 WinRT HostBackdrop 对窗口背后内容做实时模糊并连续显影，0% 关闭、1–100% 平滑增强，不再出现 0 透明到 1% 不透明的断层，也不启用不透明度固定的 DWM Acrylic/Mica 背板，实时跨窗口生效并写入 `config.json`）；隐藏窗口释放 D2D/D3D 设备与呈现目标，窗口位图/文本/图标缓存设 LRU 或字节上限并在切换/隐藏时清理。
+- 互传与轻量界面：LocalSend 可识别文字消息（发送端单文件 `text/plain` + `preview` 原始 UTF-8 ≤64 KiB），接收前直接预览文字、接受后一次性复制到剪贴板且不写入接收目录，普通文件保持原有接收流程并显示类型标签；服务端兼容手机端 chunked 上传；接收/发送均以紧凑进度窗口展示进度，完成后保留结果直到手动关闭；接收确认改为按内容自适应高度的紧凑对话框（短文本约 640×289，解除设置页最小窗口限制后实际收缩到该尺寸，不再出现全屏黑色背景或下方灰块），深/浅主题均使用低不透明度主题着色玻璃背景；LocalSend 设置页与设备/进度卡片收紧间距（状态与总开关同行、设备名与端口同行、PIN 与确认同行）；托盘右键菜单内容与顺序不变，改为 24 DIP 自绘紧凑排版并使用系统原生菜单字体（按窗口 DPI 读取 `lfMenuFont`）；外观页新增「关闭通知模式」，关闭后任何操作不再弹出系统托盘气泡，并新增「背景外观」卡片的「背景不透明度」「背景模糊」滑块（默认 50% / 60%：两个滑块共同控制窗口最底层的背景层，深色底板黑灰、浅色底板灰白，背景模糊由 WinRT HostBackdrop 对窗口背后内容做实时模糊并连续显影，0% 关闭、1–100% 平滑增强，不再出现 0 透明到 1% 不透明的断层，也不启用不透明度固定的 DWM Acrylic/Mica 背板，实时跨窗口生效并写入 `config.json`）；隐藏窗口释放 D2D/D3D 设备与呈现目标，窗口位图/文本/图标缓存设 LRU 或字节上限并在切换/隐藏时清理。
 - 健壮性修复：更新器强制按 zip 资产名校验 `SHA256SUMS.txt`（缺失即拒绝更新）并在替换/启动失败时回滚；索引落盘失败不再吞错、重扫失败保留 delta、目录读取失败不再误判为空目录、watcher 出错后自动重试；`content:` 全文检索改为有界并行扫描并保证 UTF-8 字符边界；组件包切换保留旧版本备份、zip/下载增加条目数与体积/压缩比上限；GDI 对象遵循 `HGDI_ERROR` 契约并在销毁前恢复；修复进入设置页鼠标悬停时因 egui 命中测试 NaN 矩形导致的闪退（设置卡片改用有限宽度、进度条不再申请无限宽度）。
 - 玻璃质感（原生 D2D/DComp）：窗口采用透明逐像素合成，深/浅主题统一低不透明度底板 + 底层 WinRT HostBackdrop 实时背景模糊（不再启用固定不透明度的 DWM Acrylic/Mica 背板，模糊与不透明度共同控制最底层背景层并按滑块百分比连续呈现；`DWMWA_USE_IMMERSIVE_DARK_MODE` 决定系统着色）；统一液态玻璃材质系统（`craftools-ui::material` + `Palette`）：清屏透明、整窗圆角玻璃底板，主窗口/次级面板/悬浮层/强调色/交互控件全部为中性低饱和半透明底色 + 细描边 + 轻顶部高光，暗色 window alpha 96–124、panel 74–98、floating 136–162，浅色 window alpha 96–124、panel 76–100、floating 138–166，桌面与下方窗口内容轻透出且文字可读；强调色读取 DWM 系统强调色（`HKCU\Software\Microsoft\Windows\DWM\AccentColor`，失败回退品牌蓝）派生渐变、选中控件、开关与焦点色，并跨线程同步所有原生窗口；搜索框、结果选中项、分类胶囊、设置导航与卡片、预览悬浮层、Toast、徽章、输入框、滑块与进度条、弹出菜单/工具提示以及截图工具栏与贴图窗统一使用同一套 Token；支持窗口淡入淡出、悬停/按压、选中/焦点与分页过渡；系统不支持透明合成时回退毛玻璃；空闲重绘限流约 15fps，动画仅在交互或过渡期间提高帧率。
 - 交互改进：全部 9 项全局动作热键（默认 4 项 + 可选 5 项）均可在设置页「快捷键」录制、清除或恢复默认并即时热重载（含可选动作 `drop`「开启/关闭 LocalSend」，默认不绑定；持久化到 `config.json`，`HotkeyConfig` 可选字段均 `#[serde(default)]`，旧配置兼容；修复 Windows 上录制 Ctrl 组合键误加 Win 修饰键的问题）；托盘菜单在窗口隐藏时用托盘气泡反馈操作结果，保持唤醒/录屏/区域录屏/OCR 均有可见提示；主界面顶栏、品牌区与状态栏空白处可直接拖动窗口（egui 拖动感应触发 `winutil::begin_window_drag`，主循环每帧 `tick_window_drag` 读取光标增量 `SetWindowPos`，不再进入阻塞重绘的系统模态移动循环，修复拖动卡顿与外部 ShowWindow 唤起时无法拖动的问题）；`app:` 扫描开始菜单 `.lnk` 之外额外扫描 `%LOCALAPPDATA%\Microsoft\WindowsApps\*.exe` 执行别名，并通过 Shell AppsFolder 枚举系统打包应用（按本地化名称显示「便笺」「终端」等，附带 Sticky Notes / Windows Terminal / 中文别名与包徽标，镜像执行别名与打包条目去重，AUMID 经 `IApplicationActivationManager` 启动并回退 `explorer.exe shell:AppsFolder\<AUMID>`），Microsoft Store 应用（如 Claude）与系统打包应用在「应用」与「全部」中可搜索，且查询排序中应用/命令优先于文件；中文 IME 组合期间空格选词/回车上屏不会误触发启动器动作；托盘右键可选功能「LocalSend」不再要求服务先启用或处于 Listening，勾选后常驻菜单并用勾选标记开启状态、点击直接切换开启/关闭（隐藏窗口时气泡反馈），绑定了全局热键时同列显示快捷键；托盘左键单击唤起主界面、右键「设置」直接弹出并置前设置页、右键「保持唤醒」主菜单项在已开启时直接显示当前选项（如「保持唤醒（30 分钟）」），二级菜单仅显示关闭/30 分钟/1 小时/2 小时/5 小时/永久并勾选当前项；选择时长立即生效且为单次修改，选择「关闭」只停止临时阻止并恢复系统电源行为、保留上次时长供下次一键恢复（不改动系统电源计划）；托盘右键「退出」可靠结束进程；启动后默认安静驻留托盘。
