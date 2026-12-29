@@ -178,7 +178,7 @@ cargo build --release -p craftools-app
 
 ## 16. 增量更新（2026-12-24 第九轮：更名 Craftools 与品牌）
 
-- 全局更名：crate 包/目录统一为 `craftools-*`，二进制与安装器/脚本/文档统一为 `Craftools`；索引 chunk MAGIC 改为 `CRFTCHK1`（8 字节），旧索引缓存自动重建；旧版 `%LOCALAPPDATA%\Tools10` 首次启动自动迁移到 `%LOCALAPPDATA%\Craftools`（新目录含用户数据不覆盖、仅零散文件时补齐缺失项，含 3 个单测）。
+- 全局更名：crate 包/目录统一为 `craftools-*`，二进制与安装器/脚本/文档统一为 `Craftools`；索引 chunk MAGIC 改为 `CRFTCHK1`（8 字节），旧索引缓存因 MAGIC 不匹配自动重建。
 - 品牌与图标：接入 TopUtils 品牌，窗口标题/托盘/通知/顶栏显示 `Craftools · TopUtils`，关于页展示品牌图标、`TopUtils · 顶尖工具` 与官网链接；新 logo 生成 16–1024 多分辨率 PNG 与 9 帧 ICO（带 TopUtils 右下角标）；`build.rs` 调用 Windows SDK `rc.exe` 嵌入图标资源（ID 1）与 VERSIONINFO，窗口/任务栏/托盘共用，界面内嵌 64px 品牌图标；不新增依赖。
 - 验证：`cargo test --workspace` 152 通过（7 ignored），`cargo clippy --workspace --all-targets` 无 error；调试版 exe 资源与版本信息已核对。
 
@@ -262,7 +262,7 @@ cargo build --release -p craftools-app
 ## 28. 增量更新（2026-12-24 第二十一轮：内存占用口径统一为专用工作集）
 
 - 页脚与状态栏内存显示由总工作集（218.1 MB，含共享 DLL/驱动代码与索引 mmap）改为 `PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize` 专用工作集，与任务管理器「内存」列一致（真机实测 129.4 MB）；无该字段时回退总工作集。
-- 重新规划优化项（按 129.4 MB 基准）：低风险项为预览纹理按显示尺寸降采样、截图浮层减少一份全屏缓冲、缩略图/Shell 图标缓存上限与旧 `.t10c` 清理；索引 CRC 校验延迟可降低总工作集与启动耗时但不直接降低任务管理器数字；替换 OpenGL 渲染后端需 L3 确认与探针，是唯一可能显著降低驱动私有内存（当前专用工作集中最大未知项）与 GPU 专用显存（86.2 MB）的方向；字体换小字号可省约 9.5 MB 但影响观感。
+- 重新规划优化项（按 129.4 MB 基准）：低风险项为预览纹理按显示尺寸降采样、截图浮层减少一份全屏缓冲、缩略图/Shell 图标缓存上限；索引 CRC 校验延迟可降低总工作集与启动耗时但不直接降低任务管理器数字；替换 OpenGL 渲染后端需 L3 确认与探针，是唯一可能显著降低驱动私有内存（当前专用工作集中最大未知项）与 GPU 专用显存（86.2 MB）的方向；字体换小字号可省约 9.5 MB 但影响观感。
 - 验证：`cargo test --workspace` 211 通过（7 ignored；新增 `reported_memory_is_private_working_set_not_total_working_set` 校验专用工作集 >0 且严格小于总工作集），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（无新增告警）；尚未人工验证页脚在真机界面显示 129 MB 级数值（未运行 GUI 自动化）。
 
 ## 29. 增量更新（2026-12-24 第二十二轮：低风险内存优化第一版）
@@ -270,7 +270,7 @@ cargo build --release -p craftools-app
 - 预览纹理上限 `preview::MAX_TEX_DIM` 2048 → 1024：图片、视频帧、PDF 与 BGRA 预览统一限制最长边，降低大图预览纹理/`ColorImage` 峰值（约 16.8 MB → 4.2 MB 量级）。
 - 截图浮层删除预计算 `dark` 整屏缓冲，改为 `compose_back` 每帧用 `dim_screen_into` 从原图直接写入后台 DIB；全屏缓冲由 3 份减为 2 份（2560×1440 省约 14.1 MB，4K 约 33.2 MB）。
 - Shell 图标缓存（256 项）与胶片条源视频缓存（32 源）加入 LRU 上限，`start_filmstrip` 清理不在时间轴上的源。
-- `cleanup_chunks_dir` 清理遗留 `.t10c` 旧索引文件（约 33 MB 磁盘），保留 manifest 引用 chunk 与无关文件。
+- `cleanup_chunks_dir` 清理未被 manifest 引用的 `.craftoolsc` 与 `.tmp` 残留文件，保留 manifest 引用 chunk 与无关文件。
 - 验证：`cargo test --workspace` 216 通过（7 ignored；新增 5 个测试），`cargo check --workspace`、`cargo clippy --workspace --all-targets` 无 error（无新增告警）；尚未人工验证截图浮层拖动帧率/压暗效果、1024 预览清晰度与真机内存数值（未运行 GUI 自动化）。
 
 ## 30. 增量更新（2026-12-24 第二十三轮：glow 探针结论与系统字体只读映射）

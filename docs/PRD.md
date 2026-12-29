@@ -107,7 +107,6 @@ C:\ProgramData\Microsoft\Windows\Containers
 | 截图默认目录 | `%USERPROFILE%\Pictures\Craftools\Screenshots\` |
 | 录屏默认目录 | `%USERPROFILE%\Videos\Craftools\Recordings\` |
 
-> 旧版项目名 `Tools10` 的数据目录 `%LOCALAPPDATA%\Tools10` 会在 Craftools 首次启动时自动迁移到 `%LOCALAPPDATA%\Craftools`；若新目录已存在则保持原状不覆盖。
 
 ## 7. 性能与体积预算（本机实测基准）
 
