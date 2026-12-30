@@ -483,6 +483,76 @@ fn matched_apps_render_in_top_tile_row_and_files_stay_in_list_below() {
 }
 
 #[test]
+fn app_row_uses_left_right_while_down_jumps_to_first_list_row() {
+    let app = |name: &str| LauncherRow {
+        kind: RowKind::App,
+        glyph: LauncherGlyph::App,
+        name: name.to_string(),
+        shell_icon: None,
+        ..Default::default()
+    };
+    let file = |name: &str| LauncherRow {
+        kind: RowKind::File,
+        glyph: LauncherGlyph::Doc,
+        name: name.to_string(),
+        detail: r"C:\Code".to_string(),
+        shell_icon: None,
+        ..Default::default()
+    };
+    let mut model = base_model();
+    model.query = "code".to_string();
+    model.items = vec![
+        app("微信"),
+        app("WorkBu…"),
+        app("ChatGPT"),
+        file("code.log"),
+        file("code.txt"),
+    ];
+    model.pinned_notes.clear();
+    model.status = None;
+    let mut h = Harness::new(model);
+    h.idle();
+    assert_eq!(h.state.visible_items, vec![0, 1, 2, 3, 4]);
+    assert_eq!(h.state.visible_app_count, 3);
+
+    // 应用行内左右切换选中，且不把搜索框光标带走。
+    h.state.editor.set_selection(2, 2);
+    h.keys(vec![key_down(0x27, false, false)]); // Right
+    assert_eq!(h.state.selected, 1);
+    assert_eq!(h.take_commands(), vec![LauncherCommand::SelectItem(1)]);
+    assert_eq!(h.state.editor.caret(), 2, "应用行左右切换不应移动搜索框光标");
+    h.keys(vec![key_down(0x27, false, false)]);
+    assert_eq!(h.state.selected, 2);
+    h.take_commands();
+    h.keys(vec![key_down(0x27, false, false)]); // 已在最后一个应用
+    assert_eq!(h.state.selected, 2);
+    assert!(h.take_commands().is_empty());
+    h.keys(vec![key_down(0x25, false, false)]); // Left
+    assert_eq!(h.state.selected, 1);
+    assert_eq!(h.take_commands(), vec![LauncherCommand::SelectItem(1)]);
+
+    // 下键从当前应用直接跳到下方列表第一项（不经过同排右侧应用）。
+    h.keys(vec![key_down(0x28, false, false)]);
+    assert_eq!(h.state.selected, 3);
+    assert_eq!(h.take_commands(), vec![LauncherCommand::SelectItem(3)]);
+    // 列表内上下逐项移动，左右键不改变选中。
+    h.keys(vec![key_down(0x28, false, false)]);
+    assert_eq!(h.state.selected, 4);
+    h.take_commands();
+    h.keys(vec![key_down(0x25, false, false)]);
+    assert_eq!(h.state.selected, 4);
+    assert!(h.take_commands().is_empty());
+    assert_eq!(h.state.editor.caret(), 1, "列表内左右键交还搜索框移动光标");
+    // 列表首项按上键回到上次选中的应用。
+    h.keys(vec![key_down(0x26, false, false)]);
+    assert_eq!(h.state.selected, 3);
+    h.take_commands();
+    h.keys(vec![key_down(0x26, false, false)]);
+    assert_eq!(h.state.selected, 1);
+    assert_eq!(h.take_commands(), vec![LauncherCommand::SelectItem(1)]);
+}
+
+#[test]
 fn app_tile_row_shows_at_most_one_row_of_ten_icons() {
     let mut model = base_model();
     model.query = "app".to_string();

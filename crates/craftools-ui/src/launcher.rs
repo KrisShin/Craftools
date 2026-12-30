@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_C, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+    VK_C, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 
 use crate::color::Color;
@@ -359,8 +360,12 @@ pub struct LauncherState {
     pub last_app_rects: Vec<Rect>,
     pub last_list_viewport: Rect,
     /// 当前帧可见条目在 `LauncherModel::items` 中的原始下标顺序（应用格子在前，列表在后），
-    /// 键盘上下移动与点击都以该顺序为准，隐藏的超额应用不参与导航。
+    /// 键盘导航与点击都以该顺序为准，隐藏的超额应用不参与导航。
     pub visible_items: Vec<usize>,
+    /// `visible_items` 前缀中应用格子的数量：`visible_items[..visible_app_count]` 为顶部一行应用。
+    pub visible_app_count: usize,
+    /// 最近一次选中的应用格子原始下标，从列表首项按上键时回到它，而不是丢回第一个应用。
+    pub last_app_selected: Option<usize>,
 }
 
 impl Default for LauncherState {
@@ -389,7 +394,20 @@ impl LauncherState {
             last_app_rects: Vec::new(),
             last_list_viewport: Rect::default(),
             visible_items: Vec::new(),
+            visible_app_count: 0,
+            last_app_selected: None,
         }
+    }
+
+    /// 条目下标是否位于当前帧顶部应用格子行。
+    pub fn is_visible_app(&self, index: usize) -> bool {
+        self.visible_app_count <= self.visible_items.len()
+            && self.visible_items[..self.visible_app_count].contains(&index)
+    }
+
+    /// 当前选中项是否位于顶部应用格子行（左右键此时用于切换应用）。
+    pub fn selected_on_app_row(&self) -> bool {
+        self.is_visible_app(self.selected)
     }
 
     pub fn take_commands(&mut self) -> Vec<LauncherCommand> {
@@ -634,6 +652,65 @@ pub fn visible_item_order(items: &[LauncherRow], app_cap: usize) -> Vec<usize> {
     out
 }
 
+/// 键盘导航方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavDirection {
+    Left,
+    Right,
+    Down,
+    Up,
+    PageDown,
+    PageUp,
+}
+
+/// 计算导航键按下后的选中项原始下标。
+///
+/// 顶部应用格子是一整行而不是一列：选中应用时左右键在应用之间切换，下键/PageDown
+/// 直接跳到下方列表第一项（不再逐格穿过同一排应用）；选中列表项时上下/翻页只在非应用
+/// 条目间移动，从列表首项按上键回到上次选中的应用（无记录或已不可见时回到首个应用）。
+/// 左右键不作用于列表，返回当前项以免抢占搜索框光标移动。
+pub fn navigate_selection(
+    visible_items: &[usize],
+    app_count: usize,
+    last_app: Option<usize>,
+    selected: usize,
+    direction: NavDirection,
+    page: usize,
+) -> Option<usize> {
+    let app_count = app_count.min(visible_items.len());
+    let apps = &visible_items[..app_count];
+    let list = &visible_items[app_count..];
+    if let Some(pos) = apps.iter().position(|&i| i == selected) {
+        let next = match direction {
+            NavDirection::Left => pos.saturating_sub(1),
+            NavDirection::Right => (pos + 1).min(apps.len() - 1),
+            NavDirection::Down | NavDirection::PageDown => {
+                return Some(list.first().copied().unwrap_or(selected));
+            }
+            NavDirection::Up | NavDirection::PageUp => pos,
+        };
+        return Some(apps[next]);
+    }
+    let Some(pos) = list.iter().position(|&i| i == selected) else {
+        return visible_items.first().copied();
+    };
+    let last = list.len() - 1;
+    let next = match direction {
+        NavDirection::Down => (pos + 1).min(last),
+        NavDirection::Up if pos == 0 => {
+            if let Some(app) = last_app.filter(|a| apps.contains(a)) {
+                return Some(app);
+            }
+            return apps.first().copied();
+        }
+        NavDirection::Up => pos - 1,
+        NavDirection::PageDown => (pos + page).min(last),
+        NavDirection::PageUp => pos.saturating_sub(page),
+        NavDirection::Left | NavDirection::Right => pos,
+    };
+    Some(list[next])
+}
+
 fn row_actions_for(kind: RowKind, pinned: bool) -> Vec<(RowAction, IconSlot, bool)> {
     // (action, icon slot, danger)
     match kind {
@@ -743,6 +820,8 @@ pub fn draw_launcher_window(
     } else {
         state.selected = model.selected.min(n_items.saturating_sub(1));
     }
+    // 选中应用行时左右键用于切换应用，编辑器在绘制阶段移动的光标要在按键处理时还原。
+    let editor_selection_before_render = (state.editor.anchor(), state.editor.caret());
 
     // 2) 顶栏：去掉整条面板边框，改做扁平品牌头部 + 顶部珊瑚→琥珀能量线，减少框线堆叠。
     let avail_w = (width - PAD * 2.0).max(40.0);
@@ -989,6 +1068,7 @@ pub fn draw_launcher_window(
 
     let body = Rect::new(inner.x, body_y, inner.w, (inner.bottom() - body_y).max(40.0));
     state.visible_items.clear();
+    state.visible_app_count = 0;
     state.last_app_rects.clear();
     if let Some(ne) = &model.note_editor {
         // 笔记内嵌编辑面板
@@ -1244,8 +1324,12 @@ pub fn draw_launcher_window(
             .map(|(i, _)| i)
             .collect();
         state.visible_items = visible_item_order(&model.items, cols);
+        state.visible_app_count = app_indices.len();
         if !state.visible_items.is_empty() && !state.visible_items.contains(&state.selected) {
             state.selected = state.visible_items[0];
+        }
+        if state.selected_on_app_row() {
+            state.last_app_selected = Some(state.selected);
         }
         let selected_idx = state.selected.min(n_items - 1);
         let mut list_top = body.y;
@@ -1307,6 +1391,7 @@ pub fn draw_launcher_window(
                     state.push(LauncherCommand::ActivateItem(item_idx));
                 } else if it.clicked {
                     state.selected = item_idx;
+                    state.last_app_selected = Some(item_idx);
                     state.list_mode = true;
                     state.pending_selection = Some(item_idx);
                     state.push(LauncherCommand::SelectItem(item_idx));
@@ -1589,6 +1674,8 @@ pub fn draw_launcher_window(
     let mut esc = false;
     let mut down = false;
     let mut up = false;
+    let mut left = false;
+    let mut right = false;
     let mut pgdn = false;
     let mut pgup = false;
     let mut enter = false;
@@ -1633,6 +1720,8 @@ pub fn draw_launcher_window(
         }
         if plain && !recent_commit {
             match *vk {
+                v if v == VK_LEFT.0 as u32 => left = true,
+                v if v == VK_RIGHT.0 as u32 => right = true,
                 v if v == VK_DOWN.0 as u32 => down = true,
                 v if v == VK_UP.0 as u32 => up = true,
                 v if v == VK_NEXT.0 as u32 => pgdn = true,
@@ -1652,25 +1741,48 @@ pub fn draw_launcher_window(
         return;
     }
     let page = 8usize;
-    if down || up || pgdn || pgup {
+    // 左右键只在选中应用行时参与导航；选中列表项时让搜索框编辑器继续处理光标移动。
+    let on_app_row = state.selected_on_app_row();
+    let direction = if down {
+        Some(NavDirection::Down)
+    } else if up {
+        Some(NavDirection::Up)
+    } else if pgdn {
+        Some(NavDirection::PageDown)
+    } else if pgup {
+        Some(NavDirection::PageUp)
+    } else if left && on_app_row {
+        Some(NavDirection::Left)
+    } else if right && on_app_row {
+        Some(NavDirection::Right)
+    } else {
+        None
+    };
+    if let Some(direction) = direction {
         state.list_mode = true;
-        let vis = state.visible_items.clone();
-        if !vis.is_empty() {
-            let cur = vis.iter().position(|&i| i == state.selected).unwrap_or(0);
-            let last = vis.len() - 1;
-            let next = if down {
-                (cur + 1).min(last)
-            } else if up {
-                cur.saturating_sub(1)
-            } else if pgdn {
-                (cur + page).min(last)
-            } else {
-                cur.saturating_sub(page)
-            };
-            state.selected = vis[next];
-            state.pending_selection = Some(state.selected);
-            state.scroll_to_selected = true;
-            state.push(LauncherCommand::SelectItem(state.selected));
+        if let Some(next) = navigate_selection(
+            &state.visible_items,
+            state.visible_app_count,
+            state.last_app_selected,
+            state.selected,
+            direction,
+            page,
+        ) {
+            if matches!(direction, NavDirection::Left | NavDirection::Right) {
+                // 应用行左右切换已消费该按键，撤销编辑器在绘制阶段移动的光标。
+                state
+                    .editor
+                    .set_selection(editor_selection_before_render.0, editor_selection_before_render.1);
+            }
+            if next != state.selected {
+                state.selected = next;
+                if state.is_visible_app(next) {
+                    state.last_app_selected = Some(next);
+                }
+                state.pending_selection = Some(next);
+                state.scroll_to_selected = true;
+                state.push(LauncherCommand::SelectItem(next));
+            }
         }
     }
     if tab || space {
@@ -2002,6 +2114,46 @@ mod tests {
         assert_eq!(order, vec![0, 1, 2, 4], "超出单排上限的应用隐藏，文件全部保留");
         assert_eq!(items[order[0]].name, "微信");
         assert_eq!(items[order[1]].name, "Weixin");
+    }
+
+    #[test]
+    fn app_row_left_right_switches_apps_and_down_jumps_to_first_list_item() {
+        // 可见顺序：应用原始下标 [0, 2] 在顶部一行，非应用列表 [1, 3] 在下方。
+        let vis = [0usize, 2, 1, 3];
+        let nav = |selected, dir| navigate_selection(&vis, 2, Some(2), selected, dir, 8);
+        assert_eq!(nav(0, NavDirection::Right), Some(2));
+        assert_eq!(nav(2, NavDirection::Right), Some(2), "到最后一个应用后保持不动");
+        assert_eq!(nav(2, NavDirection::Left), Some(0));
+        assert_eq!(nav(0, NavDirection::Left), Some(0), "到第一个应用后保持不动");
+        assert_eq!(nav(0, NavDirection::Down), Some(1), "下键直接跳到下方列表第一项");
+        assert_eq!(nav(2, NavDirection::Down), Some(1), "无论停在哪个应用，下键都到列表第一项");
+        assert_eq!(nav(2, NavDirection::Up), Some(2), "应用行上键不离开应用行");
+        assert_eq!(nav(2, NavDirection::PageDown), Some(1));
+    }
+
+    #[test]
+    fn list_navigation_skips_apps_and_returns_to_last_selected_app() {
+        let vis = [0usize, 2, 1, 3, 5, 7];
+        let nav = |selected, dir| navigate_selection(&vis, 2, Some(2), selected, dir, 2);
+        assert_eq!(nav(1, NavDirection::Down), Some(3));
+        assert_eq!(nav(3, NavDirection::Left), Some(3), "列表内左右键不改变选中");
+        assert_eq!(nav(3, NavDirection::Right), Some(3));
+        assert_eq!(nav(1, NavDirection::Up), Some(2), "列表首项按上键回到上次选中的应用");
+        assert_eq!(navigate_selection(&vis, 2, None, 1, NavDirection::Up, 2), Some(0));
+        assert_eq!(
+            navigate_selection(&vis, 2, Some(99), 1, NavDirection::Up, 2),
+            Some(0),
+            "记录的应用已不在当前应用行时回到首个应用"
+        );
+        assert_eq!(nav(1, NavDirection::PageDown), Some(5));
+        assert_eq!(nav(5, NavDirection::PageUp), Some(1));
+    }
+
+    #[test]
+    fn app_row_without_list_keeps_selection_on_down_and_up() {
+        let vis = [0usize, 1];
+        assert_eq!(navigate_selection(&vis, 2, None, 1, NavDirection::Down, 8), Some(1));
+        assert_eq!(navigate_selection(&vis, 2, None, 1, NavDirection::Up, 8), Some(1));
     }
 
     #[test]
