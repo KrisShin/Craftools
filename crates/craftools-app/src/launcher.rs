@@ -745,9 +745,9 @@ fn content_search(
     items
 }
 
-/// 常用命中次数换算为可抵消的匹配等级：1–2 次抵消 1 级，3–5 次抵消 2 级，6 次及以上抵消 3 级。
-/// 封顶 3 级：既能抵消精确/前缀/子串等相邻匹配层级，又不会让历史习惯完全压过类型分组
-/// （频繁使用的文件不会越过同查询命中的应用，置顶笔记也始终在最前）。
+/// 常用命中次数换算为同类型组内可抵消的匹配等级：1–2 次抵消 1 级，3–5 次抵消 2 级，
+/// 6 次及以上抵消 3 级。未达 [`USAGE_PROMOTE_COUNT`] 时只在同类型组内提升，
+/// 不越过置顶笔记与计算器，也不会跨过类型分组。
 pub fn usage_boost(count: u32) -> u8 {
     match count {
         0 => 0,
@@ -756,6 +756,11 @@ pub fn usage_boost(count: u32) -> u8 {
         _ => 3,
     }
 }
+
+/// 条目累计打开/执行达到该次数后进入「常用优先」层：命中查询时排在除置顶笔记与计算器外的
+/// 所有结果之前，同层按累计次数降序。此前加权只在同类型组内生效，精确匹配的文件夹
+/// （文件组 1）因此永远压在反复打开的 exe（文件组 2）之上，次数再多也升不到第一位。
+pub const USAGE_PROMOTE_COUNT: u32 = 6;
 
 /// 综合查询入口：支持 `app:` / `cmd:` / `bm:` / `note:` / `content:` 前缀、快捷计算与分类过滤；
 /// `usage` 提供常用命中统计时对结果加权排序，为 `None` 时保持纯匹配度排序。
@@ -971,8 +976,15 @@ pub fn query_items(
         });
     }
 
-    // 先按动作类型分组（应用/命令优先），组内再按精确/前缀/子串/拼音/模糊匹配程度排序；
-    // 相同类型组内用常用命中次数抵消部分匹配等级，常选的条目因此上移到更靠前的位置。
+    sort_query_items(&mut items, needle, usage);
+    items.truncate(limit);
+    items
+}
+
+/// 对候选结果排序：置顶笔记最前、计算器结果紧随其后；累计使用达到 [`USAGE_PROMOTE_COUNT`]
+/// 的常用项进入「常用优先」层跨类型分组前置；其余先按动作类型分组（应用/命令优先），
+/// 组内再按精确/前缀/子串/拼音/模糊匹配程度排序，并用常用命中次数抵消部分匹配等级。
+fn sort_query_items(items: &mut [LauncherItem], needle: &str, usage: Option<&UsageStats>) {
     items.sort_by_cached_key(|it| {
         let rank = craftools_index::match_text_query(&[&it.name], needle).unwrap_or(7);
         let kind_order = match it.kind {
@@ -1004,17 +1016,27 @@ pub fn query_items(
             .zip(it.usage_key())
             .map_or(0, |(stats, key)| stats.count(&key));
         let effective_rank = i32::from(rank) - i32::from(usage_boost(count));
+        // 计算器结果固定最前（-2），其次常用优先层（-1），再按普通类型分组（0..=2）。
+        let promoted = it.kind != ItemKind::Calculator && count >= USAGE_PROMOTE_COUNT;
+        let priority_group = if it.kind == ItemKind::Calculator {
+            -2
+        } else if promoted {
+            -1
+        } else {
+            kind_group
+        };
+        // 非常用优先项该位恒为 0，排序行为与原先一致；优先层内部先按累计次数降序。
+        let promoted_count = if promoted { count } else { 0 };
         (
             pin_group,
-            kind_group,
+            priority_group,
+            std::cmp::Reverse(promoted_count),
             effective_rank,
             std::cmp::Reverse(count.min(12)),
             rank,
             kind_order,
         )
     });
-    items.truncate(limit);
-    items
 }
 
 /// 命中时随常用统计保存的条目展示快照。
@@ -1555,6 +1577,95 @@ mod tests {
         assert_eq!(usage_boost(5), 2);
         assert_eq!(usage_boost(6), 3);
         assert_eq!(usage_boost(1000), 3);
+    }
+
+    fn ranking_item(
+        kind: ItemKind,
+        name: &str,
+        path: &str,
+        is_dir: bool,
+        pinned: bool,
+    ) -> LauncherItem {
+        LauncherItem {
+            kind,
+            name: name.to_string(),
+            detail: String::new(),
+            path: PathBuf::from(path),
+            is_dir,
+            size: 0,
+            modified: 0,
+            icon: Icon::File,
+            command: None,
+            previewable: false,
+            note_action: None,
+            pinned,
+            clipboard_text: None,
+        }
+    }
+
+    #[test]
+    fn repeatedly_opened_file_overtakes_exact_folder_only_after_promotion_threshold() {
+        let mut items = vec![
+            ranking_item(ItemKind::File, "rust", "C:/fake/rust", true, false),
+            ranking_item(
+                ItemKind::File,
+                "rustdesk_xxx.exe",
+                "C:/fake/rustdesk_xxx.exe",
+                false,
+                false,
+            ),
+        ];
+        sort_query_items(&mut items, "rust", None);
+        assert_eq!(items[0].name, "rust", "未使用时精确匹配文件夹在前");
+
+        let mut usage = UsageStats::default();
+        for _ in 0..(USAGE_PROMOTE_COUNT - 1) {
+            usage.record("file:c:/fake/rustdesk_xxx.exe", 1);
+        }
+        sort_query_items(&mut items, "rust", Some(&usage));
+        assert_eq!(items[0].name, "rust", "低于阈值只在组内提升，不越过精确匹配文件夹");
+
+        let mut items = vec![
+            ranking_item(ItemKind::App, "Rust", "C:/fake/Rust.exe", false, false),
+            ranking_item(ItemKind::File, "rust", "C:/fake/rust", true, false),
+            ranking_item(
+                ItemKind::File,
+                "rustdesk_xxx.exe",
+                "C:/fake/rustdesk_xxx.exe",
+                false,
+                false,
+            ),
+        ];
+        usage.record("file:c:/fake/rustdesk_xxx.exe", 1);
+        sort_query_items(&mut items, "rust", Some(&usage));
+        assert_eq!(
+            items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["rustdesk_xxx.exe", "Rust", "rust"],
+            "达到阈值后进入常用优先层，排在应用与精确匹配文件夹之前"
+        );
+    }
+
+    #[test]
+    fn promoted_usage_items_sort_by_count_and_never_pass_pinned_notes_or_calculator() {
+        let mut items = vec![
+            ranking_item(ItemKind::File, "rust-a.exe", "C:/fake/rust-a.exe", false, false),
+            ranking_item(ItemKind::File, "rust-b.exe", "C:/fake/rust-b.exe", false, false),
+            ranking_item(ItemKind::Note, "rust 置顶笔记", "note:1", false, true),
+            ranking_item(ItemKind::Calculator, "3", "", false, false),
+        ];
+        let mut usage = UsageStats::default();
+        for _ in 0..USAGE_PROMOTE_COUNT {
+            usage.record("file:c:/fake/rust-a.exe", 1);
+        }
+        for _ in 0..(USAGE_PROMOTE_COUNT + 4) {
+            usage.record("file:c:/fake/rust-b.exe", 1);
+        }
+        sort_query_items(&mut items, "rust", Some(&usage));
+        assert_eq!(
+            items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["rust 置顶笔记", "3", "rust-b.exe", "rust-a.exe"],
+            "置顶笔记与计算器结果留在最前，常用优先层内按累计次数降序"
+        );
     }
 
     #[test]
