@@ -5,17 +5,19 @@
 #   pwsh -NoProfile -File tools/make_site_images/scripts/make_store_posters.ps1 -Preset logos
 # Presets:
 #   all      -> wide 1920x1080 (main + settings), portrait 720x1080 (main),
-#               square 1080x1080 (settings) and logos 300 / 150 / 70 px wide
+#               square 1080x1080 (settings), compact 584x800 (main)
+#               and logos 300 / 150 / 70 px wide
 #   wide     -> 1920x1080 main + settings posters
 #   portrait -> 720x1080 main poster
 #   square   -> 1080x1080 settings poster
+#   compact  -> 584x800 main poster
 #   logos    -> logo PNGs at 300 / 150 / 70 px width
 # Requires Windows PowerShell 7 with System.Drawing (built-in on Windows).
 [CmdletBinding()]
 param(
     [string]$ImagesDir = "site_images",
     [string]$OutDir = "",
-    [ValidateSet("all", "wide", "portrait", "square", "logos")]
+    [ValidateSet("all", "wide", "portrait", "square", "compact", "logos")]
     [string]$Preset = "all",
     [int[]]$LogoWidths = @(300, 150, 70)
 )
@@ -35,6 +37,7 @@ New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 $launcherShot = Join-Path $imagesDir "craftools-screenshot-launcher-dark.png"
 $settingsShot = Join-Path $imagesDir "craftools-screenshot-settings-dark.png"
+$shortcutsShot = Join-Path $imagesDir "craftools-screenshot-settings-shortcuts-dark.png"
 $logoSrc = Join-Path $root "assets\icons\craftools-1024.png"
 if (-not (Test-Path $logoSrc)) {
     $logoSrc = Join-Path $root "assets\icons\craftools-256.png"
@@ -42,6 +45,7 @@ if (-not (Test-Path $logoSrc)) {
 $needShots = $Preset -ne "logos"
 $needInputs = @($logoSrc)
 if ($needShots) { $needInputs += @($launcherShot, $settingsShot) }
+if ($Preset -in @("all", "wide")) { $needInputs += @($shortcutsShot) }
 foreach ($need in $needInputs) {
     if (-not (Test-Path $need)) {
         throw "missing input $need - run tools/make_site_images/scripts/make_site_images.ps1 first"
@@ -121,9 +125,9 @@ function Draw-Paragraph($g, [string]$text, $font, $color, [single]$x, [single]$y
 function Draw-Pills($g, [string[]]$labels, $font, [single]$x, [single]$y, [single]$maxW, [single]$h, [single]$gap, [single]$padRatio = 0.72) {
     $cx = $x
     $cy = $y
-    $fill = [System.Drawing.Color]::FromArgb(30, 255, 255, 255)
-    $border = [System.Drawing.Color]::FromArgb(60, 255, 255, 255)
-    $textColor = [System.Drawing.Color]::FromArgb(235, 241, 245, 249)
+    $fill = [System.Drawing.Color]::FromArgb(26, 255, 186, 80)
+    $border = [System.Drawing.Color]::FromArgb(70, 255, 140, 96)
+    $textColor = [System.Drawing.Color]::FromArgb(238, 255, 236, 226)
     $pad = [single]($h * $padRatio)
     foreach ($label in $labels) {
         $sz = Measure-Text $g $label $font
@@ -183,14 +187,14 @@ function Draw-Eyebrow($g, [string]$text, [single]$x, [single]$y, [single]$fontSi
     $eyebrowFont = New-Font "Microsoft YaHei UI" $fontSize $true
     $eySize = Measure-Text $g $text $eyebrowFont
     $eyW = [single]([math]::Ceiling($eySize.Width) + 44)
-    Fill-Rounded $g $x $y $eyW $h ($h / 2) ([System.Drawing.Color]::FromArgb(46, 96, 165, 250))
-    Stroke-Rounded $g $x $y $eyW $h ($h / 2) ([System.Drawing.Color]::FromArgb(120, 125, 211, 252)) 1.2
+    Fill-Rounded $g $x $y $eyW $h ($h / 2) ([System.Drawing.Color]::FromArgb(40, 255, 112, 80))
+    Stroke-Rounded $g $x $y $eyW $h ($h / 2) ([System.Drawing.Color]::FromArgb(130, 255, 160, 96)) 1.2
     $dot = [single]($h * 0.27)
-    $dotBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 125, 211, 252))
+    $dotBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 255, 186, 80))
     $g.FillEllipse($dotBrush, [single]($x + 16), [single]($y + ($h - $dot) / 2), $dot, $dot)
     $dotBrush.Dispose()
     $th = Measure-Text $g $text $eyebrowFont
-    Draw-Text $g $text $eyebrowFont ([System.Drawing.Color]::FromArgb(255, 191, 219, 254)) ([single]($x + 34)) ([single]($y + ($h - $th.Height) / 2))
+    Draw-Text $g $text $eyebrowFont ([System.Drawing.Color]::FromArgb(255, 255, 224, 190)) ([single]($x + 34)) ([single]($y + ($h - $th.Height) / 2))
     $eyebrowFont.Dispose()
 }
 
@@ -213,7 +217,7 @@ function Draw-ScreenshotCard($g, $img, [single]$x, [single]$y, [single]$w, [sing
     $g.DrawImage($img, [System.Drawing.RectangleF]::new($x, $y, $w, $h))
     $g.ResetClip()
     $clip.Dispose()
-    Stroke-Rounded $g $x $y $w $h $r ([System.Drawing.Color]::FromArgb(90, 255, 255, 255)) 2
+    Stroke-Rounded $g $x $y $w $h $r ([System.Drawing.Color]::FromArgb(125, 255, 140, 96)) 2
     Stroke-Rounded $g ($x + 1) ($y + 1) ($w - 2) ($h - 2) ($r - 1) ([System.Drawing.Color]::FromArgb(40, 0, 0, 0)) 1
     return $h
 }
@@ -238,7 +242,7 @@ function Draw-Footer($g, [single]$x, [single]$y, [single]$fontSize, [string]$lef
     $urlFont = New-Font "Microsoft YaHei UI" $fontSize $true
     $url = "toputils.top/craftools"
     $usz = Measure-Text $g $url $urlFont
-    Draw-Text $g $url $urlFont ([System.Drawing.Color]::FromArgb(255, 125, 211, 252)) ([single]($rightEdge - $usz.Width)) $y
+    Draw-Text $g $url $urlFont ([System.Drawing.Color]::FromArgb(255, 255, 186, 80)) ([single]($rightEdge - $usz.Width)) $y
     $urlFont.Dispose()
 }
 
@@ -251,16 +255,26 @@ function New-PosterCanvas([int]$W, [int]$H) {
     $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
     $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAlias
     $rect = [System.Drawing.Rectangle]::new(0, 0, $W, $H)
+    # Ember palette: obsidian plum base with coral / amber glows, matching the v0.9.6 UI.
     $bg = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
         $rect,
-        [System.Drawing.Color]::FromArgb(255, 7, 14, 30),
-        [System.Drawing.Color]::FromArgb(255, 15, 32, 66),
+        [System.Drawing.Color]::FromArgb(255, 18, 12, 16),
+        [System.Drawing.Color]::FromArgb(255, 36, 19, 23),
         35.0)
     $g.FillRectangle($bg, $rect)
     $bg.Dispose()
-    Draw-Glow $g ([single]($W * 0.82)) ([single]($H * 0.18)) ([single]([math]::Max($W, $H) * 0.58)) ([System.Drawing.Color]::FromArgb(88, 45, 212, 191))
-    Draw-Glow $g ([single]($W * 0.18)) ([single]($H * 0.92)) ([single]([math]::Max($W, $H) * 0.54)) ([System.Drawing.Color]::FromArgb(96, 59, 130, 246))
-    Draw-Glow $g ([single]($W * 0.66)) ([single]($H * 0.70)) ([single]([math]::Max($W, $H) * 0.46)) ([System.Drawing.Color]::FromArgb(66, 139, 92, 246))
+    Draw-Glow $g ([single]($W * 0.86)) ([single]($H * 0.08)) ([single]([math]::Max($W, $H) * 0.62)) ([System.Drawing.Color]::FromArgb(92, 255, 112, 80))
+    Draw-Glow $g ([single]($W * 0.12)) ([single]($H * 0.96)) ([single]([math]::Max($W, $H) * 0.58)) ([System.Drawing.Color]::FromArgb(78, 255, 186, 80))
+    Draw-Glow $g ([single]($W * 0.62)) ([single]($H * 0.72)) ([single]([math]::Max($W, $H) * 0.46)) ([System.Drawing.Color]::FromArgb(54, 190, 70, 110))
+    # Top brand energy line: coral to amber.
+    $lineRect = [System.Drawing.RectangleF]::new(0, 0, $W, 6)
+    $lineBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
+        $lineRect,
+        [System.Drawing.Color]::FromArgb(255, 255, 112, 80),
+        [System.Drawing.Color]::FromArgb(255, 255, 186, 80),
+        0.0)
+    $g.FillRectangle($lineBrush, $lineRect)
+    $lineBrush.Dispose()
     return @($bmp, $g)
 }
 
@@ -270,49 +284,117 @@ if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
     $script:Version = $Matches[1]
 }
 
-# ---------- 1920x1080 landscape ----------
-function Draw-PosterWide([string]$eyebrow, [string[]]$accentLines, [string[]]$headlineLines, [string]$desc, [string[]]$pills, [string]$caption, $shot, $logo, [string]$outPath) {
+function Draw-GradientText($g, [string]$text, $font, [single]$x, [single]$y) {
+    $sz = Measure-Text $g $text $font
+    $rect = [System.Drawing.RectangleF]::new($x, $y, [single]($sz.Width + 12), [single]($sz.Height + 6))
+    $brush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
+        $rect,
+        [System.Drawing.Color]::FromArgb(255, 255, 112, 80),
+        [System.Drawing.Color]::FromArgb(255, 255, 186, 80),
+        0.0)
+    $g.DrawString($text, $font, $brush, [System.Drawing.PointF]::new($x, $y), $script:Typo)
+    $brush.Dispose()
+}
+
+function Draw-FeatureTile($g, [string]$title, [string]$body, [single]$x, [single]$y, [single]$w, [single]$h) {
+    Fill-Rounded $g $x $y $w $h 16 ([System.Drawing.Color]::FromArgb(30, 255, 236, 226))
+    Stroke-Rounded $g $x $y $w $h 16 ([System.Drawing.Color]::FromArgb(52, 255, 150, 96)) 1.2
+    # Left coral-to-amber accent bar.
+    $barRect = [System.Drawing.RectangleF]::new($x + 14, $y + 16, 4, $h - 32)
+    $barBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
+        $barRect,
+        [System.Drawing.Color]::FromArgb(255, 255, 112, 80),
+        [System.Drawing.Color]::FromArgb(255, 255, 186, 80),
+        90.0)
+    $g.FillRectangle($barBrush, $barRect)
+    $barBrush.Dispose()
+    $titleFont = New-Font "Microsoft YaHei UI" 20 $true
+    Draw-Text $g $title $titleFont ([System.Drawing.Color]::FromArgb(255, 255, 242, 232)) ($x + 30) ($y + 10)
+    $titleFont.Dispose()
+    $bodyFont = New-Font "Microsoft YaHei UI" 13.5 $false
+    Draw-Text $g $body $bodyFont ([System.Drawing.Color]::FromArgb(205, 226, 200, 188)) ($x + 30) ($y + 43)
+    $bodyFont.Dispose()
+}
+
+function Draw-StoreBadge($g, [string]$text, [single]$rightEdge, [single]$y, [single]$fontSize, [single]$h) {
+    $font = New-Font "Microsoft YaHei UI" $fontSize $true
+    $sz = Measure-Text $g $text $font
+    $w = [single]([math]::Ceiling($sz.Width) + 48)
+    $x = [single]($rightEdge - $w)
+    $path = New-RoundedRect $x $y $w $h ($h / 2)
+    $brush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
+        [System.Drawing.RectangleF]::new($x, $y, $w, $h),
+        [System.Drawing.Color]::FromArgb(255, 255, 112, 80),
+        [System.Drawing.Color]::FromArgb(255, 255, 186, 80),
+        0.0)
+    $g.FillPath($brush, $path)
+    $brush.Dispose()
+    $path.Dispose()
+    $th = Measure-Text $g $text $font
+    Draw-Text $g $text $font ([System.Drawing.Color]::FromArgb(235, 38, 18, 14)) ([single]($x + ($w - $th.Width) / 2)) ([single]($y + ($h - $th.Height) / 2))
+    $font.Dispose()
+}
+
+# ---------- 1920x1080 landscape (Ember redesign) ----------
+function Draw-PosterWide([string]$eyebrow, [string[]]$accentLines, [string[]]$headlineLines, [string]$desc, $tiles, [string[]]$pills, [string]$badge, [string]$caption, $shot, $logo, [string]$outPath) {
     $W = 1920
     $H = 1080
     $canvas = New-PosterCanvas $W $H
     $bmp = $canvas[0]
     $g = $canvas[1]
     try {
-        Draw-Brand $g $logo $script:Version 96 76 64 36 16 ($W - 96)
+        Draw-Brand $g $logo $script:Version 96 62 60 34 15 ($W - 96)
+        Draw-StoreBadge $g $badge ($W - 96) 74 17 40
         $left = 96
-        $colW = 600
-        Draw-Eyebrow $g $eyebrow $left 218 17 38
-        $y = 288
-        $accentFont = New-Font "Microsoft YaHei UI" 76 $true
-        foreach ($line in $accentLines) {
-            Draw-Text $g $line $accentFont ([System.Drawing.Color]::FromArgb(255, 125, 211, 252)) $left $y
-            $y += 92
+        $colW = 620
+        Draw-Eyebrow $g $eyebrow $left 184 17 38
+        $y = 244
+        if ($accentLines.Count -gt 0) {
+            $accentFont = New-Font "Microsoft YaHei UI" 70 $true
+            foreach ($line in $accentLines) {
+                Draw-GradientText $g $line $accentFont $left ([single]$y)
+                $y += 84
+            }
+            $accentFont.Dispose()
         }
-        $accentFont.Dispose()
-        $headFont = New-Font "Microsoft YaHei UI" 64 $true
+        $headFont = New-Font "Microsoft YaHei UI" 58 $true
         foreach ($line in $headlineLines) {
-            Draw-Text $g $line $headFont ([System.Drawing.Color]::FromArgb(255, 248, 250, 252)) $left $y
-            $y += 78
+            Draw-Text $g $line $headFont ([System.Drawing.Color]::FromArgb(255, 255, 244, 236)) $left ([single]$y)
+            $y += 70
         }
         $headFont.Dispose()
-        $y += 10
-        $descFont = New-Font "Microsoft YaHei UI" 22 $false
-        Draw-Paragraph $g $desc $descFont ([System.Drawing.Color]::FromArgb(225, 148, 163, 184)) $left $y $colW 120
-        $y += 96
+        $y += 12
+        $descFont = New-Font "Microsoft YaHei UI" 21 $false
+        Draw-Paragraph $g $desc $descFont ([System.Drawing.Color]::FromArgb(220, 226, 198, 184)) $left $y $colW 96
+        $y += 88
         $descFont.Dispose()
-        $pillFont = New-Font "Microsoft YaHei UI" 18 $false
-        $null = Draw-Pills $g $pills $pillFont $left ($y + 12) $colW 42 12
+        $tileW = [single](($colW - 14) / 2)
+        $tileH = 78
+        $tileGap = 14
+        $tx = $left
+        for ($i = 0; $i -lt $tiles.Count; $i++) {
+            $col = $i % 2
+            $row = [math]::Floor($i / 2)
+            Draw-FeatureTile $g $tiles[$i][0] $tiles[$i][1] ([single]($tx + $col * ($tileW + $tileGap))) ([single]($y + $row * ($tileH + $tileGap))) $tileW $tileH
+        }
+        $rows = [math]::Ceiling($tiles.Count / 2)
+        $y += $rows * ($tileH + $tileGap) + 12
+        $pillFont = New-Font "Microsoft YaHei UI" 16.5 $false
+        $pillsBottom = Draw-Pills $g $pills $pillFont $left ([single]$y) $colW 38 10
         $pillFont.Dispose()
 
-        $shotW = 1120
+        $shotW = 1080
         $shotH = [single]($shotW * $shot.Height / $shot.Width)
-        $shotX = $W - $shotW - 76
+        $shotX = $W - $shotW - 72
         $shotY = [single](($H - $shotH) / 2 + 8)
         $drawnH = Draw-CardWithCaption $g $shot $caption $shotX $shotY $shotW 22 15
         if ($shotY + $drawnH -gt $H - 40) {
             throw "wide screenshot card overflows the canvas bottom (y=$($shotY + $drawnH))"
         }
-        Draw-Footer $g $left ($H - 70) 18 "免费 · MIT 开源 · 无账号 · 无遥测 · 不请求管理员权限" ($W - 96)
+        if ($pillsBottom -gt $H - 92) {
+            throw "wide text column overlaps the footer (pills end at $pillsBottom)"
+        }
+        Draw-Footer $g $left ($H - 66) 18 "免费 · MIT 开源 · 无账号 · 无遥测 · 不请求管理员权限" ($W - 96)
         $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
         Write-Host "  $(Split-Path $outPath -Leaf)  (${W}x${H})"
     }
@@ -336,7 +418,7 @@ function Draw-PosterPortrait([string]$eyebrow, [string[]]$accentLines, [string[]
         $y = 186
         $accentFont = New-Font "Microsoft YaHei UI" 50 $true
         foreach ($line in $accentLines) {
-            Draw-Text $g $line $accentFont ([System.Drawing.Color]::FromArgb(255, 125, 211, 252)) $pad $y
+            Draw-Text $g $line $accentFont ([System.Drawing.Color]::FromArgb(255, 255, 186, 80)) $pad $y
             $y += 60
         }
         $accentFont.Dispose()
@@ -390,7 +472,7 @@ function Draw-PosterSquare([string]$eyebrow, [string[]]$accentLines, [string[]]$
         $y = 160
         $accentFont = New-Font "Microsoft YaHei UI" 46 $true
         foreach ($line in $accentLines) {
-            Draw-Text $g $line $accentFont ([System.Drawing.Color]::FromArgb(255, 125, 211, 252)) $pad $y
+            Draw-Text $g $line $accentFont ([System.Drawing.Color]::FromArgb(255, 255, 186, 80)) $pad $y
             $y += 54
         }
         $accentFont.Dispose()
@@ -405,22 +487,84 @@ function Draw-PosterSquare([string]$eyebrow, [string[]]$accentLines, [string[]]$
         Draw-Paragraph $g $desc $descFont ([System.Drawing.Color]::FromArgb(225, 148, 163, 184)) $pad $y ($W - 2 * $pad) 72
         $y += 62
         $descFont.Dispose()
-        $pillFont = New-Font "Microsoft YaHei UI" 15.5 $false
+        $pillFont = New-Font "Microsoft YaHei UI" 14.5 $false
         $pillsBottom = Draw-Pills $g $pills $pillFont $pad $y ($W - 2 * $pad) 36 8 0.55
         $pillFont.Dispose()
 
-        $shotW = [single]($W - 2 * 96)
+        $shotW = [single]($W - 2 * 130)
         $shotH = [single]($shotW * $shot.Height / $shot.Width)
-        $shotX = 96
+        $shotX = 130
         $shotY = [single]($H - 66 - $shotH)
-        if ($shotY - $pillsBottom -lt 22) {
-            throw "square layout overlap: pills end at $pillsBottom, card starts at $shotY"
+        if ($shotY - ($capSize + 16) - 12 - $pillsBottom -lt 14) {
+            throw "square layout overlap: pills end at $pillsBottom, caption starts at $($shotY - $capSize - 28)"
         }
         $drawnH = Draw-CardWithCaption $g $shot $caption $shotX $shotY $shotW 20 14
         if ($shotY + $drawnH -gt $H - 28) {
             throw "square screenshot card overflows the canvas bottom"
         }
         Draw-Footer $g $pad ($H - 44) 14 "免费 · MIT 开源 · 无账号 · 无遥测 · 不请求管理员权限" ($W - $pad)
+        $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
+        Write-Host "  $(Split-Path $outPath -Leaf)  (${W}x${H})"
+    }
+    finally {
+        $g.Dispose()
+        $bmp.Dispose()
+    }
+}
+
+# ---------- 584x800 compact portrait ----------
+function Draw-PosterCompact([string]$eyebrow, [string[]]$accentLines, [string[]]$headlineLines, [string]$desc, $tiles, [string[]]$pills, [string]$caption, $shot, $logo, [string]$outPath) {
+    $W = 584
+    $H = 800
+    $pad = 36
+    $canvas = New-PosterCanvas $W $H
+    $bmp = $canvas[0]
+    $g = $canvas[1]
+    try {
+        Draw-Brand $g $logo $script:Version $pad 28 44 26 12 ($W - $pad)
+        Draw-Eyebrow $g $eyebrow $pad 92 13 30
+        $y = 130
+        $accentFont = New-Font "Microsoft YaHei UI" 40 $true
+        foreach ($line in $accentLines) {
+            Draw-GradientText $g $line $accentFont $pad ([single]$y)
+            $y += 48
+        }
+        $accentFont.Dispose()
+        $headFont = New-Font "Microsoft YaHei UI" 32 $true
+        foreach ($line in $headlineLines) {
+            Draw-Text $g $line $headFont ([System.Drawing.Color]::FromArgb(255, 255, 244, 236)) $pad ([single]$y)
+            $y += 40
+        }
+        $headFont.Dispose()
+        $y += 4
+        $descFont = New-Font "Microsoft YaHei UI" 13.5 $false
+        Draw-Paragraph $g $desc $descFont ([System.Drawing.Color]::FromArgb(222, 226, 198, 184)) $pad $y ($W - 2 * $pad) 48
+        $y += 44
+        $descFont.Dispose()
+        $pillFont = New-Font "Microsoft YaHei UI" 12 $false
+        $pillsBottom = Draw-Pills $g $pills $pillFont $pad ([single]$y) ($W - 2 * $pad) 28 8 0.6
+        $pillFont.Dispose()
+        $tileW = [single](($W - 2 * $pad - 10) / 2)
+        $tileH = 48
+        $tileY = [single]($pillsBottom + 10)
+        for ($i = 0; $i -lt $tiles.Count; $i++) {
+            Draw-FeatureTile $g $tiles[$i][0] $tiles[$i][1] ([single]($pad + $i * ($tileW + 10))) $tileY $tileW $tileH
+        }
+        if ($tiles.Count -gt 0) { $tileY = [single]($tileY + $tileH) }
+
+        $shotW = [single]($W - 2 * 40)
+        $shotH = [single]($shotW * $shot.Height / $shot.Width)
+        $shotX = 40
+        $shotY = [single]($H - 42 - $shotH)
+        $capTop = [single]($shotY - (13 + 16) - 12)
+        if ($capTop - $tileY -lt 10) {
+            throw "compact layout overlap: content ends at $tileY, caption starts at $capTop"
+        }
+        $drawnH = Draw-CardWithCaption $g $shot $caption $shotX $shotY $shotW 16 13
+        if ($shotY + $drawnH -gt $H - 32) {
+            throw "compact screenshot card overflows the canvas bottom"
+        }
+        Draw-Footer $g $pad ($H - 34) 11 "免费 · MIT 开源 · 无账号 · 无遥测 · 不请求管理员权限" ($W - $pad)
         $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
         Write-Host "  $(Split-Path $outPath -Leaf)  (${W}x${H})"
     }
@@ -481,17 +625,38 @@ try {
         $settingsPair = Import-Image $settingsShot
         $settingsImg = $settingsPair[0]
         $settingsMs = $settingsPair[1]
+        $shortcutsPair = $null
+        $shortcutsImg = $null
+        $shortcutsMs = $null
+        if ($Preset -in @("all", "wide")) {
+            $shortcutsPair = Import-Image $shortcutsShot
+            $shortcutsImg = $shortcutsPair[0]
+            $shortcutsMs = $shortcutsPair[1]
+        }
         try {
-            $mainDesc = "输入关键词即搜即得，选中结果按 Tab 直接预览；`n截图标注、屏幕录屏、视频剪辑与 OCR 取字一站完成。"
-            $mainDescCompact = "输入关键词即搜即得，按 Tab 直接预览；`n截图、录屏、视频剪辑与 OCR 取字一站完成。"
-            $mainPills = @("文件秒搜", "快速预览", "截图标注", "录屏剪辑", "OCR 取字", "二维码识别", "LocalSend 互传", "保持唤醒", "深色 / 浅色主题")
-            $settingsDesc = "搜索索引、截图录屏、视频编辑、LocalSend、`n保持唤醒、组件包、快捷键与主题外观统一管理，`n修改即时保存。"
+            $mainDesc = "拼音与模糊匹配，选中结果按 Tab 直接预览；`n截图标注、OCR 取字、录屏剪辑与 LocalSend 一站完成。"
+            $mainDescCompact = "拼音与模糊匹配，按 Tab 直接预览；`n截图、OCR、录屏剪辑与 LocalSend 一站完成。"
+            $mainPills = @("文件秒搜", "快速预览", "截图标注", "录屏剪辑", "OCR 取字", "二维码识别", "LocalSend 互传", "保持唤醒", "找鼠标", "Ember 余烬玻璃")
+            $mainTiles = @(
+                @("秒搜启动器", "拼音 · 模糊匹配 · 毫秒响应"),
+                @("独立预览窗口", "图片 · 文档 · 压缩包"),
+                @("截图与 OCR", "滚动长截图 · 内置 PP-OCRv6"),
+                @("找鼠标", "连按 3 次 Ctrl 聚光灯定位")
+            )
+            $settingsDesc = "搜索索引、截图与录屏、视频编辑、LocalSend、`n保持唤醒、组件包、快捷键与外观主题，修改即时保存。"
             $settingsDescCompact = "搜索索引、截图录屏、视频编辑、LocalSend、`n保持唤醒、组件包、快捷键与主题外观统一管理。"
-            $settingsPills = @("搜索索引", "截图与录屏", "视频编辑", "LocalSend", "保持唤醒", "组件包", "快捷键", "主题外观")
+            $settingsPills = @("搜索索引", "截图与录屏", "视频编辑", "LocalSend", "保持唤醒", "组件包", "快捷键")
+            $settingsTiles = @(
+                @("找鼠标", "默认连按 3 次 Ctrl · 可改绑可关闭"),
+                @("Ember 余烬玻璃", "珊瑚橙 → 琥珀金渐变主题"),
+                @("10 个设置页签", "索引 · 录屏 · 互传 · 组件包"),
+                @("商店版内置 OCR", "ONNX Runtime + PP-OCRv6 + MI-GAN")
+            )
+            $storeBadge = "已上架 Microsoft Store"
 
             if ($Preset -in @("all", "wide")) {
-                Draw-PosterWide "离线优先 · 本地索引 · 毫秒响应" @("Alt + Space") @("秒搜电脑里的一切") $mainDesc $mainPills "启动器 · 搜索结果" $launcherImg $logo (Join-Path $OutDir "craftools-store-poster-main-1920x1080.png")
-                Draw-PosterWide "原生设置中心 · 全部本机生效" @() @("所有功能，", "一个设置页搞定") $settingsDesc $settingsPills "设置 · 搜索索引" $settingsImg $logo (Join-Path $OutDir "craftools-store-poster-settings-1920x1080.png")
+                Draw-PosterWide "离线优先 · 本地索引 · 毫秒响应" @("Alt + Space") @("秒搜电脑里的一切") $mainDesc $mainTiles $mainPills $storeBadge "启动器 · 搜索结果" $launcherImg $logo (Join-Path $OutDir "craftools-store-poster-main-1920x1080.png")
+                Draw-PosterWide "原生设置中心 · 10 个页签 · 全部本机生效" @() @("所有功能，", "一个设置页搞定") $settingsDesc $settingsTiles $settingsPills $storeBadge "设置 · 快捷键与找鼠标" $shortcutsImg $logo (Join-Path $OutDir "craftools-store-poster-settings-1920x1080.png")
             }
             if ($Preset -in @("all", "portrait")) {
                 Draw-PosterPortrait "离线优先 · 本地索引 · 毫秒响应" @("Alt + Space") @("秒搜电脑里的一切") $mainDescCompact $mainPills "启动器 · 搜索结果" $launcherImg $logo (Join-Path $OutDir "craftools-store-poster-main-720x1080.png")
@@ -499,10 +664,20 @@ try {
             if ($Preset -in @("all", "square")) {
                 Draw-PosterSquare "原生设置中心 · 全部本机生效" @() @("所有功能，", "一个设置页搞定") $settingsDescCompact $settingsPills "设置 · 搜索索引" $settingsImg $logo (Join-Path $OutDir "craftools-store-poster-settings-1080x1080.png")
             }
+            if ($Preset -in @("all", "compact")) {
+                $compactDesc = "拼音与模糊匹配，按 Tab 直接预览；`n截图、OCR、录屏剪辑与 LocalSend 一站完成。"
+                $compactPills = @("文件秒搜", "快速预览", "OCR 取字", "录屏剪辑", "找鼠标")
+                $compactTiles = @(
+                    @("Ember 余烬玻璃", "珊瑚橙 → 琥珀金渐变"),
+                    @("商店版内置 OCR", "PP-OCRv6 · 自动更新")
+                )
+                Draw-PosterCompact "离线优先 · 本地索引 · 毫秒响应" @("Alt + Space") @("秒搜电脑里的一切") $compactDesc $compactTiles $compactPills "启动器 · 搜索结果" $launcherImg $logo (Join-Path $OutDir "craftools-store-poster-main-584x800.png")
+            }
         }
         finally {
             $launcherImg.Dispose(); $launcherMs.Dispose()
             $settingsImg.Dispose(); $settingsMs.Dispose()
+            if ($shortcutsImg) { $shortcutsImg.Dispose(); $shortcutsMs.Dispose() }
         }
         if ($Preset -eq "all") {
             Write-Host "logos: $($LogoWidths -join ', ')"

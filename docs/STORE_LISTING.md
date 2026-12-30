@@ -126,6 +126,7 @@ LocalSend 局域网互传与保持唤醒。
 | 商店宣传图 · 设置界面（1920×1080 横版） | `store/craftools-store-poster-settings-1920x1080.png` |
 | 商店宣传图 · 主界面竖屏（720×1080） | `store/craftools-store-poster-main-720x1080.png` |
 | 商店宣传图 · 设置界面方形（1080×1080） | `store/craftools-store-poster-settings-1080x1080.png` |
+| 商店宣传图 · 主界面紧凑竖版（584×800） | `store/craftools-store-poster-main-584x800.png` |
 | 商店 Logo（透明 PNG，宽 300 / 150 / 70） | `store/logos/craftools-logo-300.png`、`craftools-logo-150.png`、`craftools-logo-70.png` |
 | 补充原始界面截图 | `craftools-screenshot-launcher-{dark,light}.png`、`craftools-screenshot-settings-<tab>-{dark,light}.png`（10 个页签）、`craftools-screenshot-preview-<markdown\|image\|text>-{dark,light}.png`、`craftools-screenshot-recognize-<ocr\|qr>-{dark,light}.png` |
 

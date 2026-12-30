@@ -89,7 +89,7 @@ pwsh -NoProfile -File tools/make_site_images/scripts/make_site_images.ps1 -Build
 产出在 `site_images/`（已 gitignore）。官网 `/craftools/` 只引用
 `launcher-dark/light` 与 `settings-dark/light` 四个文件名，改名或新增图片时同步改页面里的展示位。
 
-## 生成 Microsoft Store 宣传海报（1920×1080）
+## 生成 Microsoft Store 宣传海报（多尺寸）
 
 在出完界面截图后执行：
 
@@ -98,7 +98,7 @@ pwsh -NoProfile -File tools/make_site_images/scripts/make_store_posters.ps1
 ```
 
 参数：`-ImagesDir`（默认 `site_images`）、`-OutDir`（默认 `<ImagesDir>\store`）、
-`-Preset all|wide|portrait|square|logos`（默认 `all`）、`-LogoWidths`（默认 `300,150,70`）。
+`-Preset all|wide|portrait|square|compact|logos`（默认 `all`）、`-LogoWidths`（默认 `300,150,70`）。
 脚本用 System.Drawing 合成不透明 24 位 PNG，输出到 `site_images\store\`：
 
 | 文件 | 素材 | 尺寸 | 用途 |
@@ -107,15 +107,15 @@ pwsh -NoProfile -File tools/make_site_images/scripts/make_store_posters.ps1
 | `craftools-store-poster-settings-1920x1080.png` | 设置页截图（`settings-dark`，搜索索引页） | 1920×1080 | 设置界面横版商店宣传图 |
 | `craftools-store-poster-main-720x1080.png` | 启动器截图 | 720×1080 | 主界面竖屏宣传图 |
 | `craftools-store-poster-settings-1080x1080.png` | 设置页截图 | 1080×1080 | 设置界面方形宣传图 |
+| `craftools-store-poster-main-584x800.png` | 启动器截图 + Ember / 商店版 OCR 卡片 | 584×800 | 主界面紧凑竖版商店宣传图 |
 | `logos/craftools-logo-300.png` | `assets\icons\craftools-1024.png` | 300×300 | 商店 Logo（透明圆角，`-Preset logos` 或 `all`） |
 | `logos/craftools-logo-150.png` | 同上 | 150×150 | 商店 Logo |
 | `logos/craftools-logo-70.png` | 同上 | 70×70 | 商店 Logo |
 
-海报版式：深蓝渐变 + 青色/紫色光晕背景，左上品牌 Logo 与版本号（读取 `Cargo.toml` 的
-`version`），卖点标题、说明与功能标签，以及带圆角与阴影的真实界面截图卡片（横版为左文右图，
-竖屏与方形为上文下图），底部为信任说明与官网地址。海报里的标题/卖点文案在脚本各
+海报版式：紫黑曜石渐变 + 珊瑚橙 / 琥珀金光晕背景与顶部渐变能量线（与 v0.9.6 Ember 余烬玻璃界面一致），左上品牌 Logo 与版本号（读取 `Cargo.toml` 的
+`version`），右上「已上架 Microsoft Store」徽章；横版左侧为卖点标题、说明、2×2 功能卡片（秒搜、预览、截图 OCR、找鼠标 / 找鼠标、Ember 主题、10 个页签、商店版内置 OCR）与功能标签，右侧为带暖色描边与阴影的真实界面截图卡片，设置海报使用「快捷键与找鼠标」页签；竖屏与方形为上文下图，底部为信任说明与官网地址。海报里的标题/卖点文案在脚本各
 `Draw-Poster*` 调用处维护；涉及功能增减时同步更新，不要写应用未提供的能力。
-`-Preset wide` / `portrait` / `square` 可单独重出某一版式，`-Preset logos` 只重出 Logo。
+`-Preset wide` / `portrait` / `square` / `compact` 可单独重出某一版式，`-Preset logos` 只重出 Logo。宽版海报新增依赖 `site_images/craftools-screenshot-settings-shortcuts-dark.png`（由 `make_site_images.ps1` 一并生成）。
 
 Microsoft Store 截图要求（提交前自查）：PNG、不含透明通道、至少 1366×768、推荐 1920×1080
 （16:9）；画面必须来自真实应用界面——两张海报均以真实界面离屏渲染图为素材，可直接上传；
