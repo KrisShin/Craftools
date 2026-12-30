@@ -117,7 +117,7 @@ cargo build --release -p craftools-app
 
 ## 8. 增量更新（2026-12-23，v0.1.0 tag 之后）
 
-- 界面重构（见 `docs/release-notes.md`「未发布」）：命令面板式启动器、深/浅双主题、DWM 亚克力 + 液态玻璃高光、设置页左侧导航 + 分组卡片；内置 SVG 图标由 25 个扩充到 41 个。
+- 界面重构（见 `docs/release-notes.md`）：命令面板式启动器、深/浅双主题、DWM 亚克力 + 液态玻璃高光、设置页左侧导航 + 分组卡片；内置 SVG 图标由 25 个扩充到 41 个。
 - 启动器增强：`app:` / `cmd:` / `bm:` / `content:` 前缀搜索与分类过滤、Tab/Space 打开独立预览窗口；4 个全局热键可自定义并热重载、中文 IME 组合期防误触、托盘右键二级菜单。
 - 打包：新增 NSIS 单用户安装包 `scripts/build-installer.ps1` + `scripts/installer.nsi`，生成 `Output\Craftools-v0.1.0-win-x64-setup.exe`。
 - 健壮性：更新器强制按 zip 资产名校验 `SHA256SUMS.txt` 并在替换/启动失败时回滚；索引落盘失败不吞错、重扫失败保留 delta、目录读取失败不误判空目录、watcher 出错重试；组件包切换保留旧版本备份并拒绝 zip-bomb；GDI 对象遵循 `HGDI_ERROR` 契约。
