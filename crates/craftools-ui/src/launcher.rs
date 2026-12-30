@@ -650,6 +650,19 @@ pub fn app_grid_columns(body_w: f32) -> usize {
     (((body_w + 8.0) / 80.0).floor() as usize).clamp(8, 10)
 }
 
+/// 「常用 / 最近」快捷格子的固定宽度、高度、间距与图标尺寸。
+/// 格子不随窗口拉伸：图标与格子宽度恒定，窗口变宽时只在同一排多放几个格子，
+/// 变窄时少放几个（此前按宽度均分列宽，拉宽窗口会先把格子与图标撑大而不是多容纳条目）。
+pub const QUICK_TILE_W: f32 = 72.0;
+const QUICK_TILE_H: f32 = 82.0;
+const QUICK_TILE_GAP: f32 = 8.0;
+const QUICK_ICON_SZ: f32 = 40.0;
+
+/// 按固定格子宽度加间距的步进计算快捷行可容纳的列数，至少 1 列。
+pub fn quick_grid_columns(body_w: f32) -> usize {
+    (((body_w + QUICK_TILE_GAP) / (QUICK_TILE_W + QUICK_TILE_GAP)).floor() as usize).max(1)
+}
+
 /// 当前帧可见条目原始下标：最多 `app_cap` 个应用进入顶部格子，其余应用不显示也不参与键盘导航；
 /// 文件、笔记等非应用条目全部保留在下方列表中。
 pub fn visible_item_order(items: &[LauncherRow], app_cap: usize) -> Vec<usize> {
@@ -761,7 +774,8 @@ fn row_actions_for(kind: RowKind, pinned: bool) -> Vec<(RowAction, IconSlot, boo
 }
 
 /// 绘制「常用 / 最近」快捷行并返回占用高度：标题行 + 单排格子。
-/// 格子复用顶部应用命中格子的尺寸与图标布局（图标在上、名称在下，每排最多 `cols` 个），
+/// 格子使用固定尺寸（`QUICK_TILE_W` × `QUICK_TILE_H`、固定图标 `QUICK_ICON_SZ`），
+/// 图标在上、名称在下；每排列数由可用宽度按固定步进算出，窗口越宽显示越多条目。
 /// 单击即执行（`ActivateQuick`），不参与搜索结果选区。
 #[allow(clippy::too_many_arguments)]
 fn draw_quick_tile_row(
@@ -771,16 +785,16 @@ fn draw_quick_tile_row(
     x: f32,
     y: f32,
     w: f32,
-    cols: usize,
     tag: &str,
     title: &str,
     tiles: &[LauncherQuickTile],
 ) -> f32 {
     let header_h = 20.0;
-    let gap = 8.0;
-    let tile_w = ((w - gap * cols.saturating_sub(1) as f32) / cols.max(1) as f32).max(44.0);
-    let icon_sz = (tile_w * 0.56).clamp(30.0, 42.0);
-    let tile_h = 82.0;
+    let gap = QUICK_TILE_GAP;
+    let tile_w = QUICK_TILE_W;
+    let icon_sz = QUICK_ICON_SZ;
+    let tile_h = QUICK_TILE_H;
+    let cols = quick_grid_columns(w);
     ui.text_row(
         title,
         x + 2.0,
@@ -1259,7 +1273,6 @@ pub fn draw_launcher_window(
         }
     } else if model.query.trim().is_empty() && !model.notes_listing {
         // 空查询主界面：顶部可独立开关的「常用」「最近」两行快捷格子，下方保留空状态与快捷操作。
-        let cols = app_grid_columns(body.w);
         let mut quick_bottom = body.y;
         if !model.frequent_items.is_empty() {
             quick_bottom += draw_quick_tile_row(
@@ -1269,7 +1282,6 @@ pub fn draw_launcher_window(
                 body.x,
                 quick_bottom,
                 body.w,
-                cols,
                 "frequent",
                 "常用",
                 &model.frequent_items,
@@ -1283,7 +1295,6 @@ pub fn draw_launcher_window(
                 body.x,
                 quick_bottom,
                 body.w,
-                cols,
                 "recent",
                 "最近",
                 &model.recent_items,
@@ -2140,7 +2151,7 @@ mod tests {
 
     fn base_model() -> LauncherModel {
         LauncherModel {
-            version: "0.9.6".to_string(),
+            version: "0.9.7".to_string(),
             query: "report".to_string(),
             category: LauncherCategory::All,
             items: vec![
@@ -2231,6 +2242,14 @@ mod tests {
         assert_eq!(app_grid_columns(700.0), 8);
         assert_eq!(app_grid_columns(596.0), 8);
         assert_eq!(app_grid_columns(1200.0), 10);
+    }
+
+    #[test]
+    fn quick_grid_columns_adds_tiles_as_window_widens_instead_of_stretching() {
+        assert_eq!(quick_grid_columns(808.0), 10);
+        assert_eq!(quick_grid_columns(588.0), 7);
+        assert_eq!(quick_grid_columns(1148.0), 14);
+        assert_eq!(quick_grid_columns(0.0), 1);
     }
 
     #[test]

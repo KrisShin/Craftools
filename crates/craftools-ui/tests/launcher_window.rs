@@ -111,7 +111,7 @@ impl Harness {
 
 fn base_model() -> LauncherModel {
     LauncherModel {
-        version: "0.9.6".to_string(),
+        version: "0.9.7".to_string(),
         query: "report".to_string(),
         category: LauncherCategory::All,
         items: vec![
@@ -585,9 +585,7 @@ fn empty_query_main_screen_renders_frequent_and_recent_rows_and_click_activates_
 
     // 空查询无置顶笔记时 body 起点：顶栏 10+42、搜索框 48+8、面板内边距 12、分类行 32+4。
     let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
-    let body_w = W - PAD * 2.0 - 28.0;
-    let tile_w = (body_w - 8.0 * 9.0) / 10.0;
-    let first_tile_cx = PAD + 14.0 + tile_w * 0.5;
+    let first_tile_cx = PAD + 14.0 + craftools_ui::launcher::QUICK_TILE_W * 0.5;
     // 第一行「常用」格子中心位于 body 起点 + 标题 20 + 格子半高 41。
     let frequent_cy = body_y + 20.0 + 41.0;
     // 第二行「最近」紧跟第一行（标题 20 + 格子 82 + 间距 8）。
@@ -627,9 +625,7 @@ fn quick_rows_hide_when_disabled_by_settings() {
     let mut h = Harness::new(model);
     h.idle();
     let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
-    let body_w = W - PAD * 2.0 - 28.0;
-    let tile_w = (body_w - 8.0 * 9.0) / 10.0;
-    let cx = PAD + 14.0 + tile_w * 0.5;
+    let cx = PAD + 14.0 + craftools_ui::launcher::QUICK_TILE_W * 0.5;
     // 「最近」行上移到第一行位置，点击应命中。
     h.click(cx, body_y + 20.0 + 41.0);
     assert_eq!(

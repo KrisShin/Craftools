@@ -2282,8 +2282,9 @@ impl CraftoolsApp {
     }
 }
 
-/// 主界面「常用 / 最近」快捷行最多下发的格子数（界面仍按实际列数 8–10 截断）。
-const QUICK_ROW_LIMIT: usize = 10;
+/// 主界面「常用 / 最近」快捷行最多下发的格子数：界面按可用宽度以固定格子宽度排满一行，
+/// 窗口拉宽时需要更多条目补位，这里放宽到覆盖 2560 宽窗口并留余量，实际显示数仍由列数截断。
+const QUICK_ROW_LIMIT: usize = 32;
 
 /// 把启动器条目映射为原生窗口使用的行快照（列表行与快捷格子共用图标/类型映射）。
 fn launcher_row_from_item(item: &LauncherItem) -> craftools_ui::LauncherRow {
