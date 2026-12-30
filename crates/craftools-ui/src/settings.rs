@@ -573,6 +573,10 @@ pub struct SettingsModel {
     pub start_with_windows: bool,
     pub packaged: bool,
     pub keep_last_results: bool,
+    /// 启动器空查询主界面是否显示「常用」快捷行（设置开关，独立于「最近」）。
+    pub launcher_show_frequent: bool,
+    /// 启动器空查询主界面是否显示「最近」快捷行（设置开关，独立于「常用」）。
+    pub launcher_show_recent: bool,
     pub bookmarks: Vec<BookmarkView>,
     pub notes: Vec<SettingsNoteView>,
     pub note_edit: Option<NoteEditView>,
@@ -631,6 +635,8 @@ impl Default for SettingsModel {
             start_with_windows: false,
             packaged: false,
             keep_last_results: false,
+            launcher_show_frequent: true,
+            launcher_show_recent: true,
             bookmarks: Vec::new(),
             notes: Vec::new(),
             note_edit: None,
@@ -668,6 +674,8 @@ pub enum SettingsCommand {
     SetUiLanguage(String),
     SetStartWithWindows(bool),
     SetKeepLastResults(bool),
+    SetLauncherShowFrequent(bool),
+    SetLauncherShowRecent(bool),
     SetNotificationsEnabled(bool),
     SetFindMouseEnabled(bool),
     SetFindMouseIgnoreFullscreen(bool),
@@ -1973,7 +1981,7 @@ fn tab_launcher(
     y += h + GAP;
 
     // 2) 启动器行为
-    let h = CARD_PAD + 28.0 + 8.0 + 30.0 + CARD_PAD;
+    let h = CARD_PAD + 28.0 + 8.0 + 30.0 * 3.0 + CARD_PAD;
     card(ui, p, x, y, w, h);
     cy = y + CARD_PAD;
     card_header(ui, p, IconSlot::SettingsNavLauncher, "启动器行为", ix, cy);
@@ -1981,6 +1989,32 @@ fn tab_launcher(
     let mut keep = model.keep_last_results;
     if checkbox_row(ui, action_id("keep_last"), ix, cy + 2.0, inner_w, &mut keep, "隐藏窗口时清空上一次查询与结果（重新唤起启动器始终清空输入）") {
         state.push(SettingsCommand::SetKeepLastResults(keep));
+    }
+    cy += 30.0;
+    let mut show_frequent = model.launcher_show_frequent;
+    if checkbox_row(
+        ui,
+        action_id("launcher_show_frequent"),
+        ix,
+        cy + 2.0,
+        inner_w,
+        &mut show_frequent,
+        "主界面显示「常用」行（按打开/执行次数排序）",
+    ) {
+        state.push(SettingsCommand::SetLauncherShowFrequent(show_frequent));
+    }
+    cy += 30.0;
+    let mut show_recent = model.launcher_show_recent;
+    if checkbox_row(
+        ui,
+        action_id("launcher_show_recent"),
+        ix,
+        cy + 2.0,
+        inner_w,
+        &mut show_recent,
+        "主界面显示「最近」行（按最近打开/执行时间排序）",
+    ) {
+        state.push(SettingsCommand::SetLauncherShowRecent(show_recent));
     }
     y += h + GAP;
 

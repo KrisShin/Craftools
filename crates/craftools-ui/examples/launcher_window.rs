@@ -227,6 +227,7 @@ fn spawn_responder(bridge: Arc<LauncherBridge>, theme_sync: Arc<ThemeSync>) {
                                 model.selected = i;
                                 changed = true;
                             }
+                            LauncherCommand::ActivateQuick { .. } => {}
                             LauncherCommand::ActivateItem(i)
                             | LauncherCommand::RevealItem(i)
                             | LauncherCommand::RowAction {

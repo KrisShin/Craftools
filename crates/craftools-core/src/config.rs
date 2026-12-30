@@ -98,6 +98,12 @@ pub struct AppConfig {
     /// 启动器是否保留上一次搜索的查询与结果（关闭后每次隐藏/唤起都会清空）
     #[serde(default = "default_keep_last_results")]
     pub keep_last_results: bool,
+    /// 启动器主界面（空查询）是否显示「常用」快捷行；默认开启。
+    #[serde(default = "default_true")]
+    pub launcher_show_frequent: bool,
+    /// 启动器主界面（空查询）是否显示「最近」快捷行；默认开启，可独立于「常用」关闭。
+    #[serde(default = "default_true")]
+    pub launcher_show_recent: bool,
     /// 是否启用系统托盘通知；关闭通知模式后截图、录屏、保持唤醒与 LocalSend 等操作
     /// 不再显示系统气泡，仅在应用内状态栏/结果面板反馈。
     #[serde(default = "default_true")]
@@ -254,6 +260,8 @@ impl Default for AppConfig {
             awake_options: default_awake_options(),
             bookmarks: Vec::new(),
             keep_last_results: default_keep_last_results(),
+            launcher_show_frequent: true,
+            launcher_show_recent: true,
             notifications_enabled: true,
             tray_click_action: default_tray_click_action(),
             tray_menu_items: Vec::new(),
@@ -431,6 +439,21 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(!back.keep_last_results);
+    }
+
+    #[test]
+    fn launcher_quick_rows_default_on_and_can_be_disabled_independently() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(legacy.launcher_show_frequent);
+        assert!(legacy.launcher_show_recent);
+        let cfg = AppConfig {
+            launcher_show_frequent: false,
+            launcher_show_recent: true,
+            ..AppConfig::default()
+        };
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!back.launcher_show_frequent);
+        assert!(back.launcher_show_recent);
     }
 
     #[test]

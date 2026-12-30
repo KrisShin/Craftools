@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use craftools_core::Bookmark;
 use crate::notes::{self, Note};
+use crate::usage::{UsageEntry, UsageSnapshot, UsageStats};
 use craftools_icons::Icon;
 use craftools_index::{SearchEngine, SearchResult};
 use windows::core::{Interface, PCWSTR};
@@ -196,6 +197,27 @@ impl LauncherItem {
             ItemKind::File if self.is_dir => "<DIR>".to_string(),
             ItemKind::File => util::format_size(self.size),
             _ => String::new(),
+        }
+    }
+
+    /// 常用命中统计键：同一条目跨查询保持稳定；计算器结果与「保存为新笔记」是查询瞬时产物，
+    /// 不计入常用命中。路径类条目按小写路径归一（Windows 路径不区分大小写）。
+    pub fn usage_key(&self) -> Option<String> {
+        match &self.note_action {
+            Some(NoteAction::Create(_)) => None,
+            Some(NoteAction::Copy(id)) => Some(format!("note:{id}")),
+            None => match self.kind {
+                ItemKind::File => {
+                    Some(format!("file:{}", self.path.to_string_lossy().to_lowercase()))
+                }
+                ItemKind::App => {
+                    Some(format!("app:{}", self.path.to_string_lossy().to_lowercase()))
+                }
+                ItemKind::Command => self.command.map(|c| format!("cmd:{c:?}")),
+                ItemKind::Bookmark => Some(format!("bm:{}", self.path.to_string_lossy())),
+                ItemKind::Note => Some(format!("note-name:{}", self.name)),
+                ItemKind::Calculator => None,
+            },
         }
     }
 
@@ -723,7 +745,20 @@ fn content_search(
     items
 }
 
-/// 综合查询入口：支持 `app:` / `cmd:` / `bm:` / `note:` / `content:` 前缀、快捷计算与分类过滤。
+/// 常用命中次数换算为可抵消的匹配等级：1–2 次抵消 1 级，3–5 次抵消 2 级，6 次及以上抵消 3 级。
+/// 封顶 3 级：既能抵消精确/前缀/子串等相邻匹配层级，又不会让历史习惯完全压过类型分组
+/// （频繁使用的文件不会越过同查询命中的应用，置顶笔记也始终在最前）。
+pub fn usage_boost(count: u32) -> u8 {
+    match count {
+        0 => 0,
+        1..=2 => 1,
+        3..=5 => 2,
+        _ => 3,
+    }
+}
+
+/// 综合查询入口：支持 `app:` / `cmd:` / `bm:` / `note:` / `content:` 前缀、快捷计算与分类过滤；
+/// `usage` 提供常用命中统计时对结果加权排序，为 `None` 时保持纯匹配度排序。
 #[allow(clippy::too_many_arguments)]
 pub fn query_items(
     query: &str,
@@ -733,6 +768,7 @@ pub fn query_items(
     bookmarks: &[Bookmark],
     notes: &[Note],
     limit: usize,
+    usage: Option<&UsageStats>,
 ) -> Vec<LauncherItem> {
     let q = query.trim();
     // 点击「笔记」分类时即使搜索框为空也展示全部笔记（置顶优先）；其他分类空查询不展示。
@@ -935,8 +971,9 @@ pub fn query_items(
         });
     }
 
-    // 先按动作类型分组（应用/命令优先），组内再按精确/前缀/子串/拼音/模糊匹配程度排序。
-    items.sort_by_key(|it| {
+    // 先按动作类型分组（应用/命令优先），组内再按精确/前缀/子串/拼音/模糊匹配程度排序；
+    // 相同类型组内用常用命中次数抵消部分匹配等级，常选的条目因此上移到更靠前的位置。
+    items.sort_by_cached_key(|it| {
         let rank = craftools_index::match_text_query(&[&it.name], needle).unwrap_or(7);
         let kind_order = match it.kind {
             ItemKind::App => 0,
@@ -963,10 +1000,231 @@ pub fn query_items(
             }
         };
         let pin_group = if it.pinned { 0 } else { 1 };
-        (pin_group, kind_group, rank, kind_order)
+        let count = usage
+            .zip(it.usage_key())
+            .map_or(0, |(stats, key)| stats.count(&key));
+        let effective_rank = i32::from(rank) - i32::from(usage_boost(count));
+        (
+            pin_group,
+            kind_group,
+            effective_rank,
+            std::cmp::Reverse(count.min(12)),
+            rank,
+            kind_order,
+        )
     });
     items.truncate(limit);
     items
+}
+
+/// 命中时随常用统计保存的条目展示快照。
+pub fn usage_snapshot(item: &LauncherItem) -> UsageSnapshot {
+    UsageSnapshot {
+        name: item.name.clone(),
+        detail: item.detail.clone(),
+        path: item.path.to_string_lossy().into_owned(),
+        is_dir: item.is_dir,
+    }
+}
+
+/// 「常用 / 最近」快捷行的排序方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickRowOrder {
+    /// 按累计命中次数降序，次数相同按最近使用时间降序。
+    Frequent,
+    /// 按最近使用时间降序，时间相同按累计次数降序。
+    Recent,
+}
+
+/// 把一条常用命中记录解析回当前仍可用的启动器条目；文件需仍在磁盘上，
+/// 应用需仍在开始菜单列表（列表尚未加载时用快照兜底），书签/笔记需仍存在，
+/// 内置命令需仍注册，失效条目返回 `None` 由调用方跳过。
+pub fn usage_entry_item(
+    key: &str,
+    entry: &UsageEntry,
+    apps: &[AppEntry],
+    bookmarks: &[Bookmark],
+    notes: &[Note],
+) -> Option<LauncherItem> {
+    if let Some(rest) = key.strip_prefix("file:") {
+        let path = if entry.path.is_empty() {
+            PathBuf::from(rest)
+        } else {
+            PathBuf::from(&entry.path)
+        };
+        let meta = std::fs::metadata(&path).ok()?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let name = if entry.name.is_empty() {
+            path.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        } else {
+            entry.name.clone()
+        };
+        let mut item = LauncherItem::from_result(&SearchResult {
+            path,
+            name,
+            is_dir: meta.is_dir(),
+            size: meta.len(),
+            modified,
+        });
+        if !entry.detail.is_empty() {
+            item.detail = entry.detail.clone();
+        }
+        return Some(item);
+    }
+    if let Some(rest) = key.strip_prefix("app:") {
+        if let Some(app) = apps
+            .iter()
+            .find(|a| a.path.to_string_lossy().to_lowercase() == rest)
+        {
+            return Some(LauncherItem {
+                kind: ItemKind::App,
+                name: app.name.clone(),
+                detail: format!("应用 · {}", app.group),
+                path: app.path.clone(),
+                is_dir: false,
+                size: 0,
+                modified: 0,
+                icon: Icon::App,
+                command: None,
+                previewable: false,
+                note_action: None,
+                pinned: false,
+                clipboard_text: None,
+            });
+        }
+        // 应用列表可能仍在后台枚举：先用快照展示，枚举完成后再按真实列表去留。
+        if !apps.is_empty() {
+            return None;
+        }
+        let path = if entry.path.is_empty() {
+            PathBuf::from(rest)
+        } else {
+            PathBuf::from(&entry.path)
+        };
+        let name = if entry.name.is_empty() {
+            path.file_stem().map(|s| s.to_string_lossy().into_owned())?
+        } else {
+            entry.name.clone()
+        };
+        return Some(LauncherItem {
+            kind: ItemKind::App,
+            name,
+            detail: if entry.detail.is_empty() {
+                "应用".to_string()
+            } else {
+                entry.detail.clone()
+            },
+            path,
+            is_dir: false,
+            size: 0,
+            modified: 0,
+            icon: Icon::App,
+            command: None,
+            previewable: false,
+            note_action: None,
+            pinned: false,
+            clipboard_text: None,
+        });
+    }
+    if let Some(rest) = key.strip_prefix("cmd:") {
+        let spec = COMMANDS.iter().find(|s| format!("{:?}", s.id) == rest)?;
+        return Some(LauncherItem {
+            kind: ItemKind::Command,
+            name: spec.title.to_string(),
+            detail: spec.subtitle.to_string(),
+            path: PathBuf::new(),
+            is_dir: false,
+            size: 0,
+            modified: 0,
+            icon: spec.icon,
+            command: Some(spec.id),
+            previewable: false,
+            note_action: None,
+            pinned: false,
+            clipboard_text: None,
+        });
+    }
+    if let Some(url) = key.strip_prefix("bm:") {
+        let bm = bookmarks.iter().find(|b| b.url == url)?;
+        return Some(LauncherItem {
+            kind: ItemKind::Bookmark,
+            name: bm.name.clone(),
+            detail: bm.url.clone(),
+            path: PathBuf::from(&bm.url),
+            is_dir: false,
+            size: 0,
+            modified: 0,
+            icon: Icon::Bookmark,
+            command: None,
+            previewable: false,
+            note_action: None,
+            pinned: false,
+            clipboard_text: None,
+        });
+    }
+    if let Some(id) = key.strip_prefix("note:").and_then(|s| s.parse::<u64>().ok()) {
+        let note = notes.iter().find(|n| n.id == id)?;
+        let tag = if note.pinned { "置顶笔记" } else { "快捷笔记" };
+        let tag = craftools_core::i18n::translate(tag);
+        return Some(LauncherItem {
+            kind: ItemKind::Note,
+            name: notes::note_summary(note, 42),
+            detail: format!("{tag} · {} · Enter 复制", notes::note_detail(note)),
+            path: PathBuf::new(),
+            is_dir: false,
+            size: 0,
+            modified: note.created_at as u32,
+            icon: if note.pinned { Icon::Pin } else { Icon::Doc },
+            command: None,
+            previewable: false,
+            note_action: Some(NoteAction::Copy(note.id)),
+            pinned: note.pinned,
+            clipboard_text: Some(note.text.clone()),
+        });
+    }
+    None
+}
+
+/// 汇总「常用」或「最近」快捷行条目：按累计次数或最近使用时间排序，跳过已失效记录。
+pub fn quick_items(
+    usage: &UsageStats,
+    order: QuickRowOrder,
+    apps: &[AppEntry],
+    bookmarks: &[Bookmark],
+    notes: &[Note],
+    limit: usize,
+) -> Vec<LauncherItem> {
+    let mut entries: Vec<(&String, &UsageEntry)> = usage
+        .entries
+        .iter()
+        .filter(|(_, e)| e.count > 0)
+        .collect();
+    match order {
+        QuickRowOrder::Frequent => entries.sort_by(|a, b| {
+            b.1.count
+                .cmp(&a.1.count)
+                .then(b.1.last_used.cmp(&a.1.last_used))
+                .then(a.0.cmp(b.0))
+        }),
+        QuickRowOrder::Recent => entries.sort_by(|a, b| {
+            b.1.last_used
+                .cmp(&a.1.last_used)
+                .then(b.1.count.cmp(&a.1.count))
+                .then(a.0.cmp(b.0))
+        }),
+    }
+    entries
+        .into_iter()
+        .filter_map(|(key, entry)| usage_entry_item(key, entry, apps, bookmarks, notes))
+        .take(limit)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1008,9 +1266,9 @@ mod tests {
             group: "Windows 应用".into(),
             keywords: String::new(),
         }];
-        let all = query_items("claude", Category::All, None, &apps, &[], &[], 50);
+        let all = query_items("claude", Category::All, None, &apps, &[], &[], 50, None);
         assert!(all.iter().any(|it| it.name == "Claude Desktop" && it.kind == ItemKind::App));
-        let only_apps = query_items("claude", Category::Apps, None, &apps, &[], &[], 50);
+        let only_apps = query_items("claude", Category::Apps, None, &apps, &[], &[], 50, None);
         assert_eq!(only_apps.len(), 1);
         assert_eq!(only_apps[0].name, "Claude Desktop");
     }
@@ -1026,7 +1284,7 @@ mod tests {
             group: "微信".into(),
             keywords,
         }];
-        let items = query_items("weixin", Category::All, None, &apps, &[], &[], 50);
+        let items = query_items("weixin", Category::All, None, &apps, &[], &[], 50, None);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, ItemKind::App);
         assert_eq!(items[0].name, "微信");
@@ -1061,13 +1319,13 @@ mod tests {
     }
     #[test]
     fn calculator_result_is_first_and_enter_copies_formatted_value() {
-        let items = query_items("1+2*3", Category::All, None, &[], &[], &[], 50);
+        let items = query_items("1+2*3", Category::All, None, &[], &[], &[], 50, None);
         assert!(!items.is_empty());
         assert_eq!(items[0].kind, ItemKind::Calculator);
         assert_eq!(items[0].name, "7");
         assert_eq!(items[0].clipboard_text.as_deref(), Some("7"));
-        assert!(query_items("1+2*3", Category::Files, None, &[], &[], &[], 50).is_empty());
-        assert!(query_items("claude", Category::All, None, &[], &[], &[], 50).is_empty());
+        assert!(query_items("1+2*3", Category::Files, None, &[], &[], &[], 50, None).is_empty());
+        assert!(query_items("claude", Category::All, None, &[], &[], &[], 50, None).is_empty());
     }
 
     #[test]
@@ -1076,13 +1334,13 @@ mod tests {
             Note { id: 2, text: "下午三点开会".into(), created_at: 200, pinned: false, pin_explicit: true, description: String::new() },
             Note { id: 1, text: "Release checklist".into(), created_at: 100, pinned: false, pin_explicit: true, description: String::new() },
         ];
-        let all = query_items("开会", Category::All, None, &[], &[], &notes, 50);
+        let all = query_items("开会", Category::All, None, &[], &[], &notes, 50, None);
         assert!(all.iter().any(|i| i.kind == ItemKind::Note && i.name.contains("下午三点开会")));
         assert!(all[0].clipboard_text.as_deref().is_some_and(|t| t.contains("下午三点开会")));
-        let only_notes = query_items("release", Category::Notes, None, &[], &[], &notes, 50);
+        let only_notes = query_items("release", Category::Notes, None, &[], &[], &notes, 50, None);
         assert_eq!(only_notes.len(), 1);
         assert_eq!(only_notes[0].kind, ItemKind::Note);
-        assert!(query_items("release", Category::Apps, None, &[], &[], &notes, 50).is_empty());
+        assert!(query_items("release", Category::Apps, None, &[], &[], &notes, 50, None).is_empty());
     }
 
     #[test]
@@ -1094,12 +1352,12 @@ mod tests {
             pinned: false,
             pin_explicit: true, description: String::new(),
         }];
-        let list = query_items("note:", Category::All, None, &[], &[], &notes, 50);
+        let list = query_items("note:", Category::All, None, &[], &[], &notes, 50, None);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].note_action, Some(NoteAction::Copy(1)));
-        let create = query_items("note: 明天体检", Category::All, None, &[], &[], &notes, 50);
+        let create = query_items("note: 明天体检", Category::All, None, &[], &[], &notes, 50, None);
         assert!(create.iter().any(|i| i.note_action == Some(NoteAction::Create("明天体检".into()))));
-        let filtered = query_items("note: 牛奶", Category::All, None, &[], &[], &notes, 50);
+        let filtered = query_items("note: 牛奶", Category::All, None, &[], &[], &notes, 50, None);
         assert!(filtered.iter().any(|i| i.note_action == Some(NoteAction::Copy(1))));
         assert!(filtered.iter().any(|i| matches!(i.note_action, Some(NoteAction::Create(_)))));
     }
@@ -1111,24 +1369,24 @@ mod tests {
             Note { id: 1, text: "置顶口令".into(), created_at: 100, pinned: true, pin_explicit: true, description: String::new() },
         ];
         // 搜索「会议」只应命中匹配的普通笔记，置顶但无关的笔记不得占据结果首项。
-        let all = query_items("会议", Category::All, None, &[], &[], &notes, 50);
+        let all = query_items("会议", Category::All, None, &[], &[], &notes, 50, None);
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].clipboard_text.as_deref(), Some("普通会议记录"));
         assert!(!all[0].pinned);
         // 「全部」与「笔记」分类搜索无关关键词时，不再强行显示未命中的置顶笔记。
-        let all_pdf = query_items("pdf", Category::All, None, &[], &[], &notes, 50);
+        let all_pdf = query_items("pdf", Category::All, None, &[], &[], &notes, 50, None);
         assert!(all_pdf.is_empty(), "unrelated pinned note must not hijack search: {all_pdf:?}");
-        let notes_pdf = query_items("pdf", Category::Notes, None, &[], &[], &notes, 50);
+        let notes_pdf = query_items("pdf", Category::Notes, None, &[], &[], &notes, 50, None);
         assert!(notes_pdf.is_empty());
         // 命中关键词时置顶笔记仍正常出现并排在前面。
-        let matched = query_items("口令", Category::All, None, &[], &[], &notes, 50);
+        let matched = query_items("口令", Category::All, None, &[], &[], &notes, 50, None);
         assert_eq!(matched.len(), 1);
         assert!(matched[0].pinned);
         // 空查询的「笔记」分类仍列出全部笔记且置顶在前。
-        let listed = query_items("", Category::Notes, None, &[], &[], &notes, 50);
+        let listed = query_items("", Category::Notes, None, &[], &[], &notes, 50, None);
         assert_eq!(listed.len(), 2);
         assert!(listed[0].pinned);
-        assert!(query_items("pdf", Category::Files, None, &[], &[], &notes, 50).is_empty());
+        assert!(query_items("pdf", Category::Files, None, &[], &[], &notes, 50, None).is_empty());
     }
 
     #[test]
@@ -1150,14 +1408,14 @@ mod tests {
             },
         ];
         for query in ["sticky", "Sticky Notes", "便笺", "便签"] {
-            let items = query_items(query, Category::Apps, None, &apps, &[], &[], 50);
+            let items = query_items(query, Category::Apps, None, &apps, &[], &[], 50, None);
             assert!(
                 items.iter().any(|i| i.name == "便笺" && i.kind == ItemKind::App),
                 "query {query:?} should find 便笺: {items:?}"
             );
         }
         for query in ["terminal", "Windows Terminal", "wt", "终端"] {
-            let items = query_items(query, Category::Apps, None, &apps, &[], &[], 50);
+            let items = query_items(query, Category::Apps, None, &apps, &[], &[], 50, None);
             assert!(
                 items.iter().any(|i| i.name == "终端" && i.kind == ItemKind::App),
                 "query {query:?} should find 终端: {items:?}"
@@ -1194,7 +1452,7 @@ mod tests {
             pinned: true,
             pin_explicit: true, description: String::new(),
         }];
-        let items = query_items("app:", Category::All, None, &apps, &[], &notes, 50);
+        let items = query_items("app:", Category::All, None, &apps, &[], &notes, 50, None);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, ItemKind::App);
     }
@@ -1209,21 +1467,21 @@ mod tests {
             keywords: app_keywords_for_aumid(terminal_id),
         }];
         for query in ["zd", "zhongduan", "zhong duan", "terminal 终端"] {
-            let items = query_items(query, Category::Apps, None, &apps, &[], &[], 50);
+            let items = query_items(query, Category::Apps, None, &apps, &[], &[], 50, None);
             assert!(
                 items.iter().any(|i| i.name == "终端" && i.kind == ItemKind::App),
                 "query {query:?} should find 终端: {items:?}"
             );
         }
         // 多关键字 AND：任一关键字不命中即不返回
-        assert!(query_items("zd pdf", Category::Apps, None, &apps, &[], &[], 50).is_empty());
+        assert!(query_items("zd pdf", Category::Apps, None, &apps, &[], &[], 50, None).is_empty());
 
-        let cmd = query_items("sz", Category::Commands, None, &[], &[], &[], 50);
+        let cmd = query_items("sz", Category::Commands, None, &[], &[], &[], 50, None);
         assert!(
             cmd.iter().any(|i| i.kind == ItemKind::Command && i.name == "打开设置"),
             "pinyin initials should find command: {cmd:?}"
         );
-        let cmd_typo = query_items("shezhi daka", Category::Commands, None, &[], &[], &[], 50);
+        let cmd_typo = query_items("shezhi daka", Category::Commands, None, &[], &[], &[], 50, None);
         assert!(
             cmd_typo.iter().any(|i| i.kind == ItemKind::Command && i.name == "打开设置"),
             "multi-keyword pinyin should find command: {cmd_typo:?}"
@@ -1233,7 +1491,7 @@ mod tests {
             name: "哔哩哔哩".into(),
             url: "https://www.bilibili.com".into(),
         }];
-        let bm = query_items("bilibili 哔哩", Category::Bookmarks, None, &[], &bookmarks, &[], 50);
+        let bm = query_items("bilibili 哔哩", Category::Bookmarks, None, &[], &bookmarks, &[], 50, None);
         assert_eq!(bm.len(), 1, "bookmark pinyin + keyword should match: {bm:?}");
         assert_eq!(bm[0].name, "哔哩哔哩");
     }
@@ -1254,11 +1512,177 @@ mod tests {
                 keywords: String::new(),
             },
         ];
-        let exact = query_items("report", Category::Apps, None, &apps, &[], &[], 50);
+        let exact = query_items("report", Category::Apps, None, &apps, &[], &[], 50, None);
         assert_eq!(exact[0].name, "report");
-        let fuzzy = query_items("pwsh", Category::Apps, None, &apps, &[], &[], 50);
+        let fuzzy = query_items("pwsh", Category::Apps, None, &apps, &[], &[], 50, None);
         assert_eq!(fuzzy.len(), 1);
         assert_eq!(fuzzy[0].name, "Windows PowerShell");
+    }
+
+    #[test]
+    fn frequently_used_item_is_promoted_above_better_text_match_within_same_group() {
+        let apps = vec![
+            AppEntry {
+                name: "Code".into(),
+                path: PathBuf::from("C:/fake/code.exe"),
+                group: "测试".into(),
+                keywords: String::new(),
+            },
+            AppEntry {
+                name: "Code Editor".into(),
+                path: PathBuf::from("C:/fake/code-editor.exe"),
+                group: "测试".into(),
+                keywords: String::new(),
+            },
+        ];
+        let plain = query_items("code", Category::Apps, None, &apps, &[], &[], 50, None);
+        assert_eq!(plain[0].name, "Code", "未使用时精确匹配在前");
+        let mut usage = UsageStats::default();
+        for _ in 0..3 {
+            usage.record("app:c:/fake/code-editor.exe", 1);
+        }
+        let boosted = query_items("code", Category::Apps, None, &apps, &[], &[], 50, Some(&usage));
+        assert_eq!(boosted[0].name, "Code Editor", "常用命中抵消匹配等级后应排到前面");
+        assert_eq!(boosted[1].name, "Code");
+    }
+
+    #[test]
+    fn usage_boost_tiers_cap_at_three_match_levels() {
+        assert_eq!(usage_boost(0), 0);
+        assert_eq!(usage_boost(1), 1);
+        assert_eq!(usage_boost(2), 1);
+        assert_eq!(usage_boost(3), 2);
+        assert_eq!(usage_boost(5), 2);
+        assert_eq!(usage_boost(6), 3);
+        assert_eq!(usage_boost(1000), 3);
+    }
+
+    #[test]
+    fn usage_key_is_stable_per_item_and_skips_transient_results() {
+        let apps = vec![AppEntry {
+            name: "Code".into(),
+            path: PathBuf::from("C:/Fake/Code.exe"),
+            group: "测试".into(),
+            keywords: String::new(),
+        }];
+        let app_item = &query_items("code", Category::Apps, None, &apps, &[], &[], 50, None)[0];
+        assert_eq!(app_item.usage_key().as_deref(), Some("app:c:/fake/code.exe"));
+        let calc = &query_items("1+2", Category::All, None, &[], &[], &[], 50, None)[0];
+        assert_eq!(calc.usage_key(), None, "计算结果随查询变化，不计入常用");
+        let create = query_items("note: 明天体检", Category::All, None, &[], &[], &[], 50, None)
+            .into_iter()
+            .find(|it| matches!(it.note_action, Some(NoteAction::Create(_))))
+            .expect("应出现保存新笔记项");
+        assert_eq!(create.usage_key(), None);
+        let notes = vec![Note {
+            id: 7,
+            text: "常用笔记".into(),
+            created_at: 1,
+            pinned: false,
+            pin_explicit: true,
+            description: String::new(),
+        }];
+        let note = &query_items("常用", Category::All, None, &[], &[], &notes, 50, None)[0];
+        assert_eq!(note.usage_key().as_deref(), Some("note:7"));
+    }
+
+    #[test]
+    fn quick_rows_order_by_usage_and_resolve_current_entries_only() {
+        let dir = std::env::temp_dir().join(format!("craftools-quick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("alpha.txt");
+        let file_b = dir.join("beta.txt");
+        std::fs::write(&file_a, b"a").unwrap();
+        std::fs::write(&file_b, b"b").unwrap();
+        let apps = vec![AppEntry {
+            name: "终端".into(),
+            path: PathBuf::from("C:/fake/terminal.exe"),
+            group: "测试".into(),
+            keywords: String::new(),
+        }];
+        let bookmarks = vec![Bookmark {
+            name: "文档".into(),
+            url: "https://example.com/docs".into(),
+        }];
+        let notes = vec![Note {
+            id: 3,
+            text: "常用笔记".into(),
+            created_at: 1,
+            pinned: false,
+            pin_explicit: true,
+            description: String::new(),
+        }];
+        let mut usage = UsageStats::default();
+        let app_key = "app:c:/fake/terminal.exe";
+        let bm_key = "bm:https://example.com/docs";
+        let note_key = "note:3";
+        let cmd_key = "cmd:Settings";
+        let file_a_key = format!("file:{}", file_a.to_string_lossy().to_lowercase());
+        let file_b_key = format!("file:{}", file_b.to_string_lossy().to_lowercase());
+        let missing_key = "file:c:/definitely-missing-craftools-file.txt";
+
+        // alpha 命中 3 次但最近一次较早；terminal 命中 2 次且最新；其余各 1 次。
+        let alpha_snap = UsageSnapshot {
+            name: "alpha.txt".into(),
+            detail: dir.display().to_string(),
+            path: file_a.display().to_string(),
+            is_dir: false,
+        };
+        for ts in [10, 20, 30] {
+            usage.record_with(&file_a_key, ts, Some(&alpha_snap));
+        }
+        usage.record_with(
+            &file_b_key,
+            40,
+            Some(&UsageSnapshot {
+                name: "beta.txt".into(),
+                detail: dir.display().to_string(),
+                path: file_b.display().to_string(),
+                is_dir: false,
+            }),
+        );
+        usage.record_with(app_key, 50, None);
+        usage.record_with(app_key, 60, None);
+        usage.record_with(bm_key, 70, None);
+        usage.record_with(note_key, 80, None);
+        usage.record_with(cmd_key, 90, None);
+        usage.record_with(missing_key, 100, None);
+        usage.record_with("cmd:NoSuchCommand", 110, None);
+        usage.record_with("note:999", 120, None);
+        usage.record_with("bm:https://gone.example", 130, None);
+
+        let frequent = quick_items(
+            &usage,
+            QuickRowOrder::Frequent,
+            &apps,
+            &bookmarks,
+            &notes,
+            10,
+        );
+        let names: Vec<&str> = frequent.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["alpha.txt", "终端", "打开设置", "常用笔记", "文档", "beta.txt"],
+            "按次数降序、同次数按最近时间降序，并跳过已失效的文件/命令/书签/笔记"
+        );
+        assert_eq!(frequent[1].kind, ItemKind::App);
+        assert_eq!(frequent[1].path, PathBuf::from("C:/fake/terminal.exe"));
+        assert_eq!(frequent[2].command, Some(CommandId::Settings));
+        assert_eq!(frequent[3].note_action, Some(NoteAction::Copy(3)));
+        assert_eq!(frequent[4].kind, ItemKind::Bookmark);
+        // 文件条目重新读取元数据供展示/预览。
+        assert_eq!(frequent[0].size, 1);
+
+        let recent = quick_items(&usage, QuickRowOrder::Recent, &apps, &bookmarks, &notes, 10);
+        let recent_names: Vec<&str> = recent.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            recent_names,
+            vec!["打开设置", "常用笔记", "文档", "终端", "beta.txt", "alpha.txt"]
+        );
+        let capped = quick_items(&usage, QuickRowOrder::Frequent, &apps, &bookmarks, &notes, 2);
+        assert_eq!(capped.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1267,13 +1691,13 @@ mod tests {
             Note { id: 2, text: "普通笔记".into(), created_at: 200, pinned: false, pin_explicit: true, description: String::new() },
             Note { id: 1, text: "固定笔记".into(), created_at: 100, pinned: true, pin_explicit: true, description: String::new() },
         ];
-        let listed = query_items("", Category::Notes, None, &[], &[], &notes, 50);
+        let listed = query_items("", Category::Notes, None, &[], &[], &notes, 50, None);
         assert_eq!(listed.len(), 2);
         assert!(listed[0].pinned, "pinned note should be listed first");
         assert_eq!(listed[0].clipboard_text.as_deref(), Some("固定笔记"));
         assert!(!listed[1].pinned);
-        assert!(query_items("", Category::All, None, &[], &[], &notes, 50).is_empty());
-        assert!(query_items("", Category::Files, None, &[], &[], &notes, 50).is_empty());
+        assert!(query_items("", Category::All, None, &[], &[], &notes, 50, None).is_empty());
+        assert!(query_items("", Category::Files, None, &[], &[], &notes, 50, None).is_empty());
     }
 
 }

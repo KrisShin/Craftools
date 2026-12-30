@@ -185,6 +185,14 @@ pub struct LauncherRow {
     pub shell_icon: Option<ShellIconRef>,
 }
 
+/// 主界面「常用 / 最近」快捷区的一个格子（复用顶部应用格子布局：图标在上、名称在下）。
+/// `key` 是应用侧常用命中统计键，点击时原样回传给应用解析并执行。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LauncherQuickTile {
+    pub key: String,
+    pub row: LauncherRow,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PinnedNoteView {
     pub id: u64,
@@ -218,6 +226,10 @@ pub struct LauncherModel {
     pub query: String,
     pub category: LauncherCategory,
     pub items: Vec<LauncherRow>,
+    /// 空查询主界面顶部「常用」快捷行（按累计命中次数排序）；空表示隐藏该行。
+    pub frequent_items: Vec<LauncherQuickTile>,
+    /// 空查询主界面顶部「最近」快捷行（按最近打开/执行排序）；空表示隐藏该行。
+    pub recent_items: Vec<LauncherQuickTile>,
     pub selected: usize,
     /// 每次应用要求聚焦搜索框时递增；启动器据此重置选区、列表模式并聚焦输入框。
     pub focus_search_nonce: u64,
@@ -267,6 +279,7 @@ pub enum LauncherCommand {
     CategorySelected(LauncherCategory),
     FillQuery(String),
     SelectItem(usize),
+    ActivateQuick { key: String },
     ActivateItem(usize),
     RevealItem(usize),
     RowAction { index: usize, action: RowAction },
@@ -317,6 +330,9 @@ pub fn row_id(index: usize) -> WidgetId {
 }
 pub fn app_tile_id(index: usize) -> WidgetId {
     WidgetId::new(&format!("launcher_app_tile_{index}"))
+}
+fn quick_tile_id(tag: &str, index: usize) -> WidgetId {
+    WidgetId::new(&format!("launcher_quick_tile_{tag}_{index}"))
 }
 fn row_action_id(index: usize, action: RowAction) -> WidgetId {
     WidgetId::new(&format!("launcher_row_{index}_{action:?}"))
@@ -744,6 +760,85 @@ fn row_actions_for(kind: RowKind, pinned: bool) -> Vec<(RowAction, IconSlot, boo
     .collect()
 }
 
+/// 绘制「常用 / 最近」快捷行并返回占用高度：标题行 + 单排格子。
+/// 格子复用顶部应用命中格子的尺寸与图标布局（图标在上、名称在下，每排最多 `cols` 个），
+/// 单击即执行（`ActivateQuick`），不参与搜索结果选区。
+#[allow(clippy::too_many_arguments)]
+fn draw_quick_tile_row(
+    ui: &mut Ui<'_, '_>,
+    state: &mut LauncherState,
+    p: &Palette,
+    x: f32,
+    y: f32,
+    w: f32,
+    cols: usize,
+    tag: &str,
+    title: &str,
+    tiles: &[LauncherQuickTile],
+) -> f32 {
+    let header_h = 20.0;
+    let gap = 8.0;
+    let tile_w = ((w - gap * cols.saturating_sub(1) as f32) / cols.max(1) as f32).max(44.0);
+    let icon_sz = (tile_w * 0.56).clamp(30.0, 42.0);
+    let tile_h = 82.0;
+    ui.text_row(
+        title,
+        x + 2.0,
+        y,
+        w,
+        header_h,
+        12.0,
+        SEMI,
+        p.text_secondary,
+        TextAlign::Leading,
+    );
+    let tiles_y = y + header_h;
+    for (k, tile) in tiles.iter().take(cols).enumerate() {
+        let rect = Rect::new(x + k as f32 * (tile_w + gap), tiles_y, tile_w, tile_h);
+        let it = ui.interact(quick_tile_id(tag, k), rect, true);
+        if it.pressed_this_frame {
+            ui.state.focus = None;
+        }
+        if it.hovered {
+            ui.state.cursor = CursorKind::Hand;
+            let fill = Color::lerp(p.glass.control_hover.top, p.accent, 0.12);
+            let stroke = Color::lerp(p.glass.control_active.rim_b, p.accent, 0.45);
+            ui.fill_rounded(rect, 12.0, fill);
+            ui.stroke_rounded(rect, 12.0, stroke, 1.0);
+        }
+        let cx = rect.x + tile_w * 0.5;
+        let icon_cy = rect.y + 10.0 + icon_sz * 0.5;
+        let drew = tile
+            .row
+            .shell_icon
+            .as_ref()
+            .map(|icon| ui.shell_icon(icon, cx, icon_cy, icon_sz))
+            .unwrap_or(false);
+        if !drew {
+            let d = crate::icon::icon_def(tile.row.glyph.icon_slot());
+            ui.icon(d.icon, cx, icon_cy, icon_sz * 0.78, d.color(p));
+        }
+        let shown = elide_raw(ui, &tile.row.name, 12.0, SEMI, (tile_w - 8.0).max(20.0));
+        ui.text_row_raw(
+            &shown,
+            rect.x + 2.0,
+            rect.y + 10.0 + icon_sz + 4.0,
+            tile_w - 4.0,
+            18.0,
+            12.0,
+            SEMI,
+            p.text,
+            TextAlign::Center,
+        );
+        if it.clicked || it.double_clicked {
+            state.push(LauncherCommand::ActivateQuick {
+                key: tile.key.clone(),
+            });
+        }
+    }
+    header_h + tile_h + 8.0
+}
+
 /// 绘制并处理启动器窗口的一帧。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_launcher_window(
@@ -1163,12 +1258,49 @@ pub fn draw_launcher_window(
             );
         }
     } else if model.query.trim().is_empty() && !model.notes_listing {
+        // 空查询主界面：顶部可独立开关的「常用」「最近」两行快捷格子，下方保留空状态与快捷操作。
+        let cols = app_grid_columns(body.w);
+        let mut quick_bottom = body.y;
+        if !model.frequent_items.is_empty() {
+            quick_bottom += draw_quick_tile_row(
+                &mut ui,
+                state,
+                p,
+                body.x,
+                quick_bottom,
+                body.w,
+                cols,
+                "frequent",
+                "常用",
+                &model.frequent_items,
+            );
+        }
+        if !model.recent_items.is_empty() {
+            quick_bottom += draw_quick_tile_row(
+                &mut ui,
+                state,
+                p,
+                body.x,
+                quick_bottom,
+                body.w,
+                cols,
+                "recent",
+                "最近",
+                &model.recent_items,
+            );
+        }
         // 空状态
         let content_h = 330.0;
-        let empty_clip = body;
+        let empty_clip = Rect::new(
+            body.x,
+            quick_bottom,
+            body.w,
+            (body.bottom() - quick_bottom).max(40.0),
+        );
+        let area_y = quick_bottom;
         ui.scroll_area(empty_scroll_id(), empty_clip, content_h, |ui, _content| {
             let center_x = body.x + body.w * 0.5;
-            let mut y = body.y + 14.0;
+            let mut y = area_y + 14.0;
             let tile = Rect::new(center_x - 26.0, y, 52.0, 52.0);
             ui.brand_logo(tile);
             y += 60.0;

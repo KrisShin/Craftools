@@ -553,6 +553,92 @@ fn app_row_uses_left_right_while_down_jumps_to_first_list_row() {
 }
 
 #[test]
+fn empty_query_main_screen_renders_frequent_and_recent_rows_and_click_activates_by_key() {
+    use craftools_ui::launcher::{LauncherQuickTile, PAD};
+    let quick_row = |name: &str| LauncherRow {
+        kind: RowKind::App,
+        glyph: LauncherGlyph::App,
+        name: name.to_string(),
+        shell_icon: None,
+        ..Default::default()
+    };
+    let mut model = base_model();
+    model.query = String::new();
+    model.items.clear();
+    model.pinned_notes.clear();
+    model.status = None;
+    model.frequent_items = vec![
+        LauncherQuickTile { key: "cmd:Settings".to_string(), row: quick_row("打开设置") },
+        LauncherQuickTile { key: "app:c:/fake/code.exe".to_string(), row: quick_row("Code") },
+    ];
+    model.recent_items = vec![LauncherQuickTile {
+        key: "file:c:/docs/report.pdf".to_string(),
+        row: LauncherRow {
+            kind: RowKind::File,
+            glyph: LauncherGlyph::Doc,
+            name: "report.pdf".to_string(),
+            ..Default::default()
+        },
+    }];
+    let mut h = Harness::new(model);
+    h.idle();
+
+    // 空查询无置顶笔记时 body 起点：顶栏 10+42、搜索框 48+8、面板内边距 12、分类行 32+4。
+    let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
+    let body_w = W - PAD * 2.0 - 28.0;
+    let tile_w = (body_w - 8.0 * 9.0) / 10.0;
+    let first_tile_cx = PAD + 14.0 + tile_w * 0.5;
+    // 第一行「常用」格子中心位于 body 起点 + 标题 20 + 格子半高 41。
+    let frequent_cy = body_y + 20.0 + 41.0;
+    // 第二行「最近」紧跟第一行（标题 20 + 格子 82 + 间距 8）。
+    let recent_cy = frequent_cy + 110.0;
+
+    h.click(first_tile_cx, frequent_cy);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ActivateQuick { key: "cmd:Settings".to_string() }]
+    );
+    h.click(first_tile_cx, recent_cy);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ActivateQuick { key: "file:c:/docs/report.pdf".to_string() }]
+    );
+}
+
+#[test]
+fn quick_rows_hide_when_disabled_by_settings() {
+    use craftools_ui::launcher::{LauncherQuickTile, PAD};
+    let mut model = base_model();
+    model.query = String::new();
+    model.items.clear();
+    model.pinned_notes.clear();
+    model.status = None;
+    // 设置关闭「常用」只下发空的 frequent_items，保留「最近」仍可点击。
+    model.recent_items = vec![LauncherQuickTile {
+        key: "cmd:Settings".to_string(),
+        row: LauncherRow {
+            kind: RowKind::App,
+            glyph: LauncherGlyph::App,
+            name: "打开设置".to_string(),
+            shell_icon: None,
+            ..Default::default()
+        },
+    }];
+    let mut h = Harness::new(model);
+    h.idle();
+    let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
+    let body_w = W - PAD * 2.0 - 28.0;
+    let tile_w = (body_w - 8.0 * 9.0) / 10.0;
+    let cx = PAD + 14.0 + tile_w * 0.5;
+    // 「最近」行上移到第一行位置，点击应命中。
+    h.click(cx, body_y + 20.0 + 41.0);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ActivateQuick { key: "cmd:Settings".to_string() }]
+    );
+}
+
+#[test]
 fn app_tile_row_shows_at_most_one_row_of_ten_icons() {
     let mut model = base_model();
     model.query = "app".to_string();

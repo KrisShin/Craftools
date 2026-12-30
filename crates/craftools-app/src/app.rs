@@ -17,6 +17,7 @@ use crate::launcher::{self, AppEntry, Category, CommandId, LauncherItem, NoteAct
 use crate::launcher_window::LauncherWindowHandle;
 use crate::settings_window::SettingsWindowHandle;
 use crate::notes::{self, Note};
+use crate::usage::{self, UsageStats};
 use crate::ocr_result::{RecognizeKind, RecognizeWindowHandle};
 use crate::preview::PreviewState;
 use crate::preview_window::{compute_preview_layout, preview_model_for, PreviewWindowHandle};
@@ -63,6 +64,8 @@ pub struct CraftoolsApp {
     pub(crate) items: Vec<LauncherItem>,
     pub(crate) apps: Vec<AppEntry>,
     pub(crate) notes: Vec<Note>,
+    /// 常用命中统计（`usage.json` 的内存副本），用于搜索结果排序加权。
+    pub(crate) usage: UsageStats,
     pub(crate) selected: usize,
     pub(crate) scroll_to_selected: bool,
     pub(crate) last_search_us: u64,
@@ -203,6 +206,7 @@ impl CraftoolsApp {
         spawn_load_apps(emitter.clone());
         let apps = Vec::new();
         let notes = notes::load_notes();
+        let usage = usage::load_usage();
         let mut app = Self {
             config,
             engine,
@@ -221,6 +225,7 @@ impl CraftoolsApp {
             items: Vec::new(),
             apps,
             notes,
+            usage,
             selected: 0,
             scroll_to_selected: false,
             last_search_us: 0,
@@ -300,34 +305,49 @@ impl CraftoolsApp {
         let items: Vec<craftools_ui::LauncherRow> = self
             .items
             .iter()
-            .map(|item| {
-                let (kind, glyph) = launcher_row_kind_glyph(item);
-                let shell_icon = match item.kind {
-                    launcher::ItemKind::File => Some(craftools_ui::ShellIconRef {
-                        path: item.path.to_string_lossy().into_owned(),
-                        is_dir: item.is_dir,
-                        is_app: false,
-                    }),
-                    launcher::ItemKind::App => Some(craftools_ui::ShellIconRef {
-                        path: item.path.to_string_lossy().into_owned(),
-                        is_dir: false,
-                        is_app: true,
-                    }),
-                    _ => None,
-                };
-                craftools_ui::LauncherRow {
-                    kind,
-                    glyph,
-                    name: item.name.clone(),
-                    detail: item.detail.clone(),
-                    size: item.size_label(),
-                    time: item.time_label(),
-                    previewable: item.previewable,
-                    pinned: item.pinned,
-                    shell_icon,
-                }
-            })
+            .map(launcher_row_from_item)
             .collect();
+        // 空查询主界面顶部「常用 / 最近」两行：按设置开关独立下发，关闭时不下发（行隐藏）。
+        let show_quick = self.query.trim().is_empty() && self.category != Category::Notes;
+        let to_quick_tile = |item: LauncherItem| -> Option<craftools_ui::launcher::LauncherQuickTile> {
+            let key = item.usage_key()?;
+            Some(craftools_ui::launcher::LauncherQuickTile {
+                key,
+                row: launcher_row_from_item(&item),
+            })
+        };
+        let frequent_items: Vec<craftools_ui::launcher::LauncherQuickTile> =
+            if show_quick && self.config.launcher_show_frequent {
+                launcher::quick_items(
+                    &self.usage,
+                    launcher::QuickRowOrder::Frequent,
+                    &self.apps,
+                    &self.config.bookmarks,
+                    &self.notes,
+                    QUICK_ROW_LIMIT,
+                )
+                .into_iter()
+                .filter_map(to_quick_tile)
+                .collect()
+            } else {
+                Vec::new()
+            };
+        let recent_items: Vec<craftools_ui::launcher::LauncherQuickTile> =
+            if show_quick && self.config.launcher_show_recent {
+                launcher::quick_items(
+                    &self.usage,
+                    launcher::QuickRowOrder::Recent,
+                    &self.apps,
+                    &self.config.bookmarks,
+                    &self.notes,
+                    QUICK_ROW_LIMIT,
+                )
+                .into_iter()
+                .filter_map(to_quick_tile)
+                .collect()
+            } else {
+                Vec::new()
+            };
         let pinned_notes = self
             .notes
             .iter()
@@ -419,6 +439,8 @@ impl CraftoolsApp {
             query: self.query.clone(),
             category,
             items,
+            frequent_items,
+            recent_items,
             selected: self.selected.min(self.items.len().saturating_sub(1)),
             focus_search_nonce: self.launcher_focus_nonce,
             last_search_us: self.last_search_us,
@@ -473,6 +495,7 @@ impl CraftoolsApp {
                     self.list_mode = true;
                 }
             }
+            Cmd::ActivateQuick { key } => self.activate_quick(&key),
             Cmd::ActivateItem(idx) => {
                 if idx < self.items.len() {
                     self.selected = idx;
@@ -1100,6 +1123,7 @@ impl CraftoolsApp {
             &self.config.bookmarks,
             &self.notes,
             200,
+            Some(&self.usage),
         );
         self.last_search_us = t0.elapsed().as_micros() as u64;
         self.preview.clear();
@@ -1177,6 +1201,12 @@ impl CraftoolsApp {
         let Some(item) = self.items.get(idx).cloned() else {
             return;
         };
+        self.execute_launcher_item(item);
+    }
+
+    /// 打开/执行一个已解析的启动器条目，并先计入常用命中。
+    fn execute_launcher_item(&mut self, item: LauncherItem) {
+        self.record_usage(&item);
         if let Some(cmd) = item.command {
             self.execute_command(cmd);
             return;
@@ -1215,6 +1245,36 @@ impl CraftoolsApp {
             }
         }
         self.open_path(&item.path);
+    }
+
+    /// 点击主界面「常用 / 最近」快捷格子：按 stats key 解析回当前条目并执行。
+    fn activate_quick(&mut self, key: &str) {
+        let Some(entry) = self.usage.entries.get(key).cloned() else {
+            return;
+        };
+        let Some(item) = launcher::usage_entry_item(
+            key,
+            &entry,
+            &self.apps,
+            &self.config.bookmarks,
+            &self.notes,
+        ) else {
+            return;
+        };
+        self.execute_launcher_item(item);
+    }
+
+    /// 记录一次常用命中并写盘；写盘失败只记 WARN，不打断打开动作。
+    fn record_usage(&mut self, item: &LauncherItem) {
+        let Some(key) = item.usage_key() else {
+            return;
+        };
+        let snapshot = launcher::usage_snapshot(item);
+        self.usage
+            .record_with(&key, craftools_core::paths::now_unix(), Some(&snapshot));
+        if let Err(e) = usage::save_usage(&self.usage) {
+            craftools_core::logging::write("WARN", &format!("usage save failed: {e}"));
+        }
     }
 
     /// 复制文本到剪贴板并反馈；成功返回 true。
@@ -2219,6 +2279,38 @@ impl CraftoolsApp {
         }
         self.awake.shutdown();
         self.shutdown_drop_blocking();
+    }
+}
+
+/// 主界面「常用 / 最近」快捷行最多下发的格子数（界面仍按实际列数 8–10 截断）。
+const QUICK_ROW_LIMIT: usize = 10;
+
+/// 把启动器条目映射为原生窗口使用的行快照（列表行与快捷格子共用图标/类型映射）。
+fn launcher_row_from_item(item: &LauncherItem) -> craftools_ui::LauncherRow {
+    let (kind, glyph) = launcher_row_kind_glyph(item);
+    let shell_icon = match item.kind {
+        launcher::ItemKind::File => Some(craftools_ui::ShellIconRef {
+            path: item.path.to_string_lossy().into_owned(),
+            is_dir: item.is_dir,
+            is_app: false,
+        }),
+        launcher::ItemKind::App => Some(craftools_ui::ShellIconRef {
+            path: item.path.to_string_lossy().into_owned(),
+            is_dir: false,
+            is_app: true,
+        }),
+        _ => None,
+    };
+    craftools_ui::LauncherRow {
+        kind,
+        glyph,
+        name: item.name.clone(),
+        detail: item.detail.clone(),
+        size: item.size_label(),
+        time: item.time_label(),
+        previewable: item.previewable,
+        pinned: item.pinned,
+        shell_icon,
     }
 }
 

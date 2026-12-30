@@ -20,6 +20,7 @@ mod render;
 mod settings;
 mod settings_window;
 mod theme;
+mod usage;
 mod util;
 mod winutil;
 

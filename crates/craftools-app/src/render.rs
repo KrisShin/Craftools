@@ -81,6 +81,8 @@ fn mock_launcher_model() -> LauncherModel {
         version: env!("CARGO_PKG_VERSION").to_string(),
         query: "2026".to_string(),
         category: LauncherCategory::All,
+        frequent_items: Vec::new(),
+        recent_items: Vec::new(),
         items: vec![
             mock_row(
                 "年度报告-2026.pdf",

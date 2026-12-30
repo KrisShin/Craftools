@@ -229,6 +229,8 @@ fn base_model(tab: SettingsTab) -> SettingsModel {
         start_with_windows: true,
         packaged: false,
         keep_last_results: true,
+        launcher_show_frequent: true,
+        launcher_show_recent: true,
         bookmarks: vec![
             BookmarkView { name: "项目文档".to_string(), url: "https://toputils.top/docs".to_string() },
             BookmarkView { name: "工作台".to_string(), url: "https://toputils.top/work".to_string() },

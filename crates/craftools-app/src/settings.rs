@@ -388,6 +388,8 @@ impl CraftoolsApp {
             start_with_windows: self.config.start_with_windows,
             packaged: craftools_core::autostart::packaged(),
             keep_last_results: self.config.keep_last_results,
+            launcher_show_frequent: self.config.launcher_show_frequent,
+            launcher_show_recent: self.config.launcher_show_recent,
             bookmarks,
             notes,
             note_edit,
@@ -804,6 +806,36 @@ impl CraftoolsApp {
                             "已开启：保留上一次搜索结果"
                         } else {
                             "已关闭：每次隐藏窗口清空上一次搜索结果"
+                        },
+                        true,
+                    );
+                }
+            }
+            SettingsCommand::SetLauncherShowFrequent(show) => {
+                self.config.launcher_show_frequent = show;
+                if self.persist_config() {
+                    self.launcher_dirty = true;
+                    self.settings_dirty = true;
+                    self.set_status(
+                        if show {
+                            "已开启主界面「常用」行"
+                        } else {
+                            "已关闭主界面「常用」行"
+                        },
+                        true,
+                    );
+                }
+            }
+            SettingsCommand::SetLauncherShowRecent(show) => {
+                self.config.launcher_show_recent = show;
+                if self.persist_config() {
+                    self.launcher_dirty = true;
+                    self.settings_dirty = true;
+                    self.set_status(
+                        if show {
+                            "已开启主界面「最近」行"
+                        } else {
+                            "已关闭主界面「最近」行"
                         },
                         true,
                     );

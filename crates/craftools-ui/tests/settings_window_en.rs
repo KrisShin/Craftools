@@ -77,6 +77,8 @@ fn base_model(tab: SettingsTab) -> SettingsModel {
         start_with_windows: true,
         packaged: false,
         keep_last_results: true,
+        launcher_show_frequent: true,
+        launcher_show_recent: true,
         bookmarks: vec![BookmarkView {
             name: "Project docs".to_string(),
             url: "https://toputils.top/docs".to_string(),
