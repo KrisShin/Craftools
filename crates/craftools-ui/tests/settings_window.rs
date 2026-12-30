@@ -210,7 +210,7 @@ fn base_model(tab: SettingsTab) -> SettingsModel {
         RuleView { id: "appdata".to_string(), pattern: r"C:\Users\*\AppData".to_string(), kind_label: "路径前缀".to_string(), enabled: false },
     ];
     SettingsModel {
-        version: "0.9.6".to_string(),
+        version: "0.9.7".to_string(),
         tab,
         tab_nonce: 1,
         status: Some(craftools_ui::settings::SettingsStatus { text: "设置已保存".to_string(), ok: true }),

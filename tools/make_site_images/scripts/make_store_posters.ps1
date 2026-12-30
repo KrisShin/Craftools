@@ -278,7 +278,7 @@ function New-PosterCanvas([int]$W, [int]$H) {
     return @($bmp, $g)
 }
 
-$script:Version = "0.9.6"
+$script:Version = "0.9.7"
 $cargoToml = Get-Content (Join-Path $root "Cargo.toml") -Raw
 if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
     $script:Version = $Matches[1]
