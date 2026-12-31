@@ -82,6 +82,10 @@ pub enum Icon {
     LongScreenshot,
     QrCode,
     Send,
+    Mosaic,
+    Number,
+    Eyedropper,
+    Shield,
 }
 
 impl Icon {
@@ -139,6 +143,10 @@ impl Icon {
         Icon::LongScreenshot,
         Icon::QrCode,
         Icon::Send,
+        Icon::Mosaic,
+        Icon::Number,
+        Icon::Eyedropper,
+        Icon::Shield,
     ];
 
     pub fn name(self) -> &'static str {
@@ -195,6 +203,10 @@ impl Icon {
             Icon::LongScreenshot => "long-screenshot",
             Icon::QrCode => "qr-code",
             Icon::Send => "send",
+            Icon::Mosaic => "mosaic",
+            Icon::Number => "number",
+            Icon::Eyedropper => "eyedropper",
+            Icon::Shield => "shield",
         }
     }
 
@@ -253,6 +265,10 @@ impl Icon {
             Icon::LongScreenshot => include_str!("../icons/long-screenshot.svg"),
             Icon::QrCode => include_str!("../icons/qr-code.svg"),
             Icon::Send => include_str!("../icons/send.svg"),
+            Icon::Mosaic => include_str!("../icons/mosaic.svg"),
+            Icon::Number => include_str!("../icons/number.svg"),
+            Icon::Eyedropper => include_str!("../icons/eyedropper.svg"),
+            Icon::Shield => include_str!("../icons/shield.svg"),
         }
     }
 }
