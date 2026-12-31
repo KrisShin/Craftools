@@ -355,7 +355,7 @@ impl PackManager {
         Ok(())
     }
 
-    /// 内置组件包清单：OCR 运行时、OCR 模型与可选的图像修补模型。
+    /// 内置组件包清单：OCR 运行时与 OCR 模型。
     ///
     /// 资产托管在魔搭社区仓库 `KrisShin/Craftools-Packs`（与 Bead 的 OCR 资产方案一致，
     /// 国内可直连下载，不依赖 GitHub Releases）；`sha256` 与 `size_bytes` 对应仓库内实际 zip。
@@ -391,20 +391,6 @@ impl PackManager {
                     sha256: "03f2b2ad1dff36eaa8656967d60ce11421d31e42cfc0f90f07bedae01051b356".to_owned(),
                     urls: vec![format!("{MODELSCOPE_BASE}/ppocr-mobile-6.0.0.zip")],
                     depends_on: vec!["onnxruntime-cpu".to_owned()],
-                    requires_elevation: false,
-                },
-                PackManifestEntry {
-                    id: "mi-gan-inpaint".to_owned(),
-                    name: "MI-GAN 图像修补模型".to_owned(),
-                    description: "MI-GAN 图像修补（inpainting）ONNX 模型（流水线 v2），可选组件，\
-                        用于擦除截图/贴图中的多余内容。"
-                        .to_owned(),
-                    kind: "model".to_owned(),
-                    version: "1.0.0".to_owned(),
-                    size_bytes: 24_523_466,
-                    sha256: "f87e4934248e057277a4a548586de6808eaa0101e7b7e3032565b3272879dc86".to_owned(),
-                    urls: vec![format!("{MODELSCOPE_BASE}/mi-gan-inpaint-1.0.0.zip")],
-                    depends_on: Vec::new(),
                     requires_elevation: false,
                 },
             ],

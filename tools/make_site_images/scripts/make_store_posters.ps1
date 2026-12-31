@@ -650,7 +650,7 @@ try {
                 @("找鼠标", "默认连按 3 次 Ctrl · 可改绑可关闭"),
                 @("Ember 余烬玻璃", "珊瑚橙 → 琥珀金渐变主题"),
                 @("10 个设置页签", "索引 · 录屏 · 互传 · 组件包"),
-                @("商店版内置 OCR", "ONNX Runtime + PP-OCRv6 + MI-GAN")
+                @("商店版内置 OCR", "ONNX Runtime + PP-OCRv6")
             )
             $storeBadge = "已上架 Microsoft Store"
 

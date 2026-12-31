@@ -5,7 +5,7 @@ param(
     [string]$ExePath = "",
     [switch]$SkipBuild,
     [switch]$Mirror,
-    # MSIX 默认把内置组件包（ONNX Runtime + PP-OCRv6 + MI-GAN）打包进 Packs\ 目录，
+    # MSIX 默认把内置组件包（ONNX Runtime + PP-OCRv6）打包进 Packs\ 目录，
     # 运行期由应用只读加载，不再联网下载可执行 DLL。仅用于本地调试/特殊构建时可跳过。
     [switch]$SkipRuntime,
     # 可选：直接从已解压的组件包目录复制（例如 %LOCALAPPDATA%\Craftools\packs）；
@@ -58,12 +58,6 @@ $script:RuntimePacks = @(
         Sha256 = "03f2b2ad1dff36eaa8656967d60ce11421d31e42cfc0f90f07bedae01051b356"
         Url = "https://modelscope.cn/models/KrisShin/Craftools-Packs/resolve/master/ppocr-mobile-6.0.0.zip"
         Files = @("PP-OCRv6_det_small.onnx", "PP-OCRv6_rec_small.onnx")
-    },
-    @{
-        Id = "mi-gan-inpaint"; Version = "1.0.0"
-        Sha256 = "f87e4934248e057277a4a548586de6808eaa0101e7b7e3032565b3272879dc86"
-        Url = "https://modelscope.cn/models/KrisShin/Craftools-Packs/resolve/master/mi-gan-inpaint-1.0.0.zip"
-        Files = @("migan_pipeline_v2.onnx")
     }
 )
 

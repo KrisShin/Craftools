@@ -820,10 +820,10 @@ fn http_download_from_loopback_server() {
 fn builtin_manifest_has_expected_entries() {
     let m = PackManager::builtin_manifest();
     assert_eq!(m.schema, 1);
-    assert_eq!(m.packs.len(), 3);
+    assert_eq!(m.packs.len(), 2);
 
     let ids: Vec<&str> = m.packs.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, vec!["onnxruntime-cpu", "ppocr-mobile", "mi-gan-inpaint"]);
+    assert_eq!(ids, vec!["onnxruntime-cpu", "ppocr-mobile"]);
 
     let rt = m.find("onnxruntime-cpu").unwrap();
     assert_eq!(rt.kind, "runtime");
@@ -838,13 +838,6 @@ fn builtin_manifest_has_expected_entries() {
     assert_eq!(ocr.depends_on, vec!["onnxruntime-cpu".to_owned()]);
     assert_eq!(ocr.size_bytes, 26_566_965);
     assert!(!ocr.requires_elevation);
-
-    let gan = m.find("mi-gan-inpaint").unwrap();
-    assert_eq!(gan.kind, "model");
-    assert_eq!(gan.name, "MI-GAN 图像修补模型");
-    assert_eq!(gan.size_bytes, 24_523_466);
-    assert!(gan.depends_on.is_empty());
-    assert!(!gan.requires_elevation);
 
     for p in &m.packs {
         assert!(is_safe_segment(&p.id), "id 必须可作目录名: {}", p.id);
@@ -870,7 +863,7 @@ fn builtin_manifest_has_expected_entries() {
     // 序列化往返（manifest JSON 兼容）
     let json = serde_json::to_string(&m).unwrap();
     let parsed = PackManifest::from_json_str(&json).unwrap();
-    assert_eq!(parsed.packs.len(), 3);
+    assert_eq!(parsed.packs.len(), 2);
     assert_eq!(parsed.find("ppocr-mobile").unwrap().depends_on, vec!["onnxruntime-cpu".to_owned()]);
 }
 
