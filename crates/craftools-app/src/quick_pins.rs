@@ -105,6 +105,7 @@ impl QuickPins {
     }
 
     /// 拖拽重排：把 `from` 处条目移动到插入位置 `to`（语义：先 remove(from)，再 insert(to.min(len))；`from >= len` 或 `to > len` 返回 false 不改动；`from == to` 返回 false（无变化）；返回值表示是否发生变化）。
+    #[allow(dead_code)]
     pub fn move_item(&mut self, from: usize, to: usize) -> bool {
         let len = self.items.len();
         if from >= len || to > len || from == to {
@@ -116,7 +117,8 @@ impl QuickPins {
         true
     }
 
-    /// 按 key 定位并移动到目标下标（语义同 move_item，target clamp 到 len-1? 不：越界返回 false）。key 不存在返回 false。
+    /// 按 key 定位并移动到目标下标（语义同 move_item，target 越界返回 false）。key 不存在返回 false。
+    #[allow(dead_code)]
     pub fn move_key_to_index(&mut self, key: &str, target: usize) -> bool {
         let len = self.items.len();
         let Some(idx) = self.items.iter().position(|it| it.key == key) else {
@@ -131,6 +133,23 @@ impl QuickPins {
     /// 按 key 查条目。
     pub fn get(&self, key: &str) -> Option<&PinnedQuickItem> {
         self.items.iter().find(|it| it.key == key)
+    }
+
+    /// 按给定的完整 key 顺序同步固定项的相对顺序（常用行整体拖拽后调用，保持固定项顺序与
+    /// 常用行中固定项的相对顺序一致）；未出现在 `ordered_keys` 中的固定项保持原相对顺序排在末尾。
+    /// 返回固定项顺序是否发生变化。
+    pub fn sync_order_by_keys(&mut self, ordered_keys: &[String]) -> bool {
+        let before: Vec<String> = self.items.iter().map(|it| it.key.clone()).collect();
+        let positions: std::collections::HashMap<&str, usize> = ordered_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        // sort_by_key 稳定：未列出的固定项排在末尾并保持原相对顺序。
+        self.items
+            .sort_by_key(|it| positions.get(it.key.as_str()).copied().unwrap_or(usize::MAX));
+        let after: Vec<String> = self.items.iter().map(|it| it.key.clone()).collect();
+        before != after
     }
 
     /// 历史脏数据可能存在重复 key：保留首次出现，保证后续按 key 查询与移动语义确定。
@@ -311,5 +330,29 @@ mod tests {
         assert!(!pins.move_key_to_index("a", 3), "target 越界应返回 false");
         assert!(!pins.move_key_to_index("a", 0), "已在目标位置无变化");
         assert_eq!(keys(&pins), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn sync_order_by_keys_follows_full_row_order_and_keeps_unlisted_pins_at_tail() {
+        let mut pins = QuickPins {
+            items: vec![
+                item("p1", "P1"),
+                item("p2", "P2"),
+                item("p3", "P3"),
+                item("p4", "P4"),
+            ],
+        };
+        let full: Vec<String> = ["u1", "p3", "u2", "p1", "p4"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(pins.sync_order_by_keys(&full));
+        let keys: Vec<&str> = pins.items.iter().map(|it| it.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["p3", "p1", "p4", "p2"],
+            "列出的固定项按常用行顺序排列，未列出的固定项保持相对顺序留在末尾"
+        );
+        assert!(!pins.sync_order_by_keys(&full), "顺序未变时返回 false");
     }
 }

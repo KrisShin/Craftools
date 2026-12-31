@@ -68,6 +68,8 @@ pub struct CraftoolsApp {
     pub(crate) usage: UsageStats,
     /// 首页「常用」固定项（`quick_pins.json` 的内存副本），顺序即用户拖拽后的顺序。
     pub(crate) quick_pins: crate::quick_pins::QuickPins,
+    /// 首页「常用 / 最近」两行快捷格子的用户自定义顺序（`quick_order.json` 的内存副本）。
+    pub(crate) quick_order: crate::quick_order::QuickOrder,
     pub(crate) selected: usize,
     pub(crate) scroll_to_selected: bool,
     pub(crate) last_search_us: u64,
@@ -210,6 +212,7 @@ impl CraftoolsApp {
         let notes = notes::load_notes();
         let usage = usage::load_usage();
         let quick_pins = crate::quick_pins::load_quick_pins();
+        let quick_order = crate::quick_order::load_quick_order();
         let mut app = Self {
             config,
             engine,
@@ -230,6 +233,7 @@ impl CraftoolsApp {
             notes,
             usage,
             quick_pins,
+            quick_order,
             selected: 0,
             scroll_to_selected: false,
             last_search_us: 0,
@@ -325,10 +329,11 @@ impl CraftoolsApp {
             }
         };
         let frequent_items: Vec<craftools_ui::launcher::LauncherQuickTile> = if show_frequent {
-            launcher::quick_row_entries(
+            launcher::quick_row_entries_ordered(
                 &self.quick_pins,
                 &self.usage,
                 launcher::QuickRowOrder::Frequent,
+                &self.quick_order.frequent,
                 &self.apps,
                 &self.config.bookmarks,
                 &self.notes,
@@ -341,10 +346,11 @@ impl CraftoolsApp {
             Vec::new()
         };
         let recent_items: Vec<craftools_ui::launcher::LauncherQuickTile> = if show_recent {
-            launcher::quick_row_entries(
+            launcher::quick_row_entries_ordered(
                 &self.quick_pins,
                 &self.usage,
                 launcher::QuickRowOrder::Recent,
+                &self.quick_order.recent,
                 &self.apps,
                 &self.config.bookmarks,
                 &self.notes,
@@ -576,7 +582,7 @@ impl CraftoolsApp {
                 }
             }
             Cmd::ToggleQuickPin { key } => self.toggle_quick_pin_by_key(&key),
-            Cmd::ReorderQuick { key, to } => self.reorder_quick_pin(&key, to),
+            Cmd::ReorderQuick { row, key, to } => self.reorder_quick_row(row, &key, to),
             Cmd::CopySelectedPath => {
                 if let Some(item) = self.items.get(self.selected).cloned() {
                     if item.kind == launcher::ItemKind::File {
@@ -1349,10 +1355,65 @@ impl CraftoolsApp {
         }
     }
 
-    /// 常用行拖拽重排：把固定项 `key` 移动到固定顺序第 `to` 位并写盘。
-    fn reorder_quick_pin(&mut self, key: &str, to: usize) {
-        if self.quick_pins.move_key_to_index(key, to) {
-            self.persist_quick_pins();
+    /// 快捷行拖拽重排：把 `key` 移动到当前行完整 key 序列的最终下标 `to`。
+    /// 两行都写回 `quick_order.json` 的完整有效 key 序列（而非只存可见前缀），
+    /// 这样之后新产生的使用记录/新固定项能按「新条目」规则插入，不会把旧条目误当新条目；
+    /// 「常用」行同步固定项相对顺序，未固定补齐项只改顺序、不隐式固定。
+    fn reorder_quick_row(
+        &mut self,
+        row: craftools_ui::launcher::QuickRow,
+        key: &str,
+        to: usize,
+    ) {
+        use craftools_ui::launcher::QuickRow;
+        let order = match row {
+            QuickRow::Frequent => launcher::QuickRowOrder::Frequent,
+            QuickRow::Recent => launcher::QuickRowOrder::Recent,
+        };
+        let custom = match row {
+            QuickRow::Frequent => &self.quick_order.frequent,
+            QuickRow::Recent => &self.quick_order.recent,
+        };
+        let entries = launcher::quick_row_entries_ordered(
+            &self.quick_pins,
+            &self.usage,
+            order,
+            custom,
+            &self.apps,
+            &self.config.bookmarks,
+            &self.notes,
+            usize::MAX,
+        );
+        let mut keys: Vec<String> = entries.into_iter().map(|e| e.key).collect();
+        if !crate::quick_order::move_key_to_index(&mut keys, key, to) {
+            return;
+        }
+        match row {
+            QuickRow::Frequent => {
+                self.quick_order.frequent = keys.clone();
+                if self.quick_pins.sync_order_by_keys(&keys) {
+                    self.persist_quick_pins();
+                }
+            }
+            QuickRow::Recent => {
+                self.quick_order.recent = keys;
+            }
+        }
+        self.persist_quick_order();
+    }
+
+    /// 写盘 `quick_order.json`；失败只记 WARN 并保留内存顺序，由后续拖拽或下次启动重试。
+    fn persist_quick_order(&mut self) -> bool {
+        match crate::quick_order::save_quick_order(&self.quick_order) {
+            Ok(()) => true,
+            Err(e) => {
+                craftools_core::logging::write(
+                    "WARN",
+                    &format!("quick order save failed: {e:#}"),
+                );
+                self.set_status(format!("保存快捷行顺序失败: {e:#}"), false);
+                false
+            }
         }
     }
 

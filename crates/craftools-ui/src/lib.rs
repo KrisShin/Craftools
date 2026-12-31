@@ -54,7 +54,7 @@ pub use image::{BgraImage, ImageCache, ImageUv};
 pub use input::{CursorKind, FrameInput, InputEvent, Modifiers, PointerButton};
 pub use launcher::{
     draw_launcher_window, run_launcher_window, LauncherBridge, LauncherCategory, LauncherCommand,
-    LauncherGlyph, LauncherModel, LauncherRow, LauncherState, RowAction, RowKind, QuickAction,
+    LauncherGlyph, LauncherModel, LauncherRow, LauncherState, QuickRow, RowAction, RowKind, QuickAction,
     StatusBadge, StatusLine, TopAction,
 };
 pub use material::{GlassSystem, Material, MaterialSpec, ShadowSpec};

@@ -1441,6 +1441,7 @@ pub fn resolve_quick_key(
 ///   固定项即使从未点击过（例如新通过搜索结果右键固定的文件夹）也会出现；
 /// - 「最近」行：按最近使用时间排序，与固定状态无关（固定某条最近项后它仍留在最近行，
 ///   不会因为固定而让最近行消失），`pinned` 仅用于在最近行显示固定的图钉状态。
+#[cfg(test)]
 pub fn quick_row_entries(
     pins: &crate::quick_pins::QuickPins,
     usage: &UsageStats,
@@ -1450,55 +1451,159 @@ pub fn quick_row_entries(
     notes: &[Note],
     limit: usize,
 ) -> Vec<QuickRowEntry> {
+    quick_row_entries_ordered(pins, usage, order, &[], apps, bookmarks, notes, limit)
+}
+
+/// 同 [`quick_row_entries`]，并叠加用户拖拽保存的自定义顺序 `custom_order`（`quick_order.json`）：
+/// - 两行中已有自定义顺序且仍可解析的 key 按用户顺序排列；
+/// - 「常用」行：不在自定义顺序里的新固定项插在最后一个已固定项之后，新的未固定命中项追加末尾；
+/// - 「最近」行：不在自定义顺序里的新使用记录置顶，已排列项保持用户顺序不被后续打开打乱；
+/// - 自定义顺序里已失效的 key 跳过；仍受 `limit` 与每行有效性过滤约束。
+#[allow(clippy::too_many_arguments)]
+pub fn quick_row_entries_ordered(
+    pins: &crate::quick_pins::QuickPins,
+    usage: &UsageStats,
+    order: QuickRowOrder,
+    custom_order: &[String],
+    apps: &[AppEntry],
+    bookmarks: &[Bookmark],
+    notes: &[Note],
+    limit: usize,
+) -> Vec<QuickRowEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
     match order {
         QuickRowOrder::Frequent => {
-            let mut out = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for pin in &pins.items {
-                if out.len() >= limit {
+            let custom_set: std::collections::HashSet<&str> =
+                custom_order.iter().map(String::as_str).collect();
+            let mut seen_default: std::collections::HashSet<String> =
+                pins.items.iter().map(|p| p.key.clone()).collect();
+            seen_default.extend(custom_order.iter().cloned());
+
+            // 1) 自定义顺序中仍有效的条目保持用户顺序。
+            let mut ordered: Vec<QuickRowEntry> = Vec::new();
+            let mut ordered_keys: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            let mut insert_after_pinned: Option<usize> = None;
+            for key in custom_order {
+                if ordered.len() >= limit {
                     break;
                 }
-                if !seen.insert(pin.key.clone()) {
+                if !ordered_keys.insert(key.as_str()) {
                     continue;
                 }
-                if let Some(item) = resolve_pinned_item(pin, apps, bookmarks, notes) {
-                    out.push(QuickRowEntry {
-                        key: pin.key.clone(),
+                let resolved = if let Some(pin) = pins.get(key) {
+                    resolve_pinned_item(pin, apps, bookmarks, notes).map(|item| (item, true))
+                } else {
+                    usage
+                        .entries
+                        .get(key)
+                        .filter(|e| e.count > 0)
+                        .and_then(|entry| usage_entry_item(key, entry, apps, bookmarks, notes))
+                        .map(|item| (item, false))
+                };
+                let Some((item, pinned)) = resolved else {
+                    continue;
+                };
+                ordered.push(QuickRowEntry {
+                    key: key.clone(),
+                    item,
+                    pinned,
+                });
+                if pinned {
+                    insert_after_pinned = Some(ordered.len());
+                }
+            }
+            // 2) 新固定项（不在自定义顺序中）：插在最后一个已固定项之后；尚无已固定项时放最前。
+            let insert_at = insert_after_pinned.unwrap_or(0);
+            let missing_pinned: Vec<QuickRowEntry> = pins
+                .items
+                .iter()
+                .filter(|p| !custom_set.contains(p.key.as_str()))
+                .take(limit)
+                .filter_map(|p| {
+                    resolve_pinned_item(p, apps, bookmarks, notes).map(|item| QuickRowEntry {
+                        key: p.key.clone(),
                         item,
                         pinned: true,
-                    });
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(ordered.len() + missing_pinned.len());
+            merged.extend(ordered.drain(..insert_at.min(ordered.len())));
+            merged.extend(missing_pinned);
+            merged.extend(ordered);
+            merged.truncate(limit);
+            // 3) 新未固定命中项按默认「常用」排序补齐末尾。
+            if merged.len() < limit {
+                for (key, entry) in sorted_usage_entries(usage, QuickRowOrder::Frequent) {
+                    if merged.len() >= limit {
+                        break;
+                    }
+                    if seen_default.contains(key) {
+                        continue;
+                    }
+                    if let Some(item) = usage_entry_item(key, entry, apps, bookmarks, notes) {
+                        seen_default.insert(key.clone());
+                        merged.push(QuickRowEntry {
+                            key: key.clone(),
+                            item,
+                            pinned: false,
+                        });
+                    }
                 }
             }
-            for (key, entry) in sorted_usage_entries(usage, order) {
-                if out.len() >= limit {
+            merged
+        }
+        QuickRowOrder::Recent => {
+            let custom_set: std::collections::HashSet<&str> =
+                custom_order.iter().map(String::as_str).collect();
+            // 1) 自定义顺序中仍有效的记录保持用户顺序。
+            let mut ordered: Vec<QuickRowEntry> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for key in custom_order {
+                if ordered.len() >= limit {
                     break;
                 }
-                if seen.contains(key) {
+                if !seen.insert(key.as_str()) {
                     continue;
                 }
-                if let Some(item) = usage_entry_item(key, entry, apps, bookmarks, notes) {
-                    seen.insert(key.clone());
-                    out.push(QuickRowEntry {
-                        key: key.clone(),
-                        item,
-                        pinned: false,
-                    });
-                }
-            }
-            out
-        }
-        QuickRowOrder::Recent => sorted_usage_entries(usage, order)
-            .into_iter()
-            .filter_map(|(key, entry)| {
-                let item = usage_entry_item(key, entry, apps, bookmarks, notes)?;
-                Some(QuickRowEntry {
+                let Some(entry) = usage.entries.get(key).filter(|e| e.count > 0) else {
+                    continue;
+                };
+                let Some(item) = usage_entry_item(key, entry, apps, bookmarks, notes) else {
+                    continue;
+                };
+                ordered.push(QuickRowEntry {
                     key: key.clone(),
                     item,
                     pinned: pins.is_pinned(key),
-                })
-            })
-            .take(limit)
-            .collect(),
+                });
+            }
+            // 2) 不在自定义顺序中的新使用记录置顶（按默认最近排序）。
+            let mut new_front: Vec<QuickRowEntry> = Vec::new();
+            let mut front_seen: std::collections::HashSet<String> =
+                ordered.iter().map(|e| e.key.clone()).collect();
+            for (key, entry) in sorted_usage_entries(usage, QuickRowOrder::Recent) {
+                if new_front.len() >= limit {
+                    break;
+                }
+                if custom_set.contains(key.as_str()) || !front_seen.insert(key.clone()) {
+                    continue;
+                }
+                if let Some(item) = usage_entry_item(key, entry, apps, bookmarks, notes) {
+                    new_front.push(QuickRowEntry {
+                        key: key.clone(),
+                        item,
+                        pinned: pins.is_pinned(key),
+                    });
+                }
+            }
+            new_front.extend(ordered);
+            new_front.truncate(limit);
+            new_front
+        }
     }
 }
 
@@ -2279,6 +2384,194 @@ mod tests {
         copy_note.note_action = Some(NoteAction::Copy(42));
         let snap = pinned_snapshot(&copy_note).expect("已有笔记可固定");
         assert_eq!(snap.key, "note:42");
+    }
+
+    #[test]
+    fn custom_frequent_order_keeps_user_sequence_inserts_new_pins_after_pinned_and_appends_new_usage() {
+        use crate::quick_pins::{PinnedQuickItem, QuickPins};
+        let notes = vec![Note {
+            id: 3,
+            text: "常用笔记".into(),
+            created_at: 1,
+            pinned: false,
+            pin_explicit: true,
+            description: String::new(),
+        }];
+        let pin = |key: &str, name: &str| PinnedQuickItem {
+            key: key.into(),
+            name: name.into(),
+            detail: String::new(),
+            path: String::new(),
+            is_dir: false,
+        };
+        let mut pins = QuickPins::default();
+        assert!(pins.pin(pin("cmd:Quit", "退出")));
+        assert!(pins.pin(pin("note:3", "常用笔记")));
+        assert!(pins.pin(pin("cmd:Settings", "打开设置")));
+        let mut usage = UsageStats::default();
+        usage.record_with("cmd:Settings", 90, None);
+        usage.record_with("cmd:Settings", 95, None);
+        usage.record_with("cmd:Theme", 80, None);
+        usage.record_with("note:3", 70, None);
+        usage.record_with("cmd:Awake", 60, None);
+        // 用户把固定项与补齐项混排；其中夹着一个已失效的旧 key 应跳过。
+        let custom: Vec<String> = [
+            "cmd:Quit",
+            "cmd:Theme",
+            "cmd:NoSuchCommand",
+            "note:3",
+            "cmd:Settings",
+            "cmd:Awake",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let listed = quick_row_entries_ordered(
+            &pins,
+            &usage,
+            QuickRowOrder::Frequent,
+            &custom,
+            &[],
+            &[],
+            &notes,
+            10,
+        );
+        let keys: Vec<&str> = listed.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["cmd:Quit", "cmd:Theme", "note:3", "cmd:Settings", "cmd:Awake"],
+            "自定义顺序原样生效，失效 key 跳过，未固定补齐项不因拖动变成固定"
+        );
+        assert_eq!(
+            listed.iter().map(|e| e.pinned).collect::<Vec<_>>(),
+            vec![true, false, true, true, false]
+        );
+
+        // 新固定项插在最后一个自定义顺序中的固定项之后；新命中项按默认排序追加末尾。
+        assert!(pins.pin(pin("cmd:Update", "检查更新")));
+        usage.record_with("cmd:Pin", 200, None);
+        let listed = quick_row_entries_ordered(
+            &pins,
+            &usage,
+            QuickRowOrder::Frequent,
+            &custom,
+            &[],
+            &[],
+            &notes,
+            10,
+        );
+        let keys: Vec<&str> = listed.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "cmd:Quit",
+                "cmd:Theme",
+                "note:3",
+                "cmd:Settings",
+                "cmd:Update",
+                "cmd:Awake",
+                "cmd:Pin"
+            ]
+        );
+        let capped = quick_row_entries_ordered(
+            &pins,
+            &usage,
+            QuickRowOrder::Frequent,
+            &custom,
+            &[],
+            &[],
+            &notes,
+            3,
+        );
+        assert_eq!(
+            capped.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            vec!["cmd:Quit", "cmd:Theme", "note:3"],
+            "自定义顺序同样受每行条数上限约束"
+        );
+    }
+
+    #[test]
+    fn custom_recent_order_keeps_user_sequence_puts_new_usage_on_top_and_ignores_later_timestamps() {
+        use crate::quick_pins::{PinnedQuickItem, QuickPins};
+        let notes = vec![Note {
+            id: 3,
+            text: "常用笔记".into(),
+            created_at: 1,
+            pinned: false,
+            pin_explicit: true,
+            description: String::new(),
+        }];
+        let mut pins = QuickPins::default();
+        assert!(pins.pin(PinnedQuickItem {
+            key: "note:3".into(),
+            name: "常用笔记".into(),
+            detail: String::new(),
+            path: String::new(),
+            is_dir: false,
+        }));
+        let mut usage = UsageStats::default();
+        usage.record_with("cmd:Settings", 10, None);
+        usage.record_with("cmd:Theme", 20, None);
+        usage.record_with("note:3", 30, None);
+        usage.record_with("cmd:Awake", 40, None);
+        let custom: Vec<String> = ["note:3", "cmd:Settings", "cmd:Awake", "cmd:Theme"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let listed = quick_row_entries_ordered(
+            &pins,
+            &usage,
+            QuickRowOrder::Recent,
+            &custom,
+            &[],
+            &[],
+            &notes,
+            10,
+        );
+        assert_eq!(
+            listed.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            vec!["note:3", "cmd:Settings", "cmd:Awake", "cmd:Theme"],
+            "最近行按用户拖拽后的顺序展示，而非最近使用时间"
+        );
+        assert_eq!(
+            listed.iter().map(|e| e.pinned).collect::<Vec<_>>(),
+            vec![true, false, false, false],
+            "最近行仍保留固定状态标记"
+        );
+
+        // 新打开过的条目不在自定义顺序中：置顶，其余保持用户顺序。
+        usage.record_with("cmd:Pin", 100, None);
+        // 已有条目再次打开只刷新时间戳，不改动用户已排好的位置。
+        usage.record_with("cmd:Theme", 200, None);
+        let listed = quick_row_entries_ordered(
+            &pins,
+            &usage,
+            QuickRowOrder::Recent,
+            &custom,
+            &[],
+            &[],
+            &notes,
+            10,
+        );
+        assert_eq!(
+            listed.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            vec!["cmd:Pin", "note:3", "cmd:Settings", "cmd:Awake", "cmd:Theme"]
+        );
+        let capped = quick_row_entries_ordered(
+            &pins,
+            &usage,
+            QuickRowOrder::Recent,
+            &custom,
+            &[],
+            &[],
+            &notes,
+            3,
+        );
+        assert_eq!(
+            capped.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            vec!["cmd:Pin", "note:3", "cmd:Settings"],
+            "新置顶项与自定义顺序共同受上限约束"
+        );
     }
 
 }

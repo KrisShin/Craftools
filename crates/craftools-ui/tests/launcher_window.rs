@@ -6,7 +6,8 @@
 use craftools_ui::input::Modifiers;
 use craftools_ui::launcher::{
     draw_launcher_window, results_scroll_id, search_id, LauncherCategory, LauncherCommand,
-    LauncherGlyph, LauncherModel, LauncherRow, LauncherState, NoteEditorView, RowAction, RowKind,
+    LauncherGlyph, LauncherModel, LauncherRow, LauncherState, NoteEditorView, QuickRow, RowAction,
+    RowKind,
 };
 use craftools_ui::{
     Color, FrameInput, GfxDevice, IconCache, InputEvent, Offscreen, Palette, PointerButton,
@@ -842,15 +843,92 @@ fn dragging_pinned_quick_tile_emits_reorder_while_plain_click_activates() {
     h.drag((first_x, cy), (third_x, cy));
     assert_eq!(
         h.take_commands(),
-        vec![LauncherCommand::ReorderQuick { key: "cmd:Settings".into(), to: 2 }],
+        vec![LauncherCommand::ReorderQuick { row: QuickRow::Frequent, key: "cmd:Settings".into(), to: 2 }],
         "把第一个固定格子拖到第三格中心应请求移动到第 2 位，且不触发打开"
+    );
+    assert_eq!(
+        h.state.quick_anims[QuickRow::Frequent.index()]
+            .pending_order
+            .as_ref()
+            .map(|(order, _)| order.clone()),
+        Some(vec![
+            "cmd:Theme".to_string(),
+            "cmd:Quit".to_string(),
+            "cmd:Settings".to_string()
+        ]),
+        "松手后先保持预览顺序等待应用模型回包，换位动画期间格子已按新槽位排列"
     );
     h.click(body_x + step + QUICK_TILE_W * 0.5, cy);
     assert_eq!(
         h.take_commands(),
-        vec![LauncherCommand::ActivateQuick { key: "cmd:Theme".into() }],
-        "未拖动的单击仍直接打开对应条目"
+        vec![LauncherCommand::ActivateQuick { key: "cmd:Quit".into() }],
+        "未拖动的单击仍直接打开点击位置的条目（预览顺序中间槽位现在是退出）"
     );
+}
+
+#[test]
+fn dragging_unpinned_frequent_and_recent_tiles_reorders_their_own_row() {
+    use craftools_ui::launcher::{LauncherQuickTile, PAD, QUICK_TILE_W};
+    let mut model = quick_row_model(vec![
+        LauncherQuickTile { key: "cmd:A".into(), row: quick_tile_row("A"), pinned: false },
+        LauncherQuickTile { key: "cmd:B".into(), row: quick_tile_row("B"), pinned: false },
+        LauncherQuickTile { key: "cmd:C".into(), row: quick_tile_row("C"), pinned: true },
+    ]);
+    model.recent_items = vec![
+        LauncherQuickTile { key: "file:1".into(), row: quick_tile_row("1"), pinned: false },
+        LauncherQuickTile { key: "file:2".into(), row: quick_tile_row("2"), pinned: false },
+        LauncherQuickTile { key: "file:3".into(), row: quick_tile_row("3"), pinned: false },
+    ];
+    let mut h = Harness::new(model);
+    h.idle();
+    let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
+    let body_x = PAD + 14.0;
+    let cy = body_y + 16.0 + 31.0;
+    let step = QUICK_TILE_W + 8.0;
+    let first_x = body_x + QUICK_TILE_W * 0.5;
+    let third_x = body_x + 2.0 * step + QUICK_TILE_W * 0.5;
+    let recent_cy = cy + 82.0;
+    // 单击最近行格子仍直接打开，不因新增拖拽支持而失效。
+    h.click(body_x + step + QUICK_TILE_W * 0.5, recent_cy);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ActivateQuick { key: "file:2".into() }],
+        "最近行未拖动时单击仍激活对应条目"
+    );
+    h.drag((first_x, cy), (third_x, cy));
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ReorderQuick { row: QuickRow::Frequent, key: "cmd:A".into(), to: 2 }],
+        "常用行未固定补齐项也可拖拽重排"
+    );
+    h.drag((first_x, recent_cy), (third_x, recent_cy));
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ReorderQuick { row: QuickRow::Recent, key: "file:1".into(), to: 2 }],
+        "最近行同样支持拖拽重排"
+    );
+}
+
+#[test]
+fn pressing_pin_button_and_dragging_away_neither_reorders_nor_activates_tile() {
+    use craftools_ui::launcher::{quick_pin_rect, LauncherQuickTile, PAD, QUICK_TILE_W};
+    let model = quick_row_model(vec![LauncherQuickTile {
+        key: "cmd:Settings".into(),
+        row: quick_tile_row("打开设置"),
+        pinned: true,
+    }]);
+    let mut h = Harness::new(model);
+    h.idle();
+    let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
+    let body_x = PAD + 14.0;
+    let tile = craftools_ui::Rect::new(body_x, body_y + 16.0, QUICK_TILE_W, 62.0);
+    let pin_center = quick_pin_rect(tile).center();
+    h.drag(pin_center, (body_x + QUICK_TILE_W * 0.5, body_y + 16.0 + 31.0));
+    assert!(
+        h.take_commands().is_empty(),
+        "从图钉按钮开始拖动既不重排也不激活格子"
+    );
+    assert!(h.state.quick_drag.is_none(), "图钉按钮上的按下不应建立拖拽状态");
 }
 
 #[test]

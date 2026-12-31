@@ -12,6 +12,7 @@
 //! - 结果行与应用格子优先绘制系统 Shell 图标（文件取默认打开应用图标、应用取快捷方式/自身图标），
 //!   提取失败时回退到统一 `IconSlot` 登记表里的 SVG 字形；品牌 Logo 直接绘制内嵌的多分辨率 PNG。
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::Thread;
@@ -346,6 +347,29 @@ pub struct LauncherRow {
     pub menu_actions: Vec<RowAction>,
 }
 
+/// 主界面「常用 / 最近」两行快捷格子（用于区分拖拽排序与命令归属）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuickRow {
+    Frequent,
+    Recent,
+}
+
+impl QuickRow {
+    pub fn tag(self) -> &'static str {
+        match self {
+            QuickRow::Frequent => "frequent",
+            QuickRow::Recent => "recent",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            QuickRow::Frequent => 0,
+            QuickRow::Recent => 1,
+        }
+    }
+}
+
 /// 主界面「常用 / 最近」快捷区的一个格子（复用顶部应用格子布局：图标在上、名称在下）。
 /// `key` 是应用侧常用命中统计键，点击时原样回传给应用解析并执行。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -449,8 +473,8 @@ pub enum LauncherCommand {
     RowAction { index: usize, action: RowAction },
     /// 点击快捷格子右上角图钉按钮：切换该条目的固定状态。
     ToggleQuickPin { key: String },
-    /// 常用快捷行内拖拽重排固定项：把 key 移动到固定序第 to 位。
-    ReorderQuick { key: String, to: usize },
+    /// 快捷行内拖拽重排：把 `key` 移动到该行第 `to` 个槽位（最终下标）。
+    ReorderQuick { row: QuickRow, key: String, to: usize },
     CopySelectedPath,
     TogglePreview,
     SaveQueryAsNote,
@@ -527,17 +551,178 @@ fn note_cancel_id() -> WidgetId {
     WidgetId::new("launcher_note_cancel")
 }
 
-/// 「常用」快捷行内拖拽排序状态：按下固定项后移动超过阈值才进入 active，松手时发出重排命令。
+/// 「常用 / 最近」快捷行内拖拽排序状态：按下任意格子在移动超过阈值后进入 active，
+/// 松手时发出该行的重排命令（未移动则按单击激活）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuickDragState {
+    pub row: QuickRow,
     pub key: String,
-    /// 起始固定序下标。
+    /// 起始槽位下标（当前视觉顺序中的位置）。
     pub from: usize,
     pub start: (f32, f32),
     pub pointer: (f32, f32),
     pub active: bool,
-    /// 当前拖拽目标插入位置（固定序下标）。
+    /// 当前拖拽目标槽位（最终下标）。
     pub target: usize,
+    /// 按下点相对格子左边的偏移，让拖拽中的格子跟手保持抓取点。
+    pub grab_dx: f32,
+    /// 拖拽开始时的视觉 key 顺序（含尚未落盘完成的预览顺序），用于实时计算换位预览。
+    pub base_order: Vec<String>,
+}
+
+/// 快捷格子换位动画时长（毫秒）。
+pub const QUICK_SLIDE_MS: f32 = 170.0;
+/// 拖拽抬起时格子的轻微上浮量（DIP）。
+const QUICK_DRAG_LIFT: f32 = 2.0;
+/// 松手后等待应用回包前的预览顺序保留时长；超时仍未回包则回到模型顺序。
+pub const QUICK_PENDING_ORDER_MS: u64 = 600;
+
+/// 单个快捷格子的水平换位动画：`from → to` 的 cubic ease-out 过渡。
+#[derive(Clone, Debug)]
+pub struct QuickSlide {
+    pub from: f32,
+    pub to: f32,
+    pub started: Instant,
+    pub duration_ms: f32,
+}
+
+/// cubic ease-out：起步快、收尾慢，换位时能看清移动方向并干脆停稳。
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// 计算 `from → to` 在 `now` 时刻的插值位置；`duration_ms` 结束后精确等于 `to`。
+pub fn quick_slide_position(from: f32, to: f32, started: Instant, now: Instant, duration_ms: f32) -> f32 {
+    if (from - to).abs() < 0.01 {
+        return to;
+    }
+    let elapsed_ms = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+    let t = (elapsed_ms / duration_ms.max(1.0)).clamp(0.0, 1.0);
+    from + (to - from) * ease_out_cubic(t)
+}
+
+impl QuickSlide {
+    pub fn at(x: f32, now: Instant) -> Self {
+        Self {
+            from: x,
+            to: x,
+            started: now,
+            duration_ms: QUICK_SLIDE_MS,
+        }
+    }
+
+    pub fn jump(from: f32, to: f32, now: Instant) -> Self {
+        Self {
+            from,
+            to,
+            started: now,
+            duration_ms: QUICK_SLIDE_MS,
+        }
+    }
+
+    pub fn position(&self, now: Instant) -> f32 {
+        quick_slide_position(self.from, self.to, self.started, now, self.duration_ms)
+    }
+
+    /// 换位动画是否已结束（起点与终点重合或时长走完）。
+    pub fn settled(&self, now: Instant) -> bool {
+        (self.from - self.to).abs() < 0.01
+            || now.saturating_duration_since(self.started).as_secs_f32() * 1000.0 >= self.duration_ms
+    }
+
+    /// 从指定当前位置直接起一段到新目标的过渡（松手时拖拽格子从指针位置归位）。
+    pub fn jump_from(&mut self, from: f32, to: f32, now: Instant) {
+        if (from - to).abs() < 0.01 {
+            *self = Self::at(to, now);
+            return;
+        }
+        self.from = from;
+        self.to = to;
+        self.started = now;
+        self.duration_ms = QUICK_SLIDE_MS;
+    }
+
+    /// 目标槽位变化时从当前位置重新起一段过渡，连续拖拽换位不会瞬移或叠加抖动。
+    pub fn retarget_to(&mut self, target: f32, now: Instant) {
+        if (self.to - target).abs() < 0.01 {
+            return;
+        }
+        let current = self.position(now);
+        self.from = current;
+        self.to = target;
+        self.started = now;
+    }
+}
+
+/// 单行快捷格子的动画与待回包预览顺序状态。
+#[derive(Clone, Debug, Default)]
+pub struct QuickRowAnim {
+    /// key → 当前水平位置动画。
+    pub slides: HashMap<String, QuickSlide>,
+    /// 松手后等待应用模型回包期间维持的预览顺序及过期时间。
+    pub pending_order: Option<(Vec<String>, Instant)>,
+}
+
+/// 根据拖拽起点顺序与目标槽位计算实时换位预览顺序：
+/// 语义与 `QuickPins::move_item` 一致——先移除 `from` 处 key，再插入最终下标 `to`。
+pub fn quick_preview_order(base: &[String], from: usize, to: usize) -> Vec<String> {
+    if base.is_empty() || from >= base.len() {
+        return base.to_vec();
+    }
+    let target = to.min(base.len() - 1);
+    let mut out = base.to_vec();
+    let key = out.remove(from);
+    out.insert(target, key);
+    out
+}
+
+/// 解析本行当前应使用的视觉顺序：优先沿用松手后的待回包预览顺序
+/// （模型回包一致、key 集合变化或超时后清除），否则使用模型顺序。
+fn resolve_quick_visual_order(
+    anim: &mut QuickRowAnim,
+    model_keys: &[String],
+    now: Instant,
+) -> Vec<String> {
+    if let Some((pending, until)) = anim.pending_order.clone() {
+        let same_set = pending.len() == model_keys.len()
+            && pending.iter().all(|k| model_keys.contains(k));
+        if !same_set || now > until {
+            anim.pending_order = None;
+        } else if pending == model_keys {
+            anim.pending_order = None;
+            return model_keys.to_vec();
+        } else {
+            return pending;
+        }
+    }
+    model_keys.to_vec()
+}
+
+/// 按视觉顺序把每个格子的目标槽位设为 `row_x + slot * step` 并清理已消失的 key；
+/// `skip_key`（正在被拖拽的格子）不更新槽位目标，由松手时从指针位置单独过渡。
+fn sync_quick_row_slides(
+    anim: &mut QuickRowAnim,
+    visual_order: &[String],
+    row_x: f32,
+    step: f32,
+    now: Instant,
+    skip_key: Option<&str>,
+) {
+    let keys: HashSet<&str> = visual_order.iter().map(String::as_str).collect();
+    anim.slides.retain(|k, _| keys.contains(k.as_str()));
+    for (slot, key) in visual_order.iter().enumerate() {
+        if skip_key == Some(key.as_str()) {
+            continue;
+        }
+        let target_x = row_x + slot as f32 * step;
+        match anim.slides.get_mut(key) {
+            Some(slide) => slide.retarget_to(target_x, now),
+            None => {
+                anim.slides.insert(key.clone(), QuickSlide::at(target_x, now));
+            }
+        }
+    }
 }
 
 /// 启动器本地界面状态（文本编辑器、选区、待发命令）。
@@ -585,10 +770,10 @@ pub struct LauncherState {
     pub visible_app_count: usize,
     /// 最近一次选中的应用格子原始下标，从列表首项按上键时回到它，而不是丢回第一个应用。
     pub last_app_selected: Option<usize>,
-    /// 「常用」快捷行拖拽排序状态。
+    /// 「常用 / 最近」快捷行拖拽排序状态（同一时刻只可能有一行在拖拽）。
     pub quick_drag: Option<QuickDragState>,
-    /// 本帧「常用」快捷行各固定格子的屏幕矩形（与下标一致），用于计算拖拽目标位置。
-    pub quick_pinned_rects: Vec<Rect>,
+    /// 两行快捷格子的换位动画与待回包预览顺序（下标见 [`QuickRow::index`]）。
+    pub quick_anims: [QuickRowAnim; 2],
     /// 最近一次按下落在快捷格子右上角图钉按钮上的条目 key（抬起前用于抑制格子单击打开）。
     pub quick_pin_press: Option<String>,
     /// 搜索结果/应用格子的右键菜单（窗口内自绘）。
@@ -624,7 +809,7 @@ impl LauncherState {
             visible_app_count: 0,
             last_app_selected: None,
             quick_drag: None,
-            quick_pinned_rects: Vec::new(),
+            quick_anims: [QuickRowAnim::default(), QuickRowAnim::default()],
             quick_pin_press: None,
             context_menu: None,
         }
@@ -647,6 +832,17 @@ impl LauncherState {
 
     fn push(&mut self, cmd: LauncherCommand) {
         self.commands.push(cmd);
+    }
+
+    /// 是否仍有快捷行换位动画/拖拽预览/待回包顺序需要继续绘制下一帧。
+    /// 窗口线程据此在 20ms 帧循环中持续请求重绘，动画收敛后自动停止，不空转。
+    pub fn quick_animation_active(&self, now: Instant) -> bool {
+        let dragging = self.quick_drag.as_ref().is_some_and(|d| d.active);
+        dragging
+            || self.quick_anims.iter().any(|anim| {
+                anim.pending_order.is_some()
+                    || anim.slides.values().any(|slide| !slide.settled(now))
+            })
     }
 }
 
@@ -1028,7 +1224,8 @@ pub fn quick_drag_target_index(rects: &[Rect], pointer_x: f32) -> usize {
 /// 图标在上、名称在下；每排列数由可用宽度按固定步进算出，窗口越宽显示越多条目。
 /// 单击即执行（`ActivateQuick`），不参与搜索结果选区；每个格子右上角悬浮图钉按钮切换固定状态
 /// （`ToggleQuickPin`；已固定的格子为强调色实底，未固定为弱化图标，悬停时高亮），不再用右键固定；
-/// 「常用」行的固定项可拖拽调整顺序（松手发 `ReorderQuick`）。
+/// 两行全部格子都可拖拽调整顺序：按住移动超过阈值进入拖拽，拖拽中按预览顺序实时换位并让其它格子
+/// 以换位动画滑到新槽位，被拖格子跟手抬升，松手发 `ReorderQuick { row, key, to }` 并平滑回位。
 #[allow(clippy::too_many_arguments)]
 fn draw_quick_tile_row(
     ui: &mut Ui<'_, '_>,
@@ -1037,7 +1234,7 @@ fn draw_quick_tile_row(
     x: f32,
     y: f32,
     w: f32,
-    tag: &str,
+    row: QuickRow,
     title: &str,
     tiles: &[LauncherQuickTile],
 ) -> f32 {
@@ -1046,6 +1243,8 @@ fn draw_quick_tile_row(
     let tile_w = QUICK_TILE_W;
     let icon_sz = QUICK_ICON_SZ;
     let tile_h = QUICK_TILE_H;
+    let tag = row.tag();
+    let row_idx = row.index();
     let cols = quick_grid_columns(w);
     ui.text_row(
         title,
@@ -1059,123 +1258,227 @@ fn draw_quick_tile_row(
         TextAlign::Leading,
     );
     let tiles_y = y + header_h;
+    let step = tile_w + gap;
     let shown = tiles.len().min(cols);
-    let rects: Vec<Rect> = (0..shown)
-        .map(|k| Rect::new(x + k as f32 * (tile_w + gap), tiles_y, tile_w, tile_h))
+    let slot_rects: Vec<Rect> = (0..shown)
+        .map(|k| Rect::new(x + k as f32 * step, tiles_y, tile_w, tile_h))
         .collect();
-    // 图钉按钮按下标记：按下发生在图钉按钮上的那一次抬起不应被当作单击打开格子。
+    let shown_tiles = &tiles[..shown];
+    let shown_keys: Vec<String> = shown_tiles.iter().map(|t| t.key.clone()).collect();
+    let now = Instant::now();
+
+    // 本帧输入前的视觉顺序与仍在进行的拖拽（用于按下命中判定）。
+    let mut visual_order = resolve_quick_visual_order(&mut state.quick_anims[row_idx], &shown_keys, now);
+    let active_drag = state
+        .quick_drag
+        .as_ref()
+        .filter(|d| d.row == row && d.active)
+        .map(|d| (d.key.clone(), d.pointer, d.grab_dx, d.base_order.clone(), d.from, d.target));
+    if let Some((_, _, _, base, from, target)) = &active_drag {
+        visual_order = quick_preview_order(base, *from, *target);
+    }
+    sync_quick_row_slides(
+        &mut state.quick_anims[row_idx],
+        &visual_order,
+        x,
+        step,
+        now,
+        active_drag.as_ref().map(|(k, ..)| k.as_str()),
+    );
+
+    // 图钉按钮按下标记：按下发生在图钉按钮上的那一次抬起不应被当作单击打开格子，也不启动拖拽。
     let pin_down = ui.input.events.iter().find_map(|ev| match ev {
         InputEvent::PointerDown { button: PointerButton::Left, x: px, y: py, .. } => Some((*px, *py)),
         _ => None,
     });
+    let mut drag_start: Option<QuickDragState> = None;
     if let Some((px, py)) = pin_down {
-        if let Some(k) = rects
-            .iter()
-            .position(|r| quick_pin_rect(*r).contains(px, py))
-        {
-            state.quick_pin_press = Some(tiles[k].key.clone());
+        let mut pin_hit: Option<String> = None;
+        let mut tile_hit: Option<(String, Rect)> = None;
+        for key in &visual_order {
+            let rect = if let Some((dk, ptr, grab_dx, ..)) = &active_drag {
+                if dk == key {
+                    Rect::new(ptr.0 - *grab_dx, tiles_y - QUICK_DRAG_LIFT, tile_w, tile_h)
+                } else {
+                    match state.quick_anims[row_idx].slides.get(key) {
+                        Some(slide) => Rect::new(slide.position(now), tiles_y, tile_w, tile_h),
+                        None => continue,
+                    }
+                }
+            } else {
+                match state.quick_anims[row_idx].slides.get(key) {
+                    Some(slide) => Rect::new(slide.position(now), tiles_y, tile_w, tile_h),
+                    None => continue,
+                }
+            };
+            if quick_pin_rect(rect).contains(px, py) {
+                pin_hit = Some(key.clone());
+                break;
+            }
+            if tile_hit.is_none() && rect.contains(px, py) {
+                tile_hit = Some((key.clone(), rect));
+            }
+        }
+        if let Some(key) = pin_hit {
+            state.quick_pin_press = Some(key);
+        } else if let Some((key, rect)) = tile_hit {
+            if state.quick_drag.is_none() {
+                if let Some(from) = visual_order.iter().position(|k| k == &key) {
+                    drag_start = Some(QuickDragState {
+                        row,
+                        key,
+                        from,
+                        start: (px, py),
+                        pointer: (px, py),
+                        active: false,
+                        target: from,
+                        grab_dx: px - rect.x,
+                        base_order: visual_order.clone(),
+                    });
+                }
+            }
         }
     }
+    if state.quick_drag.is_none() {
+        if let Some(drag) = drag_start {
+            state.quick_drag = Some(drag);
+        }
+    }
+    // 窗口失焦或系统吞掉抬起消息（pointer_down 已释放却没有 PointerUp）时放弃本次拖拽，
+    // 避免隐藏/再次唤起后残留一个跟随旧指针的拖拽态。
+    if state
+        .quick_drag
+        .as_ref()
+        .is_some_and(|d| d.row == row && !ui.input.pointer_down && !ui.input.left_released())
+    {
+        state.quick_drag = None;
+    }
+    let pin_press_before_release = state.quick_pin_press.clone();
     if ui.input.left_released() {
         state.quick_pin_press = None;
     }
-    let mut suppress_click_key: Option<String> = state.quick_pin_press.clone();
-    // 「常用」行固定项拖拽排序状态机（仅 pinned 前缀项可拖拽）。
-    state.quick_pinned_rects.clear();
-    if tag == "frequent" {
-        let pinned_rects = rects
-            .iter()
-            .zip(tiles.iter())
-            .filter(|(_, t)| t.pinned)
-            .map(|(r, _)| *r)
-            .collect::<Vec<_>>();
-        state.quick_pinned_rects = pinned_rects.clone();
-        if state.quick_drag.is_none() {
-            if let Some((px, py)) = pin_down {
-                if let Some(k) = rects.iter().position(|r| r.contains(px, py)) {
-                    if tiles[k].pinned && !quick_pin_rect(rects[k]).contains(px, py) {
-                        state.quick_drag = Some(QuickDragState {
-                            key: tiles[k].key.clone(),
-                            from: k,
-                            start: (px, py),
-                            pointer: (px, py),
-                            active: false,
-                            target: k,
-                        });
-                    }
-                }
+    let mut suppress_click_key: Option<String> = if ui.input.left_released() {
+        pin_press_before_release
+    } else {
+        None
+    };
+
+    // 两行共用的拖拽排序状态机（按行归属处理）。
+    if let Some(drag) = state.quick_drag.as_mut().filter(|d| d.row == row) {
+        if let Some((px, py)) = ui.input.pointer {
+            drag.pointer = (px, py);
+        }
+        if !drag.active {
+            let dx = drag.pointer.0 - drag.start.0;
+            let dy = drag.pointer.1 - drag.start.1;
+            if dx * dx + dy * dy > QUICK_DRAG_THRESHOLD * QUICK_DRAG_THRESHOLD {
+                drag.active = true;
+                ui.state.focus = None;
             }
         }
-        if let Some(drag) = state.quick_drag.as_mut() {
-            if let Some((px, py)) = ui.input.pointer {
-                drag.pointer = (px, py);
-            }
-            if !drag.active {
-                let dx = drag.pointer.0 - drag.start.0;
-                let dy = drag.pointer.1 - drag.start.1;
-                if dx * dx + dy * dy > QUICK_DRAG_THRESHOLD * QUICK_DRAG_THRESHOLD {
-                    drag.active = true;
-                    ui.state.focus = None;
-                }
-            }
+        if drag.active {
+            drag.target = quick_drag_target_index(&slot_rects, drag.pointer.0);
+        }
+        if ui.input.left_released() {
+            let drag = state.quick_drag.take().expect("checked above");
+            suppress_click_key = Some(drag.key.clone());
             if drag.active {
-                drag.target = quick_drag_target_index(&pinned_rects, drag.pointer.0);
-            }
-            if ui.input.left_released() {
-                let drag = state.quick_drag.take().expect("checked above");
-                suppress_click_key = Some(drag.key.clone());
-                if drag.active {
-                    if drag.target != drag.from {
-                        state.push(LauncherCommand::ReorderQuick {
-                            key: drag.key,
-                            to: drag.target,
-                        });
+                let preview = quick_preview_order(&drag.base_order, drag.from, drag.target);
+                let ghost_x = drag.pointer.0 - drag.grab_dx;
+                let target_idx = drag.target.min(shown.saturating_sub(1));
+                let target_x = x + target_idx as f32 * step;
+                let anim = &mut state.quick_anims[row_idx];
+                anim.pending_order = Some((
+                    preview,
+                    now + Duration::from_millis(QUICK_PENDING_ORDER_MS),
+                ));
+                match anim.slides.get_mut(&drag.key) {
+                    Some(slide) => slide.jump_from(ghost_x, target_x, now),
+                    None => {
+                        anim.slides
+                            .insert(drag.key.clone(), QuickSlide::jump(ghost_x, target_x, now));
                     }
-                } else {
-                    state.push(LauncherCommand::ActivateQuick { key: drag.key });
                 }
+                if drag.target != drag.from {
+                    state.push(LauncherCommand::ReorderQuick {
+                        row,
+                        key: drag.key,
+                        to: drag.target,
+                    });
+                }
+            } else {
+                state.push(LauncherCommand::ActivateQuick { key: drag.key });
             }
         }
     }
-    let dragging_key = state
+
+    // 输入处理后的最终视觉顺序：拖拽中为实时预览，松手后为待回包预览顺序。
+    let dragging = state
         .quick_drag
         .as_ref()
-        .filter(|d| d.active)
-        .map(|d| d.key.clone());
-    let drag_target = state
-        .quick_drag
-        .as_ref()
-        .filter(|d| d.active && d.target != d.from)
-        .map(|d| d.target);
-    for (k, tile) in tiles.iter().take(cols).enumerate() {
-        let rect = rects[k];
-        let it = ui.interact(quick_tile_id(tag, k), rect, true);
+        .filter(|d| d.row == row && d.active)
+        .map(|d| (d.key.clone(), d.pointer, d.grab_dx));
+    let mut final_order = resolve_quick_visual_order(&mut state.quick_anims[row_idx], &shown_keys, now);
+    if let Some(d) = state.quick_drag.as_ref().filter(|d| d.row == row && d.active) {
+        final_order = quick_preview_order(&d.base_order, d.from, d.target);
+    }
+    sync_quick_row_slides(
+        &mut state.quick_anims[row_idx],
+        &final_order,
+        x,
+        step,
+        now,
+        dragging.as_ref().map(|(k, _, _)| k.as_str()),
+    );
+    let mut draw_keys = final_order;
+    if let Some((key, _, _)) = &dragging {
+        draw_keys.retain(|k| k != key);
+        if shown_keys.iter().any(|k| k == key) {
+            draw_keys.push(key.clone());
+        }
+    }
+
+    for key in &draw_keys {
+        let Some(tile_idx) = shown_tiles.iter().position(|t| &t.key == key) else {
+            continue;
+        };
+        let tile = &tiles[tile_idx];
+        let is_dragged = dragging.as_ref().is_some_and(|(dk, _, _)| dk == key);
+        let rect = if is_dragged {
+            let (_, pointer, grab_dx) = dragging.as_ref().expect("is_dragged implies dragging");
+            Rect::new(pointer.0 - *grab_dx, tiles_y - QUICK_DRAG_LIFT, tile_w, tile_h)
+        } else {
+            let sx = state.quick_anims[row_idx]
+                .slides
+                .get(key)
+                .map(|slide| slide.position(now))
+                .unwrap_or(slot_rects[tile_idx.min(shown.saturating_sub(1))].x);
+            Rect::new(sx, tiles_y, tile_w, tile_h)
+        };
+        let it = ui.interact(quick_tile_id(tag, tile_idx), rect, true);
         if it.pressed_this_frame {
             ui.state.focus = None;
         }
-        let is_dragged = dragging_key.as_deref() == Some(tile.key.as_str());
-        if it.hovered || is_dragged {
+        if is_dragged {
+            ui.state.cursor = CursorKind::SizeAll;
+            ui.fill_rounded(
+                rect.translate(0.0, 3.0).inset(-2.0, -2.0),
+                14.0,
+                Color::black_a(38),
+            );
+            let fill = Color::lerp(p.glass.control_hover.top, p.accent, 0.16);
+            ui.fill_rounded(rect, 12.0, fill);
+            ui.stroke_rounded(rect, 12.0, p.accent, 1.5);
+        } else if it.hovered {
             ui.state.cursor = CursorKind::Hand;
             let fill = Color::lerp(p.glass.control_hover.top, p.accent, 0.12);
             let stroke = Color::lerp(p.glass.control_active.rim_b, p.accent, 0.45);
             ui.fill_rounded(rect, 12.0, fill);
             ui.stroke_rounded(rect, 12.0, stroke, 1.0);
         }
-        if is_dragged {
-            ui.stroke_rounded(rect, 12.0, p.accent, 1.5);
-        }
-        if tag == "frequent" {
-            if let Some(target) = drag_target {
-                if let Some(r) = rects.get(target) {
-                    if k == target {
-                        ui.stroke_rounded(*r, 12.0, p.accent, 1.5);
-                    }
-                }
-            }
-        }
         // 右上角悬浮图钉按钮：始终显示（已固定为强调色实底，未固定为弱化图标，悬停时高亮）。
         let pin_rect = quick_pin_rect(rect);
-        let pin_it = ui.interact(quick_pin_btn_id(tag, k), pin_rect, true);
+        let pin_it = ui.interact(quick_pin_btn_id(tag, tile_idx), pin_rect, true);
         if tile.pinned || pin_it.hovered {
             let fill = if tile.pinned {
                 Color::from_rgba_unmultiplied(p.accent.r, p.accent.g, p.accent.b, 48)
@@ -1184,7 +1487,12 @@ fn draw_quick_tile_row(
             };
             ui.fill_rounded(pin_rect, 6.0, fill);
             if pin_it.hovered {
-                ui.stroke_rounded(pin_rect, 6.0, Color::lerp(p.glass.control_active.rim_b, p.accent, 0.5), 1.0);
+                ui.stroke_rounded(
+                    pin_rect,
+                    6.0,
+                    Color::lerp(p.glass.control_active.rim_b, p.accent, 0.5),
+                    1.0,
+                );
             }
         } else if it.hovered {
             ui.fill_rounded(pin_rect, 6.0, p.glass.control_hover.top);
@@ -1217,9 +1525,9 @@ fn draw_quick_tile_row(
             let d = crate::icon::icon_def(tile.row.glyph.icon_slot());
             ui.icon(d.icon, cx, icon_cy, icon_sz * 0.8, d.color(p));
         }
-        let shown = elide_raw(ui, &tile.row.name, 11.0, SEMI, (tile_w - 8.0).max(20.0));
+        let shown_name = elide_raw(ui, &tile.row.name, 11.0, SEMI, (tile_w - 8.0).max(20.0));
         ui.text_row_raw(
-            &shown,
+            &shown_name,
             rect.x + 2.0,
             rect.y + 6.0 + icon_sz + 3.0,
             tile_w - 4.0,
@@ -1747,7 +2055,7 @@ pub fn draw_launcher_window(
                 body.x,
                 quick_bottom,
                 body.w,
-                "frequent",
+                QuickRow::Frequent,
                 "常用",
                 &model.frequent_items,
             );
@@ -1760,7 +2068,7 @@ pub fn draw_launcher_window(
                 body.x,
                 quick_bottom,
                 body.w,
-                "recent",
+                QuickRow::Recent,
                 "最近",
                 &model.recent_items,
             );
@@ -2896,7 +3204,9 @@ impl WindowHandler for LauncherHandler {
     }
 
     fn wants_repaint(&self) -> bool {
-        self.icons.has_pending_shell_icons() || self.repaint_after_paint
+        self.icons.has_pending_shell_icons()
+            || self.repaint_after_paint
+            || self.state.quick_animation_active(Instant::now())
     }
 
     fn on_hidden(&mut self) {
@@ -3339,6 +3649,137 @@ mod tests {
         assert_eq!(quick_drag_target_index(&rects, 116.0), 1, "恰在第二格中心仍算在其前");
         assert_eq!(quick_drag_target_index(&rects, 120.0), 2);
         assert_eq!(quick_drag_target_index(&rects, 999.0), 2, "超出最右格夹到末位");
+    }
+
+    fn keys(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn quick_preview_order_moves_dragged_key_to_target_slot_like_move_item() {
+        let base = keys(&["a", "b", "c", "d"]);
+        assert_eq!(quick_preview_order(&base, 0, 2), keys(&["b", "c", "a", "d"]));
+        assert_eq!(quick_preview_order(&base, 3, 1), keys(&["a", "d", "b", "c"]));
+        assert_eq!(quick_preview_order(&base, 0, 0), base);
+        assert_eq!(quick_preview_order(&base, 1, 99), keys(&["a", "c", "d", "b"]), "目标越界夹到末位");
+        assert_eq!(quick_preview_order(&base, 9, 0), base, "起点越界不变");
+        assert!(quick_preview_order(&[], 0, 0).is_empty());
+    }
+
+    #[test]
+    fn quick_slide_eases_out_to_target_and_reports_settled() {
+        let now = Instant::now();
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-4, "cubic ease-out 中点已走完 87.5%");
+        assert_eq!(quick_slide_position(10.0, 50.0, now, now, QUICK_SLIDE_MS), 10.0);
+        let mid = quick_slide_position(
+            10.0,
+            50.0,
+            now,
+            now + Duration::from_millis((QUICK_SLIDE_MS * 0.5) as u64),
+            QUICK_SLIDE_MS,
+        );
+        assert!(mid > 10.0 && mid < 50.0);
+        let end = now + Duration::from_millis(QUICK_SLIDE_MS as u64);
+        assert_eq!(quick_slide_position(10.0, 50.0, now, end, QUICK_SLIDE_MS), 50.0);
+        assert!(QuickSlide::at(10.0, now).settled(now));
+        let mut slide = QuickSlide::at(0.0, now);
+        slide.retarget_to(100.0, now);
+        assert!(!slide.settled(now + Duration::from_millis(160)), "未走完时长前仍在换位中");
+        assert!(slide.settled(end + Duration::from_millis(1)));
+        assert_eq!(slide.position(end + Duration::from_millis(1)), 100.0);
+    }
+
+    #[test]
+    fn retargeting_slide_starts_from_current_position_and_converges_on_new_target() {
+        let now = Instant::now();
+        let mut slide = QuickSlide::at(0.0, now);
+        slide.retarget_to(100.0, now);
+        let halfway = now + Duration::from_millis(85);
+        let before = slide.position(halfway);
+        assert!(before > 0.0 && before < 100.0);
+        slide.retarget_to(0.0, halfway);
+        assert!((slide.from - before).abs() < 0.01, "连续换位从当前位置起新过渡，不瞬移");
+        assert_eq!(slide.position(halfway), before, "重定目标当帧位置连续");
+        let done = halfway + Duration::from_millis(QUICK_SLIDE_MS as u64 + 1);
+        assert!(slide.settled(done));
+        assert_eq!(slide.position(done), 0.0);
+    }
+
+    #[test]
+    fn pending_visual_order_holds_preview_until_model_matches_or_times_out() {
+        let now = Instant::now();
+        let mut anim = QuickRowAnim {
+            pending_order: Some((
+                keys(&["b", "a", "c"]),
+                now + Duration::from_millis(QUICK_PENDING_ORDER_MS),
+            )),
+            ..Default::default()
+        };
+        let model_old = keys(&["a", "b", "c"]);
+        assert_eq!(
+            resolve_quick_visual_order(&mut anim, &model_old, now),
+            keys(&["b", "a", "c"]),
+            "回包前保持预览顺序避免换位动画跳回旧位置"
+        );
+        let model_new = keys(&["b", "a", "c"]);
+        assert_eq!(resolve_quick_visual_order(&mut anim, &model_new, now), model_new);
+        assert!(anim.pending_order.is_none(), "模型顺序已与预览一致后清除待回包状态");
+
+        anim.pending_order = Some((
+            keys(&["b", "a", "c"]),
+            now + Duration::from_millis(10),
+        ));
+        let later = now + Duration::from_millis(11);
+        assert_eq!(resolve_quick_visual_order(&mut anim, &model_old, later), model_old, "超时回到模型顺序");
+        assert!(anim.pending_order.is_none());
+
+        anim.pending_order = Some((
+            keys(&["x", "y"]),
+            now + Duration::from_millis(QUICK_PENDING_ORDER_MS),
+        ));
+        assert_eq!(
+            resolve_quick_visual_order(&mut anim, &model_old, now),
+            model_old,
+            "key 集合变化（切换查询/新增条目）时丢弃过期预览顺序"
+        );
+        assert!(anim.pending_order.is_none());
+    }
+
+    #[test]
+    fn quick_animation_active_covers_drag_pending_order_and_unsettled_slides() {
+        let now = Instant::now();
+        let mut state = LauncherState::new();
+        assert!(!state.quick_animation_active(now));
+        state.quick_anims[QuickRow::Recent.index()].pending_order =
+            Some((keys(&["a"]), now + Duration::from_millis(QUICK_PENDING_ORDER_MS)));
+        assert!(state.quick_animation_active(now), "待回包预览顺序需要继续出帧");
+        state.quick_anims[QuickRow::Recent.index()].pending_order = None;
+
+        let mut slide = QuickSlide::at(0.0, now);
+        slide.retarget_to(80.0, now);
+        state.quick_anims[QuickRow::Frequent.index()]
+            .slides
+            .insert("a".into(), slide);
+        assert!(state.quick_animation_active(now));
+        let done = now + Duration::from_millis(QUICK_SLIDE_MS as u64 + 1);
+        assert!(!state.quick_animation_active(done), "动画收敛后停止请求重绘");
+
+        state.quick_drag = Some(QuickDragState {
+            row: QuickRow::Recent,
+            key: "a".into(),
+            from: 0,
+            start: (0.0, 0.0),
+            pointer: (20.0, 0.0),
+            active: true,
+            target: 0,
+            grab_dx: 0.0,
+            base_order: keys(&["a"]),
+        });
+        assert!(state.quick_animation_active(done), "拖拽进行中持续出帧");
+        state.quick_drag.as_mut().unwrap().active = false;
+        assert!(!state.quick_animation_active(done), "仅按下未拖动无需动画帧");
     }
 
     #[test]
