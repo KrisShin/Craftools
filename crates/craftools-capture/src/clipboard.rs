@@ -1,4 +1,4 @@
-//! Win32 剪贴板读写：CF_DIB（24 位自底向上）+ 注册的 "PNG" 格式。
+//! Win32 剪贴板读写：CF_DIB（24 位自底向上）+ 注册的 "PNG" 格式 + CF_UNICODETEXT 文本。
 
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use crate::wutil::wide;
 
 const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
+const CF_UNICODETEXT: u32 = 13;
 
 /// 打开剪贴板后的自动关闭守卫。
 struct ClipboardGuard;
@@ -53,6 +54,27 @@ unsafe fn set_bytes(format: u32, bytes: &[u8]) -> Result<()> {
     if let Err(e) = SetClipboardData(format, HANDLE(hglobal.0)) {
         let _ = GlobalFree(hglobal);
         return Err(e).context("SetClipboardData 失败");
+    }
+    Ok(())
+}
+
+/// 把文本编码为 `CF_UNICODETEXT` 要求的 UTF-16LE 字节（含结尾 NUL）。
+pub(crate) fn utf16_clipboard_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((text.len() + 1) * 2);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// 把纯文本写入剪贴板（CF_UNICODETEXT）。取色复制 `#RRGGBB` / `rgb(r, g, b)` 使用。
+pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<()> {
+    let bytes = utf16_clipboard_bytes(text);
+    let _guard = open_clipboard(owner)?;
+    unsafe {
+        EmptyClipboard().context("EmptyClipboard 失败")?;
+        set_bytes(CF_UNICODETEXT, &bytes)?;
     }
     Ok(())
 }

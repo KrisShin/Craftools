@@ -1,8 +1,8 @@
 //! craftools-capture — 区域截图/标注/复制保存/贴图窗口。
 //!
 //! 公开 API：
-//! - [`start_region_capture`]：冻结屏幕并在独立线程显示全屏浮层（框选、矩形/圆形/箭头/
-//!   自由画笔/文字标注，标注完成后可选中修改；复制/保存/贴图/区域录屏/OCR）；
+//! - [`start_region_capture`]：冻结屏幕并在独立线程显示全屏浮层（框选、矩形/圆形/箭头/自由画笔/文字/马赛克/序号
+//!   标注，标注完成后可选中修改；复制/保存/贴图/区域录屏/OCR）；
 //! - [`start_region_select_for_record`]：录屏选区浮层，拖拽选区完成后经 `on_action(Record(rect))` 回传；
 //! - [`pin_image_from_clipboard`]：读取剪贴板图片并在独立线程创建置顶贴图窗口；
 //! - [`pin_image_bytes`]：直接用 BGRA 像素创建贴图窗口（供合成结果/外部调用）；

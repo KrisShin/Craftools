@@ -1,4 +1,4 @@
-//! 区域截图浮层：冻结屏幕截图、拖拽选区、工具条、矩形/圆形/箭头/自由画笔/文字标注、
+//! 区域截图浮层：冻结屏幕截图、拖拽选区、工具条、矩形/圆形/箭头/自由画笔/文字/马赛克/序号标注、
 //! 标注完成后选中修改、复制/保存/贴图/区域录屏/OCR。
 
 use std::cell::Cell;
@@ -11,6 +11,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, GetLastError, SetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM, WIN32_ERROR};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent,
     INPUT, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
@@ -52,6 +53,8 @@ const WM_APP_LONG_WHEEL: u32 = WM_APP + 43;
 const WM_APP_LONG_AUTO: u32 = WM_APP + 44;
 /// 自动滚动期间检测到用户键盘/鼠标输入（在钩子线程投递，wparam 为 VK，0 表示鼠标）。
 const WM_APP_LONG_USER_INPUT: u32 = WM_APP + 45;
+/// 取色模式下低层键盘钩子拦截 Shift 后投递格式切换（避免输入法借 Shift 切换中英文）。
+const WM_APP_PICK_SHIFT_FORMAT: u32 = WM_APP + 46;
 /// 每次自动滚动完成后等待画面稳定再发下一次滚轮。
 const AUTO_SCROLL_NEXT_DELAY: Duration = Duration::from_millis(140);
 /// 发送自动滚轮后等待目标应用开始滚动的超时；超时视为本次未滚动。
@@ -339,6 +342,147 @@ fn clamp_point_to_rect(r: Rect, x: i32, y: i32) -> (i32, i32) {
     (x.clamp(r.x, (r.x + r.w - 1).max(r.x)), y.clamp(r.y, (r.y + r.h - 1).max(r.y)))
 }
 
+// ---------------------------------------------------------------------------
+// 取色：纯逻辑（格式、像素采样、放大镜布局）
+// ---------------------------------------------------------------------------
+
+/// 放大镜采样网格边长（奇数，光标像素位于中心格）。
+const LOUPE_GRID_N: i32 = 9;
+const LOUPE_HALF: i32 = LOUPE_GRID_N / 2;
+
+/// 取色主格式：大写十六进制 `#RRGGBB`。
+fn format_hex(rgb: (u8, u8, u8)) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb.0, rgb.1, rgb.2)
+}
+
+/// 取色次格式：小写 CSS `rgb(r, g, b)`。
+fn format_rgb(rgb: (u8, u8, u8)) -> String {
+    format!("rgb({}, {}, {})", rgb.0, rgb.1, rgb.2)
+}
+
+/// 取色模式下显示与复制的色号格式：按 Shift 在十六进制与 RGB 之间切换。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickFormat {
+    Hex,
+    Rgb,
+}
+
+impl PickFormat {
+    fn toggled(self) -> Self {
+        match self {
+            PickFormat::Hex => PickFormat::Rgb,
+            PickFormat::Rgb => PickFormat::Hex,
+        }
+    }
+
+    fn format(self, rgb: (u8, u8, u8)) -> String {
+        match self {
+            PickFormat::Hex => format_hex(rgb),
+            PickFormat::Rgb => format_rgb(rgb),
+        }
+    }
+}
+
+/// 放大镜标签第二行快捷键提示（中文源文案，绘制前经 i18n 翻译）。
+const PICK_HINT_TEXT: &str = "Shift 切换格式 · C 复制";
+
+/// 非工具条左键是否应路由给取色逻辑（取色激活时不创建/选中标注、不拖拽选区）。
+fn routes_click_to_eyedropper(tool: Tool, has_selection: bool, prev_tool: Option<Tool>) -> bool {
+    tool == Tool::PickColor && has_selection && prev_tool.is_some()
+}
+
+/// 取色采样结果：光标客户区坐标与该处 `(r, g, b)`。
+type PickSample = ((i32, i32), (u8, u8, u8));
+
+/// 从冻结的原始截屏 BGRA 缓冲采样指定客户区像素；越界/缓冲不足返回 None。
+fn sample_screen_pixel(screen: &[u8], w: i32, h: i32, x: i32, y: i32) -> Option<(u8, u8, u8)> {
+    if w <= 0 || h <= 0 || x < 0 || y < 0 || x >= w || y >= h {
+        return None;
+    }
+    let off = ((y as usize) * (w as usize) + x as usize) * 4;
+    if off + 4 > screen.len() {
+        return None;
+    }
+    // BGRA：字节序 b, g, r, a。
+    Some((screen[off + 2], screen[off + 1], screen[off]))
+}
+
+/// 放大镜几何布局（浮层客户区坐标）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoupeLayout {
+    /// 放大镜外框（含边框）。
+    frame: Rect,
+    /// 颜色文本底板。
+    label: Rect,
+    cell: i32,
+    border: i32,
+    pad_x: i32,
+    pad_y: i32,
+    line_h: i32,
+    line_gap: i32,
+}
+
+impl LoupeLayout {
+    /// 网格内区左上角。
+    fn inner_origin(&self) -> (i32, i32) {
+        (self.frame.x + self.border, self.frame.y + self.border)
+    }
+}
+
+/// 计算放大镜与配色标签的位置：优先放在光标右下，放不下翻到左上，
+/// 最终整体夹取在窗口 `[0, win_w] × [0, win_h]` 内。
+/// `label_line_h` / `label_line_gap` 为两行颜色文本的行高与行距（由调用方按字体测量）。
+fn loupe_layout(
+    cursor: (i32, i32),
+    win_w: i32,
+    win_h: i32,
+    scale: f32,
+    label_w: i32,
+    label_line_h: i32,
+    label_line_gap: i32,
+) -> LoupeLayout {
+    let cell = ((11.0 * scale).round() as i32).max(6);
+    let border = (2.0 * scale).round().max(1.0) as i32;
+    let pad_x = (8.0 * scale).round().max(4.0) as i32;
+    let pad_y = (5.0 * scale).round().max(3.0) as i32;
+    let gap = (4.0 * scale).round().max(2.0) as i32;
+    let offset = (18.0 * scale).round().max(8.0) as i32;
+    let box_side = cell * LOUPE_GRID_N + border * 2;
+    let label_box_w = (label_w + pad_x * 2).max(box_side);
+    let label_box_h = label_line_h * 2 + label_line_gap + pad_y * 2;
+    let total_h = box_side + gap + label_box_h;
+
+    let mut gx = cursor.0 + offset;
+    if gx + box_side > win_w - 2 {
+        gx = cursor.0 - offset - box_side;
+    }
+    let mut gy = cursor.1 + offset;
+    if gy + total_h > win_h - 2 {
+        gy = cursor.1 - offset - total_h;
+    }
+    let gx = gx.clamp(0, (win_w - box_side).max(0));
+    let gy = gy.clamp(0, (win_h - total_h).max(0));
+
+    let frame = Rect { x: gx, y: gy, w: box_side, h: box_side };
+    let lx = (gx + (box_side - label_box_w) / 2).clamp(0, (win_w - label_box_w).max(0));
+    let mut ly = gy + box_side + gap;
+    if ly + label_box_h > win_h {
+        ly = gy - gap - label_box_h;
+    }
+    let ly = ly.clamp(0, (win_h - label_box_h).max(0));
+    let label = Rect { x: lx, y: ly, w: label_box_w, h: label_box_h };
+    LoupeLayout {
+        frame,
+        label,
+        cell,
+        border,
+        pad_x,
+        pad_y,
+        line_h: label_line_h.max(1),
+        line_gap: label_line_gap.max(0),
+    }
+}
+
 fn bounds_to_rect(b: (i32, i32, i32, i32)) -> Rect {
     Rect { x: b.0, y: b.1, w: b.2 - b.0, h: b.3 - b.1 }
 }
@@ -354,6 +498,9 @@ enum Tool {
     Arrow,
     Freehand,
     Text,
+    Mosaic,
+    Number,
+    PickColor,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -382,6 +529,9 @@ impl ButtonAction {
             ButtonAction::Tool(Tool::Arrow) => Icon::Arrow,
             ButtonAction::Tool(Tool::Freehand) => Icon::Pen,
             ButtonAction::Tool(Tool::Text) => Icon::Text,
+            ButtonAction::Tool(Tool::Mosaic) => Icon::Mosaic,
+            ButtonAction::Tool(Tool::Number) => Icon::Number,
+            ButtonAction::Tool(Tool::PickColor) => Icon::Eyedropper,
             ButtonAction::Undo => Icon::Undo,
             ButtonAction::Redo => Icon::Redo,
             ButtonAction::Copy => Icon::Check,
@@ -1090,6 +1240,46 @@ thread_local! {
     static LONG_WHEEL_TARGET: Cell<isize> = const { Cell::new(0) };
     /// 自动滚动进行中：钩子据此把任意用户键盘/鼠标输入投递为中断事件。
     static LONG_AUTO_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// 取色模式低层键盘钩子拦截 Shift 的浮层窗口句柄（0 表示未启用）。
+    static PICK_SHIFT_TARGET: Cell<isize> = const { Cell::new(0) };
+    /// 取色模式 Shift 是否已按下：只在首次按下时投递一次格式切换。
+    static PICK_SHIFT_DOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 是否为 Shift 虚拟键（通用 Shift 与左右 Shift）。
+fn is_shift_vk(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
+}
+
+/// 取色模式低层键盘钩子：在输入法之前吞掉 Shift 的按下/抬起，阻止输入法借 Shift 切换
+/// 中英文；首次按下时投递格式切换消息。仅在浮层位于前台时拦截，避免影响其它程序。
+unsafe extern "system" fn pick_keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let target = PICK_SHIFT_TARGET.with(|c| c.get());
+        if target != 0 {
+            let msg = wparam.0 as u32;
+            if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+                let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                if is_shift_vk(info.vkCode) {
+                    let fg = GetForegroundWindow();
+                    if fg.0 as isize == target {
+                        let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                        let was_down = PICK_SHIFT_DOWN.with(|c| c.replace(down));
+                        if down && !was_down {
+                            let _ = PostMessageW(
+                                HWND(target as _),
+                                WM_APP_PICK_SHIFT_FORMAT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
 }
 
 /// 低层鼠标钩子：滚轮增量投递给浮层用于即时抓帧/预期位移；自动滚动期间把真实鼠标输入
@@ -1185,6 +1375,16 @@ struct Overlay {
     selecting: bool,
     sel_anchor: (i32, i32),
     tool: Tool,
+    /// 进入取色模式前的工具；Some 表示取色模式激活，右键 / Esc 退出时恢复该工具。
+    pick_prev_tool: Option<Tool>,
+    /// 取色模式下光标在浮层客户区的采样位置；None 表示光标在窗口外/离开，不显示放大镜。
+    pick_cursor: Option<(i32, i32)>,
+    /// 取色模式 Shift 拦截用低层键盘钩子；进入取色时安装，退出 / 关闭时卸载。
+    pick_key_hook: Option<HHOOK>,
+    /// 进入取色模式前的输入法上下文；Some 表示取色期间已解除窗口的输入法绑定。
+    pick_ime_context: Option<HIMC>,
+    /// 取色模式当前色号格式（Shift 切换）：放大镜显示该格式，C / 左键复制该格式。
+    pick_format: PickFormat,
     current_color: AnnotRgb,
     color_band_pos: f32,
     /// 最近使用的 3 个颜色（最新在前）。
@@ -1281,6 +1481,11 @@ impl Drop for Overlay {
             }
             LONG_AUTO_ACTIVE.with(|c| c.set(false));
             LONG_WHEEL_TARGET.with(|c| c.set(0));
+            if let Some(hook) = self.pick_key_hook.take() {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            PICK_SHIFT_TARGET.with(|c| c.set(0));
+            PICK_SHIFT_DOWN.with(|c| c.set(false));
             if !self.long_hud.0.is_null() {
                 let _ = DestroyWindow(self.long_hud);
                 self.long_hud = HWND::default();
@@ -1568,12 +1773,16 @@ pub(crate) fn compose_annotated_region(
         {
             let mut canvas = Canvas::new(&mut data, w, h);
             for a in annotations {
-                canvas.draw_annotation_aa(a, -sel.x, -sel.y, scale);
+                if matches!(a, Annotation::Mosaic { .. }) {
+                    canvas.apply_mosaic(a, screen, screen_w, screen_h, (-sel.x, -sel.y), (sel.x, sel.y));
+                } else {
+                    canvas.draw_annotation_aa(a, -sel.x, -sel.y, scale);
+                }
             }
         }
         let has_text = annotations
             .iter()
-            .any(|a| matches!(a, Annotation::Text { .. }));
+            .any(|a| matches!(a, Annotation::Text { .. } | Annotation::Number { .. }));
         if has_text {
             if let Some(mut dib) = Dib::new(w, h) {
                 if let Some(dc) = MemDc::new() {
@@ -1581,7 +1790,7 @@ pub(crate) fn compose_annotated_region(
                         unsafe {
                             dib.as_mut_slice().copy_from_slice(&data);
                             for a in annotations {
-                                if matches!(a, Annotation::Text { .. }) {
+                                if matches!(a, Annotation::Text { .. } | Annotation::Number { .. }) {
                                     draw::draw_annotation(dc.0, a, -sel.x, -sel.y, font, scale);
                                 }
                             }
@@ -1689,6 +1898,11 @@ impl Overlay {
             selecting: false,
             sel_anchor: (0, 0),
             tool: Tool::Rect,
+            pick_prev_tool: None,
+            pick_cursor: None,
+            pick_format: PickFormat::Hex,
+            pick_key_hook: None,
+            pick_ime_context: None,
             current_color: PRESET_COLORS[0],
             color_band_pos: nearest_color_band_pos(PRESET_COLORS[0]),
             recent_colors: vec![PRESET_COLORS[0], PRESET_COLORS[1], PRESET_COLORS[2]],
@@ -1765,6 +1979,247 @@ impl Overlay {
         }
     }
 
+    // ----- 取色模式 -----------------------------------------------------
+
+    /// 取色模式是否激活：已建立选区且当前工具为取色（进入时记录了待恢复的工具）。
+    fn is_picking(&self) -> bool {
+        routes_click_to_eyedropper(self.tool, self.sel.is_some(), self.pick_prev_tool)
+    }
+
+    /// 切入取色模式：记录原工具，清除选中/拖拽/文字输入状态，按当前光标初始化放大镜。
+    fn enter_pick_mode(&mut self) {
+        if self.sel.is_none() {
+            return;
+        }
+        if self.tool != Tool::PickColor {
+            self.pick_prev_tool = Some(self.tool);
+        }
+        self.tool = Tool::PickColor;
+        self.pick_format = PickFormat::Hex;
+        self.select_annotation(None);
+        self.draft = None;
+        self.move_drag = None;
+        self.resize_drag = None;
+        self.sel_resize_drag = None;
+        self.slider_dragging = false;
+        self.color_slider_dragging = false;
+        let (sx, sy) = wutil::cursor_pos();
+        let (cx, cy) = (sx - self.ox, sy - self.oy);
+        self.cursor = Some((cx, cy));
+        self.pick_cursor = (cx >= 0 && cy >= 0 && cx < self.w && cy < self.h).then_some((cx, cy));
+        self.invalidate(None);
+        self.invalidate_toolbar();
+        self.set_pick_shift_intercept(true);
+        let _ = self.apply_cursor(cx, cy);
+    }
+
+    /// 退出取色模式并恢复进入前的工具（右键 / Esc / 切换其它工具时调用），不关闭浮层。
+    fn exit_pick_mode(&mut self) {
+        if self.tool != Tool::PickColor && self.pick_prev_tool.is_none() {
+            return;
+        }
+        self.set_pick_shift_intercept(false);
+        self.tool = self.pick_prev_tool.take().unwrap_or(Tool::Rect);
+        self.pick_cursor = None;
+        self.invalidate(None);
+        self.invalidate_toolbar();
+        if let Some((cx, cy)) = self.cursor {
+            let _ = self.apply_cursor(cx, cy);
+        }
+    }
+
+    /// 取色模式开启/关闭 Shift 拦截：解除窗口输入法上下文（防止 Shift 切换中英文），
+    /// 并安装低层键盘钩子吞掉 Shift 按下/抬起（防止输入法在消息到达前就切换）。
+    fn set_pick_shift_intercept(&mut self, enable: bool) {
+        if enable {
+            if self.pick_ime_context.is_none() {
+                let prev = unsafe { ImmAssociateContext(self.hwnd, HIMC(ptr::null_mut())) };
+                self.pick_ime_context = Some(prev);
+            }
+            PICK_SHIFT_TARGET.with(|c| c.set(self.hwnd.0 as isize));
+            PICK_SHIFT_DOWN.with(|c| c.set(false));
+            if self.pick_key_hook.is_none() {
+                let hinstance = wutil::module_instance();
+                if let Ok(hook) = unsafe {
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(pick_keyboard_hook), hinstance, 0)
+                } {
+                    self.pick_key_hook = Some(hook);
+                }
+            }
+        } else {
+            PICK_SHIFT_TARGET.with(|c| c.set(0));
+            PICK_SHIFT_DOWN.with(|c| c.set(false));
+            if let Some(hook) = self.pick_key_hook.take() {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+            }
+            if let Some(prev) = self.pick_ime_context.take() {
+                unsafe {
+                    let _ = ImmAssociateContext(self.hwnd, prev);
+                }
+            }
+        }
+    }
+
+    /// 当前取色采样位置与颜色（始终读冻结原始截屏 `self.screen`，不是压暗后的缓冲）。
+    fn pick_sample(&self) -> Option<PickSample> {
+        let cursor = self.pick_cursor?;
+        let rgb = sample_screen_pixel(&self.screen, self.w, self.h, cursor.0, cursor.1)?;
+        Some((cursor, rgb))
+    }
+
+    /// 按当前 DPI、当前格式色号与快捷键提示尺寸计算放大镜与标签布局。
+    fn loupe_layout_for(&self, cursor: (i32, i32), rgb: (u8, u8, u8)) -> LoupeLayout {
+        let value = self.pick_format.format(rgb);
+        let hint = craftools_core::i18n::translate(PICK_HINT_TEXT);
+        let (w1, h1) = unsafe { draw::measure_text(self.back_dc.0, self.ui_font, &value) };
+        let (w2, h2) = unsafe { draw::measure_text(self.back_dc.0, self.ui_font, &hint) };
+        let line_h = if h1.max(h2) > 0 {
+            h1.max(h2)
+        } else {
+            (14.0 * self.scale).round().max(10.0) as i32
+        };
+        let line_gap = (2.0 * self.scale).round().max(1.0) as i32;
+        let label_w = w1.max(w2).max(1);
+        loupe_layout(cursor, self.w, self.h, self.scale, label_w, line_h, line_gap)
+    }
+
+    /// Shift 切换取色格式（十六进制 ↔ RGB），并只重绘放大镜区域。
+    fn toggle_pick_format(&mut self) {
+        self.pick_format = self.pick_format.toggled();
+        if let Some((cursor, rgb)) = self.pick_sample() {
+            let layout = self.loupe_layout_for(cursor, rgb);
+            let area = inflate_rect(union_rect(layout.frame, layout.label), 6);
+            self.invalidate_clamped(area);
+        }
+    }
+
+    /// 更新取色采样位置，并只失效旧/新放大镜覆盖区。
+    fn set_pick_cursor(&mut self, pos: Option<(i32, i32)>) {
+        if self.pick_cursor == pos {
+            return;
+        }
+        let old = self.pick_cursor;
+        self.pick_cursor = pos;
+        let mut dirty: Option<Rect> = None;
+        for p in [old, pos].into_iter().flatten() {
+            if let Some(rgb) = sample_screen_pixel(&self.screen, self.w, self.h, p.0, p.1) {
+                let layout = self.loupe_layout_for(p, rgb);
+                let area = inflate_rect(union_rect(layout.frame, layout.label), 6);
+                dirty = Some(match dirty {
+                    Some(u) => union_rect(u, area),
+                    None => area,
+                });
+            }
+        }
+        if let Some(d) = dirty {
+            self.invalidate_clamped(d);
+        }
+    }
+
+    /// 取色模式下左键 / C 键：从冻结截屏采样光标像素并按当前格式（Shift 切换）复制色号。
+    /// 取色后保持取色工具激活，不退出浮层、不复制截图。
+    fn pick_color_at(&mut self, cx: i32, cy: i32) {
+        let Some(rgb) = sample_screen_pixel(&self.screen, self.w, self.h, cx, cy) else {
+            return;
+        };
+        let text = self.pick_format.format(rgb);
+        match clipboard::copy_text_to_clipboard(self.hwnd, &text) {
+            Ok(()) => {
+                let msg = format!("已复制 {text}");
+                self.notify_action(true, &msg);
+            }
+            Err(e) => {
+                let msg = format!("复制颜色失败: {e:#}");
+                self.notify_action(false, &msg);
+            }
+        }
+        self.pointer_released_at = Some(Instant::now());
+    }
+
+    /// 取色模式下按 C：复制当前采样位置按当前格式显示的色号。
+    fn copy_picked_color(&mut self) {
+        if let Some((cursor, _)) = self.pick_sample() {
+            self.pick_color_at(cursor.0, cursor.1);
+        }
+    }
+
+    /// 在抗锯齿画布上绘制放大镜（9×9 原始像素放大 + 网格 + 中心十字）与玻璃标签底板。
+    fn paint_loupe(&self, c: &mut Canvas, layout: &LoupeLayout, cursor: (i32, i32)) {
+        let s = self.scale;
+        let f = layout.frame;
+        let radius = (7.0 * s).min(f.w as f32 * 0.5);
+        c.fill_rounded_rect(
+            Rect { x: f.x, y: f.y + (2.0 * s).round() as i32, ..f },
+            radius,
+            Rgba::new(0, 0, 0, 80),
+        );
+        c.fill_rounded_rect(f, radius, Rgba::new(20, 25, 38, 246));
+        let (ix, iy) = layout.inner_origin();
+        for row in 0..LOUPE_GRID_N {
+            for col in 0..LOUPE_GRID_N {
+                let sx = cursor.0 + col - LOUPE_HALF;
+                let sy = cursor.1 + row - LOUPE_HALF;
+                let color = match sample_screen_pixel(&self.screen, self.w, self.h, sx, sy) {
+                    Some((r, g, b)) => Rgba::opaque(r, g, b),
+                    None => Rgba::new(74, 82, 98, 255),
+                };
+                c.fill_rect(
+                    Rect {
+                        x: ix + col * layout.cell,
+                        y: iy + row * layout.cell,
+                        w: layout.cell,
+                        h: layout.cell,
+                    },
+                    color,
+                );
+            }
+        }
+        let inner_side = layout.cell * LOUPE_GRID_N;
+        let grid_line = Rgba::new(255, 255, 255, 34);
+        for i in 1..LOUPE_GRID_N {
+            let lx = ix + i * layout.cell;
+            c.fill_rect(Rect { x: lx, y: iy, w: 1, h: inner_side }, grid_line);
+            let ly = iy + i * layout.cell;
+            c.fill_rect(Rect { x: ix, y: ly, w: inner_side, h: 1 }, grid_line);
+        }
+        // 中心采样格：白色外框 + 强调色内框 + 十字线。
+        let center = Rect {
+            x: ix + LOUPE_HALF * layout.cell,
+            y: iy + LOUPE_HALF * layout.cell,
+            w: layout.cell,
+            h: layout.cell,
+        };
+        let frame_line = (1.5 * s).round().max(1.0) as i32;
+        c.stroke_rect(inflate_rect(center, 1), frame_line, Rgba::new(255, 255, 255, 230));
+        c.stroke_rect(center, frame_line, Rgba::new(104, 150, 255, 255));
+        let cx = center.x as f32 + layout.cell as f32 * 0.5;
+        let cy = center.y as f32 + layout.cell as f32 * 0.5;
+        let half = layout.cell as f32 * 0.5;
+        c.stroke_segment(cx - half, cy, cx + half, cy, 1.0, Rgba::new(255, 255, 255, 200));
+        c.stroke_segment(cx, cy - half, cx, cy + half, 1.0, Rgba::new(255, 255, 255, 200));
+        c.stroke_rounded_rect(f, radius, (1.0 * s).max(1.0), Rgba::new(255, 255, 255, 110));
+        self.paint_glass_pill(c, layout.label);
+    }
+
+    /// 在放大镜标签上用 GDI 绘制当前格式的色号（第一行）与快捷键提示（第二行）。
+    fn draw_loupe_content(&self, hdc: HDC) {
+        let Some(((cx, cy), sampled)) = self.pick_sample() else {
+            return;
+        };
+        let layout = self.loupe_layout_for((cx, cy), sampled);
+        let value = self.pick_format.format(sampled);
+        let hint = craftools_core::i18n::translate(PICK_HINT_TEXT);
+        unsafe {
+            let x = layout.label.x + layout.pad_x;
+            let y1 = layout.label.y + layout.pad_y;
+            draw::draw_text_line(hdc, x, y1, &value, self.ui_font, rgb(255, 255, 255));
+            let y2 = y1 + layout.line_h + layout.line_gap;
+            draw::draw_text_line(hdc, x, y2, &hint, self.ui_font, rgb(176, 190, 212));
+        }
+    }
+
     // ----- 绘制 ---------------------------------------------------------
 
     fn paint(&mut self, hwnd: HWND) {
@@ -1816,23 +2271,33 @@ impl Overlay {
                     if editing == Some(i) || matches!(a, Annotation::Text { .. }) {
                         continue;
                     }
-                    canvas.draw_annotation_aa(a, 0, 0, self.scale);
+                    if matches!(a, Annotation::Mosaic { .. }) {
+                        canvas.apply_mosaic(a, &self.screen, self.w, self.h, (0, 0), (0, 0));
+                    } else {
+                        canvas.draw_annotation_aa(a, 0, 0, self.scale);
+                    }
                 }
                 if let Some(d) = &self.draft {
                     if !matches!(d, Annotation::Text { .. }) {
-                        canvas.draw_annotation_aa(d, 0, 0, self.scale);
+                        if matches!(d, Annotation::Mosaic { .. }) {
+                            canvas.apply_mosaic(d, &self.screen, self.w, self.h, (0, 0), (0, 0));
+                        } else {
+                            canvas.draw_annotation_aa(d, 0, 0, self.scale);
+                        }
                     }
                 }
             }
             let hdc = self.back_dc.0;
             for (i, a) in self.annotations.iter().enumerate() {
-                if editing == Some(i) || !matches!(a, Annotation::Text { .. }) {
+                if editing == Some(i)
+                    || !matches!(a, Annotation::Text { .. } | Annotation::Number { .. })
+                {
                     continue;
                 }
                 draw::draw_annotation(hdc, a, 0, 0, self.font, self.scale);
             }
             if let Some(d) = &self.draft {
-                if matches!(d, Annotation::Text { .. }) {
+                if matches!(d, Annotation::Text { .. } | Annotation::Number { .. }) {
                     draw::draw_annotation(hdc, d, 0, 0, self.font, self.scale);
                 }
             }
@@ -1857,6 +2322,8 @@ impl Overlay {
             } else {
                 self.draw_hint_text(hdc);
             }
+            // 取色放大镜的两行颜色文本叠在放大镜底板之上。
+            self.draw_loupe_content(hdc);
             let _ = GdiFlush();
         }
     }
@@ -2137,6 +2604,11 @@ impl Overlay {
         }
         if let Some(rect) = self.tooltip_rect() {
             self.paint_glass_pill(c, rect);
+        }
+        // 取色放大镜置顶绘制（含光标附近采样网格与玻璃标签底板）。
+        if let Some((cursor, rgb)) = self.pick_sample() {
+            let layout = self.loupe_layout_for(cursor, rgb);
+            self.paint_loupe(c, &layout, cursor);
         }
     }
 
@@ -2442,6 +2914,9 @@ impl Overlay {
             (Tool::Arrow, "箭头"),
             (Tool::Freehand, "画笔"),
             (Tool::Text, "文字"),
+            (Tool::Mosaic, "马赛克"),
+            (Tool::Number, "序号"),
+            (Tool::PickColor, "取色"),
         ] {
             tools.push((ButtonAction::Tool(tool), label, None, icon_btn_w, false, false));
         }
@@ -2608,9 +3083,13 @@ impl Overlay {
         match a {
             Annotation::Text { .. } => self.annotation_rect(a),
             Annotation::Rect { x0, y0, x1, y1, .. }
-            | Annotation::Circle { x0, y0, x1, y1, .. } => {
+            | Annotation::Circle { x0, y0, x1, y1, .. }
+            | Annotation::Mosaic { x0, y0, x1, y1, .. } => {
                 let (l, t, r, b) = annot::normalize(*x0, *y0, *x1, *y1);
                 Rect { x: l, y: t, w: r - l, h: b - t }
+            }
+            Annotation::Number { x, y, r, .. } => {
+                Rect { x: x - r, y: y - r, w: r * 2, h: r * 2 }
             }
             Annotation::Arrow { x0, y0, x1, y1, .. } => Rect {
                 x: (*x0).min(*x1),
@@ -2703,6 +3182,9 @@ impl Overlay {
         if self.toolbar_hit(x, y).is_some() {
             return IDC_ARROW;
         }
+        if self.tool == Tool::PickColor {
+            return IDC_CROSS;
+        }
         if let Some(c) = self.handle_hit(x, y) {
             return c.cursor();
         }
@@ -2786,8 +3268,10 @@ impl Overlay {
         let old = self.selected_ann.and_then(|i| self.annotations.get(i)).map(|a| self.annotation_rect(a));
         self.selected_ann = idx;
         if let Some(a) = idx.and_then(|i| self.annotations.get(i)) {
-            self.current_color = a.color();
-            self.color_band_pos = nearest_color_band_pos(a.color());
+            if let Some(c) = a.color() {
+                self.current_color = c;
+                self.color_band_pos = nearest_color_band_pos(c);
+            }
             if let Some(w) = a.stroke_width() {
                 let logical = (w as f32 / self.scale.max(0.5))
                     .clamp(MIN_STROKE_LOGICAL, MAX_STROKE_LOGICAL);
@@ -2813,8 +3297,7 @@ impl Overlay {
     fn stroke_target_selected(&self) -> bool {
         self.selected_ann
             .and_then(|i| self.annotations.get(i))
-            .and_then(|a| a.stroke_width())
-            .is_some()
+            .is_some_and(|a| a.stroke_width().is_some() || matches!(a, Annotation::Number { .. }))
     }
 
     fn color_target_active(&self) -> bool {
@@ -2838,9 +3321,12 @@ impl Overlay {
         let width = self.stroke();
         let mut dirty: Option<Rect> = None;
         if let Some(i) = self.selected_ann {
+            let scale = self.scale;
             if let Some(a) = self.annotations.get_mut(i) {
                 if a.stroke_width().is_some() {
                     a.set_width(width);
+                } else if let Annotation::Number { r, .. } = a {
+                    *r = annot::number_radius(width, scale);
                 }
             }
             dirty = self.annotations.get(i).map(|a| self.annotation_rect(a));
@@ -2876,7 +3362,7 @@ impl Overlay {
     }
 
     fn on_mouse_wheel(&mut self, steps: f32) {
-        if self.sel.is_none() || self.selecting || steps == 0.0 {
+        if self.is_picking() || self.sel.is_none() || self.selecting || steps == 0.0 {
             return;
         }
         // 滚轮与粗细滑动条联动：每格 1 逻辑像素，高精度滚轮按比例增减。
@@ -2908,6 +3394,11 @@ impl Overlay {
         self.invalidate_clamped(inflate_rect(rect, 10));
         self.invalidate_toolbar();
         true
+    }
+
+    /// 下一个序号（取现有最大编号 + 1，见 [`annot::next_number`]）。
+    fn next_number(&self) -> u32 {
+        annot::next_number(&self.annotations)
     }
 
     /// 记录一次操作前的标注快照，并清空重做栈。
@@ -2974,7 +3465,8 @@ impl Overlay {
         let selected_changed = self
             .selected_ann
             .and_then(|i| self.annotations.get(i))
-            .is_some_and(|a| a.color() != c);
+            .and_then(|a| a.color())
+            .is_some_and(|c0| c0 != c);
         let editing_changed = self
             .text_input
             .as_ref()
@@ -3133,6 +3625,11 @@ impl Overlay {
             self.handle_toolbar_press(action, cx);
             return;
         }
+        // 取色模式：左键按当前格式复制光标处颜色，不创建/选中标注、不拖拽选区。
+        if self.is_picking() {
+            self.pick_color_at(cx, cy);
+            return;
+        }
         // 选区边缘/四角：拖拽修改当前选区（工具条与选中标注手柄优先）。
         if self.handle_hit(cx, cy).is_none() {
             if let Some(handle) = self.sel_handle_hit(cx, cy) {
@@ -3203,7 +3700,25 @@ impl Overlay {
                         });
                         self.invalidate(None);
                     }
-                    Tool::Rect | Tool::Circle | Tool::Arrow | Tool::Freehand => {
+                    Tool::Number => {
+                        // 序号单击即放置：圆心夹在选区内，序号取当前最大编号 + 1。
+                        let (px, py) = clamp_point_to_rect(sel, cx, cy);
+                        let n = self.next_number();
+                        self.push_undo();
+                        self.annotations.push(Annotation::Number {
+                            x: px,
+                            y: py,
+                            r: annot::number_radius(self.stroke(), self.scale),
+                            n,
+                            color: self.current_color(),
+                        });
+                        let idx = self.annotations.len() - 1;
+                        self.select_annotation(Some(idx));
+                        let bounds = self.annotation_rect(&self.annotations[idx]);
+                        self.invalidate_clamped(inflate_rect(bounds, 8));
+                        self.invalidate_toolbar();
+                    }
+                    Tool::Rect | Tool::Circle | Tool::Arrow | Tool::Freehand | Tool::Mosaic => {
                         let (px, py) = clamp_point_to_rect(sel, cx, cy);
                         let color = self.current_color();
                         let width = self.stroke();
@@ -3212,12 +3727,15 @@ impl Overlay {
                             Tool::Circle => Annotation::Circle { x0: px, y0: py, x1: px, y1: py, color, width },
                             Tool::Arrow => Annotation::Arrow { x0: px, y0: py, x1: px, y1: py, color, width },
                             Tool::Freehand => Annotation::Freehand { points: vec![(px, py)], color, width },
-                            Tool::Text => unreachable!(),
+                            Tool::Mosaic => Annotation::Mosaic { x0: px, y0: py, x1: px, y1: py, block: width },
+                            Tool::Text | Tool::Number | Tool::PickColor => unreachable!(),
                         });
                         unsafe {
                             SetCapture(self.hwnd);
                         }
                     }
+                    // 取色模式在上方已提前返回，这里仅为穷尽匹配。
+                    Tool::PickColor => {}
                 }
                 return;
             }
@@ -3344,6 +3862,26 @@ impl Overlay {
         }
         if self.color_slider_dragging {
             self.update_color_from_x(cx);
+            return;
+        }
+        // 取色模式：只更新放大镜采样位置与工具条悬停，不拖拽选区、不选中/移动标注。
+        if self.is_picking() {
+            let inside = cx >= 0 && cy >= 0 && cx < self.w && cy < self.h;
+            self.set_pick_cursor(inside.then_some((cx, cy)));
+            unsafe {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            let hit = self.toolbar_hit(cx, cy);
+            if hit != self.hover {
+                self.set_hover_action(hit);
+            }
+            let _ = self.apply_cursor(cx, cy);
             return;
         }
         let _ = self.apply_cursor(cx, cy);
@@ -3489,7 +4027,9 @@ impl Overlay {
         let old_bounds = self.draft.as_ref().map(|d| bounds_to_rect(d.bounds(self.font_px, self.scale)));
         if let Some(d) = self.draft.as_mut() {
             match d {
-                Annotation::Rect { x1, y1, .. } | Annotation::Arrow { x1, y1, .. } => {
+                Annotation::Rect { x1, y1, .. }
+                | Annotation::Arrow { x1, y1, .. }
+                | Annotation::Mosaic { x1, y1, .. } => {
                     *x1 = px;
                     *y1 = py;
                 }
@@ -3520,7 +4060,7 @@ impl Overlay {
                         points.push((px, py));
                     }
                 }
-                Annotation::Text { .. } => {}
+                Annotation::Text { .. } | Annotation::Number { .. } => {}
             }
         }
         let new_bounds = self.draft.as_ref().map(|d| bounds_to_rect(d.bounds(self.font_px, self.scale)));
@@ -3556,6 +4096,13 @@ impl Overlay {
                 let _ = ReleaseCapture();
             }
             self.update_toolbar();
+            return;
+        }
+        // 取色模式：抬起只结束按压，不提交标注或移动，保持取色工具激活。
+        if self.is_picking() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
             return;
         }
         if self.sel_resize_drag.take().is_some() {
@@ -3625,7 +4172,8 @@ impl Overlay {
             }
             let keep = match &draft {
                 Annotation::Rect { x0, y0, x1, y1, .. }
-                | Annotation::Circle { x0, y0, x1, y1, .. } => {
+                | Annotation::Circle { x0, y0, x1, y1, .. }
+                | Annotation::Mosaic { x0, y0, x1, y1, .. } => {
                     (x1 - x0).abs() >= 2 && (y1 - y0).abs() >= 2
                 }
                 Annotation::Arrow { x0, y0, x1, y1, .. } => {
@@ -3634,7 +4182,7 @@ impl Overlay {
                     dx * dx + dy * dy >= 16.0
                 }
                 Annotation::Freehand { points, .. } => points.len() >= 2,
-                Annotation::Text { .. } => true,
+                Annotation::Text { .. } | Annotation::Number { .. } => true,
             };
             let bounds = bounds_to_rect(draft.bounds(self.font_px, self.scale));
             let count_before = self.annotations.len();
@@ -3678,6 +4226,13 @@ impl Overlay {
         self.selected_ann = None;
         self.draft = None;
         self.text_input = None;
+        // 新选区重新开始：清理取色状态并回到默认工具。
+        self.set_pick_shift_intercept(false);
+        self.pick_cursor = None;
+        self.pick_prev_tool = None;
+        if self.tool == Tool::PickColor {
+            self.tool = Tool::Rect;
+        }
         self.pointer_released_at = Some(Instant::now());
         self.toolbar_fixed_origin = None;
         self.update_toolbar();
@@ -3722,6 +4277,11 @@ impl Overlay {
     }
 
     fn on_rbutton_down(&mut self) {
+        // 取色模式：右键只退出取色并恢复原工具，不关闭浮层。
+        if self.is_picking() {
+            self.exit_pick_mode();
+            return;
+        }
         if self.text_input.is_some() {
             self.cancel_text();
             return;
@@ -3731,8 +4291,11 @@ impl Overlay {
 
     /// 关闭浮层：先清理拖拽状态，避免 DestroyWindow 释放鼠标捕获时触发 WM_CAPTURECHANGED 误提交选区。
     fn close(&mut self) {
+        self.set_pick_shift_intercept(false);
         self.stop_long_shot();
         self.selecting = false;
+        self.pick_cursor = None;
+        self.pick_prev_tool = None;
         self.draft = None;
         self.text_input = None;
         self.selected_ann = None;
@@ -3782,10 +4345,10 @@ impl Overlay {
     }
 
     fn copy_shortcut_ready(&self) -> bool {
-        !self.select_for_record && self.sel.is_some() && !self.selecting
+        !self.select_for_record && self.sel.is_some() && !self.selecting && !self.is_picking()
     }
 
-    fn on_key_down(&mut self, vk: u16, scan_code: u8) {
+    fn on_key_down(&mut self, vk: u16, scan_code: u8, repeat: bool) {
         const VK_ESCAPE_U: u16 = 0x1B;
         const VK_RETURN_U: u16 = 0x0D;
         const VK_BACK_U: u16 = 0x08;
@@ -3797,6 +4360,21 @@ impl Overlay {
             scan_code,
             self.pointer_released_at.map(|at| at.elapsed()),
         );
+        // 取色模式：Esc 退出取色并恢复原工具（不关闭浮层）；Shift 切换色号格式（RGB / 十六进制）；
+        // C 复制当前格式色号。其余快捷键忽略，避免误触发复制截图/删除/撤销标注。
+        if self.is_picking() {
+            const VK_ESCAPE_U: u16 = 0x1B;
+            if vk == VK_ESCAPE_U {
+                self.exit_pick_mode();
+            } else if is_shift_vk(vk as u32) {
+                if !repeat {
+                    self.toggle_pick_format();
+                }
+            } else if vk == VK_C_U && !repeat {
+                self.copy_picked_color();
+            }
+            return;
+        }
         if vk == VK_ESCAPE_U {
             if self.text_input.is_some() {
                 self.cancel_text();
@@ -4014,7 +4592,14 @@ impl Overlay {
     fn on_toolbar(&mut self, action: ButtonAction) {
         match action {
             ButtonAction::Tool(t) => {
-                self.tool = t;
+                if t == Tool::PickColor {
+                    self.enter_pick_mode();
+                } else {
+                    if self.tool == Tool::PickColor || self.pick_prev_tool.is_some() {
+                        self.exit_pick_mode();
+                    }
+                    self.tool = t;
+                }
                 self.invalidate_toolbar();
                 self.invalidate_brush_preview();
             }
@@ -5409,6 +5994,13 @@ impl Overlay {
                 self.on_mouse_move(x, y);
                 Some(LRESULT(0))
             }
+            WM_MOUSELEAVE_MSG => {
+                // 光标离开浮层：隐藏取色放大镜。
+                if self.is_picking() {
+                    self.set_pick_cursor(None);
+                }
+                Some(LRESULT(0))
+            }
             WM_LBUTTONUP => {
                 let (x, y) = wutil::lparam_xy(lparam);
                 self.on_lbutton_up(x, y);
@@ -5429,7 +6021,28 @@ impl Overlay {
             }
             WM_KEYDOWN => {
                 let scan_code = ((lparam.0 >> 16) & 0xFF) as u8;
-                self.on_key_down(wparam.0 as u16, scan_code);
+                let repeat = ((lparam.0 as u64) & (1 << 30)) != 0;
+                self.on_key_down(wparam.0 as u16, scan_code, repeat);
+                Some(LRESULT(0))
+            }
+            // 取色模式吞掉按键抬起与系统按键（Alt+Shift 等），不让 DefWindowProc/输入法处理 Shift。
+            WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                if self.is_picking() {
+                    Some(LRESULT(0))
+                } else {
+                    None
+                }
+            }
+            // 取色模式忽略输入法/键盘布局切换请求。
+            WM_INPUTLANGCHANGEREQUEST => {
+                if self.is_picking() {
+                    Some(LRESULT(0))
+                } else {
+                    None
+                }
+            }
+            WM_APP_PICK_SHIFT_FORMAT => {
+                self.toggle_pick_format();
                 Some(LRESULT(0))
             }
             WM_CHAR => {
@@ -5703,7 +6316,10 @@ pub fn run_overlay(screen: CapturedScreen, opts: CaptureOptions, select_for_reco
             if r.0 <= 0 {
                 break;
             }
-            let _ = TranslateMessage(&msg);
+            // 取色模式跳过 TranslateMessage，避免输入法经消息转换收到 Shift 而切换中英文。
+            if PICK_SHIFT_TARGET.with(|c| c.get()) == 0 {
+                let _ = TranslateMessage(&msg);
+            }
             DispatchMessageW(&msg);
         }
     }
@@ -6164,5 +6780,118 @@ mod tests {
             resize_selection_rect(sel, SelHandle::Nw, -20, -20, 500, 400),
             Rect { x: 0, y: 0, w: 300, h: 250 }
         );
+    }
+
+    #[test]
+    fn eyedropper_formats_hex_and_rgb_and_samples_frozen_screen_pixel() {
+        assert_eq!(format_hex((255, 128, 0)), "#FF8000");
+        assert_eq!(format_hex((0, 0, 0)), "#000000");
+        assert_eq!(format_hex((10, 11, 12)), "#0A0B0C");
+        assert_eq!(format_rgb((255, 128, 0)), "rgb(255, 128, 0)");
+        assert_eq!(format_rgb((0, 0, 0)), "rgb(0, 0, 0)");
+        // 取色模式按 Shift 在十六进制与 CSS rgb() 之间切换当前显示/复制格式。
+        assert_eq!(PickFormat::Hex.format((255, 128, 0)), "#FF8000");
+        assert_eq!(PickFormat::Rgb.format((255, 128, 0)), "rgb(255, 128, 0)");
+        assert_eq!(PickFormat::Hex.toggled(), PickFormat::Rgb);
+        assert_eq!(PickFormat::Rgb.toggled(), PickFormat::Hex);
+        assert_eq!(PickFormat::Hex.toggled().toggled(), PickFormat::Hex);
+
+        // BGRA 缓冲：像素 (1,1) 的字节序为 b=30, g=20, r=10，采样必须还原为 (r,g,b)。
+        let (w, h) = (3i32, 2i32);
+        let mut screen = vec![0u8; (w * h * 4) as usize];
+        let off = ((w + 1) * 4) as usize;
+        screen[off..off + 4].copy_from_slice(&[30, 20, 10, 255]);
+        assert_eq!(sample_screen_pixel(&screen, w, h, 1, 1), Some((10, 20, 30)));
+        assert_eq!(sample_screen_pixel(&screen, w, h, 0, 0), Some((0, 0, 0)));
+        // 越界或缓冲不足一律返回 None（painting 以中性灰格显示）。
+        assert_eq!(sample_screen_pixel(&screen, w, h, -1, 0), None);
+        assert_eq!(sample_screen_pixel(&screen, w, h, 3, 0), None);
+        assert_eq!(sample_screen_pixel(&screen, w, h, 0, 2), None);
+        assert_eq!(sample_screen_pixel(&screen[..off], w, h, 1, 1), None);
+        assert_eq!(sample_screen_pixel(&screen, 0, 2, 0, 0), None);
+    }
+
+    #[test]
+    fn pick_mode_shift_intercept_recognizes_generic_and_left_right_shift_only() {
+        assert!(is_shift_vk(0x10));
+        assert!(is_shift_vk(0xA0));
+        assert!(is_shift_vk(0xA1));
+        assert!(!is_shift_vk(0x43));
+        assert!(!is_shift_vk(0x1B));
+        assert!(!is_shift_vk(0x11));
+    }
+
+    #[test]
+    fn eyedropper_loupe_layout_flips_and_clamps_inside_window_bounds() {
+        let (win_w, win_h) = (800, 600);
+        let inside = |layout: &LoupeLayout| {
+            for r in [layout.frame, layout.label] {
+                assert!(r.x >= 0 && r.y >= 0, "rect {r:?} negative");
+                assert!(r.x + r.w <= win_w, "rect {r:?} exceeds width");
+                assert!(r.y + r.h <= win_h, "rect {r:?} exceeds height");
+            }
+        };
+        // 光标在左上：放大镜与标签默认放在光标右下。
+        let top_left = loupe_layout((100, 100), win_w, win_h, 1.0, 120, 16, 2);
+        inside(&top_left);
+        assert!(top_left.frame.x > 100 && top_left.frame.y > 100);
+        assert!(top_left.label.y >= top_left.frame.y + top_left.frame.h);
+        assert_eq!(top_left.frame.w, top_left.cell * LOUPE_GRID_N + top_left.border * 2);
+        // 9×9 网格中心格对应光标像素：内区中心即光标格中心。
+        let (ix, iy) = top_left.inner_origin();
+        let center_cell = (
+            ix + LOUPE_HALF * top_left.cell,
+            iy + LOUPE_HALF * top_left.cell,
+        );
+        assert_eq!(
+            center_cell,
+            (top_left.frame.x + top_left.border + LOUPE_HALF * top_left.cell,
+             top_left.frame.y + top_left.border + LOUPE_HALF * top_left.cell)
+        );
+
+        // 贴着右边/下边：翻到光标左上并夹在窗口内。
+        let bottom_right = loupe_layout((790, 590), win_w, win_h, 1.0, 120, 16, 2);
+        inside(&bottom_right);
+        assert!(bottom_right.frame.x + bottom_right.frame.w <= 790);
+        assert!(bottom_right.label.y + bottom_right.label.h <= 590);
+
+        // 贴着左上角与极小窗口：整体夹取，不越出窗口。
+        let corner = loupe_layout((2, 2), win_w, win_h, 1.0, 120, 16, 2);
+        inside(&corner);
+        let tiny = loupe_layout((190, 140), 200, 150, 1.0, 60, 16, 2);
+        for r in [tiny.frame, tiny.label] {
+            assert!(r.x >= 0 && r.y >= 0);
+            assert!(r.x + r.w <= 200 && r.y + r.h <= 150);
+        }
+        // 高 DPI 下放大镜按缩放放大且仍夹在窗口内。
+        let hidpi = loupe_layout((500, 400), win_w, win_h, 2.0, 200, 24, 3);
+        inside(&hidpi);
+        assert!(hidpi.cell > top_left.cell);
+    }
+
+    #[test]
+    fn eyedropper_mode_intercepts_clicks_instead_of_creating_annotations() {
+        // 取色激活：非工具条左键路由给取色（不创建/选中标注、不拖拽选区）。
+        assert!(routes_click_to_eyedropper(Tool::PickColor, true, Some(Tool::Rect)));
+        // 无选区或未记录原工具时不进入取色。
+        assert!(!routes_click_to_eyedropper(Tool::PickColor, false, Some(Tool::Rect)));
+        assert!(!routes_click_to_eyedropper(Tool::PickColor, true, None));
+        // 其它工具照常创建标注。
+        assert!(!routes_click_to_eyedropper(Tool::Rect, true, None));
+        assert!(!routes_click_to_eyedropper(Tool::Mosaic, true, Some(Tool::Rect)));
+        // 取色工具使用独立吸管图标。
+        assert_eq!(ButtonAction::Tool(Tool::PickColor).icon(), Some(Icon::Eyedropper));
+    }
+
+    #[test]
+    fn clipboard_text_encoding_is_null_terminated_utf16le() {
+        let bytes = clipboard::utf16_clipboard_bytes("#FF8000");
+        // 7 个 ASCII 字符 + 结尾 NUL，UTF-16LE 每字符 2 字节。
+        assert_eq!(bytes.len(), (7 + 1) * 2);
+        assert_eq!(&bytes[0..2], &[b'#', 0]);
+        assert_eq!(&bytes[2..4], &[b'F', 0]);
+        assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
+        let cn = clipboard::utf16_clipboard_bytes("已");
+        assert_eq!(&cn[..], &[0xF2, 0x5D, 0x00, 0x00]);
     }
 }

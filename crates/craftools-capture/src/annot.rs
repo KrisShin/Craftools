@@ -39,6 +39,10 @@ pub enum Annotation {
     Freehand { points: Vec<(i32, i32)>, color: AnnotRgb, width: i32 },
     /// 单行文本，(x, y) 为文本左上角。
     Text { x: i32, y: i32, text: String, color: AnnotRgb },
+    /// 马赛克遮挡：矩形区域按 `block` 像素方块做平均值化（格子越大越模糊）。
+    Mosaic { x0: i32, y0: i32, x1: i32, y1: i32, block: i32 },
+    /// 序号圆标：圆心 (x, y)、半径 r、序号 n，圆面填充色为 color。
+    Number { x: i32, y: i32, r: i32, n: u32, color: AnnotRgb },
 }
 
 /// 点到线段的欧氏距离。
@@ -63,6 +67,52 @@ pub fn text_width_estimate(text: &str, font_px: i32) -> i32 {
         w += if ch.is_ascii() { f * 0.58 } else { f };
     }
     w.ceil() as i32
+}
+
+/// 序号圆标的基准半径（物理像素）：随笔刷线宽等比缩放，细笔刷下仍保留最低可读半径，
+/// 粗笔刷下同步放大（DPI 缩放已包含在 `scale` 中）。
+pub fn number_radius(stroke_px: i32, scale: f32) -> i32 {
+    let s = if scale > 0.0 { scale } else { 1.0 };
+    let r = stroke_px.max(1) as f32 * 1.5 + 6.0 * s;
+    let min = (8.0 * s).round().max(4.0);
+    let max = (64.0 * s).round().max(min);
+    r.round().clamp(min, max) as i32
+}
+
+/// 序号数字的绘制字号：位数越多字号越小，保证 1–3 位数字都落在圆内。
+pub fn number_font_px(radius: i32, n: u32) -> i32 {
+    let r = radius.max(6) as f32;
+    let k = if n < 10 {
+        1.25
+    } else if n < 100 {
+        0.98
+    } else {
+        0.78
+    };
+    (r * k).round().max(8.0) as i32
+}
+
+/// 在圆标填充色上对比清晰的数字前景色（浅色底用深字，深色底用白字）。
+pub fn contrast_text_rgb(fill: AnnotRgb) -> AnnotRgb {
+    let lum = 299 * fill.r as u32 + 587 * fill.g as u32 + 114 * fill.b as u32;
+    if lum > 150_000 {
+        AnnotRgb::new(20, 24, 32)
+    } else {
+        AnnotRgb::new(255, 255, 255)
+    }
+}
+
+/// 下一个序号：取现有序号标注的最大值 + 1；删除中间某个序号后不复用旧号，全部清空后从 1 重新开始。
+pub fn next_number(annotations: &[Annotation]) -> u32 {
+    annotations
+        .iter()
+        .filter_map(|a| match a {
+            Annotation::Number { n, .. } => Some(*n),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+        + 1
 }
 
 /// 把任意两个对角点规范化为 (left, top, right, bottom)，right >= left。
@@ -126,25 +176,28 @@ pub fn arrow_geometry(
 }
 
 impl Annotation {
-    /// 标注自身的颜色。
-    pub fn color(&self) -> AnnotRgb {
-        match self {
+    /// 标注自身的颜色；马赛克不携带画笔颜色，返回 `None`。
+    pub fn color(&self) -> Option<AnnotRgb> {
+        Some(match self {
             Annotation::Rect { color, .. }
             | Annotation::Circle { color, .. }
             | Annotation::Arrow { color, .. }
             | Annotation::Freehand { color, .. }
-            | Annotation::Text { color, .. } => *color,
-        }
+            | Annotation::Text { color, .. }
+            | Annotation::Number { color, .. } => *color,
+            Annotation::Mosaic { .. } => return None,
+        })
     }
 
-    /// 标注线宽（文本没有线宽，返回 `None`）。
+    /// 标注线宽（文本与序号没有线宽，返回 `None`；马赛克的线宽即格子大小）。
     pub fn stroke_width(&self) -> Option<i32> {
         match self {
             Annotation::Rect { width, .. }
             | Annotation::Circle { width, .. }
             | Annotation::Arrow { width, .. }
             | Annotation::Freehand { width, .. } => Some(*width),
-            Annotation::Text { .. } => None,
+            Annotation::Mosaic { block, .. } => Some(*block),
+            Annotation::Text { .. } | Annotation::Number { .. } => None,
         }
     }
 
@@ -154,7 +207,9 @@ impl Annotation {
             | Annotation::Circle { color, .. }
             | Annotation::Arrow { color, .. }
             | Annotation::Freehand { color, .. }
-            | Annotation::Text { color, .. } => *color = c,
+            | Annotation::Text { color, .. }
+            | Annotation::Number { color, .. } => *color = c,
+            Annotation::Mosaic { .. } => {}
         }
     }
 
@@ -165,7 +220,8 @@ impl Annotation {
             | Annotation::Circle { width, .. }
             | Annotation::Arrow { width, .. }
             | Annotation::Freehand { width, .. } => *width = w,
-            Annotation::Text { .. } => {}
+            Annotation::Mosaic { block, .. } => *block = w,
+            Annotation::Text { .. } | Annotation::Number { .. } => {}
         }
     }
 
@@ -173,7 +229,8 @@ impl Annotation {
         match self {
             Annotation::Rect { x0, y0, x1, y1, .. }
             | Annotation::Circle { x0, y0, x1, y1, .. }
-            | Annotation::Arrow { x0, y0, x1, y1, .. } => {
+            | Annotation::Arrow { x0, y0, x1, y1, .. }
+            | Annotation::Mosaic { x0, y0, x1, y1, .. } => {
                 *x0 += dx;
                 *y0 += dy;
                 *x1 += dx;
@@ -185,7 +242,7 @@ impl Annotation {
                     p.1 += dy;
                 }
             }
-            Annotation::Text { x, y, .. } => {
+            Annotation::Text { x, y, .. } | Annotation::Number { x, y, .. } => {
                 *x += dx;
                 *y += dy;
             }
@@ -205,7 +262,8 @@ impl Annotation {
         match self {
             Annotation::Rect { x0, y0, x1, y1, .. }
             | Annotation::Circle { x0, y0, x1, y1, .. }
-            | Annotation::Arrow { x0, y0, x1, y1, .. } => {
+            | Annotation::Arrow { x0, y0, x1, y1, .. }
+            | Annotation::Mosaic { x0, y0, x1, y1, .. } => {
                 let (ax, ay) = map(*x0, *y0);
                 let (bx, by) = map(*x1, *y1);
                 *x0 = ax;
@@ -223,6 +281,14 @@ impl Annotation {
                 let (nx, ny) = map(*x, *y);
                 *x = nx;
                 *y = ny;
+            }
+            Annotation::Number { x, y, r, .. } => {
+                let (nx, ny) = map(*x, *y);
+                let factor =
+                    (((new.2 - new.0) / ow).abs() + ((new.3 - new.1) / oh).abs()) * 0.5;
+                *x = nx;
+                *y = ny;
+                *r = ((*r as f32 * factor).round() as i32).max(5);
             }
         }
     }
@@ -293,6 +359,13 @@ impl Annotation {
                     && py >= *y as f32 - tol
                     && py <= (*y + f) as f32 + tol
             }
+            Annotation::Mosaic { x0, y0, x1, y1, .. } => {
+                let (l, t, r, b) = normalize(*x0, *y0, *x1, *y1);
+                px >= l as f32 && px <= r as f32 && py >= t as f32 && py <= b as f32
+            }
+            Annotation::Number { x, y, r, .. } => {
+                ((px - *x as f32).powi(2) + (py - *y as f32).powi(2)).sqrt() <= *r as f32 + tol
+            }
         }
     }
 
@@ -338,6 +411,16 @@ impl Annotation {
                 let w = text_width_estimate(text, font_px);
                 (x - base_margin, y - base_margin, x + w + base_margin, y + font_px.max(8) + base_margin)
             }
+            Annotation::Mosaic { x0, y0, x1, y1, .. } => {
+                let (l, t, r, b) = normalize(*x0, *y0, *x1, *y1);
+                (l - base_margin, t - base_margin, r + base_margin, b + base_margin)
+            }
+            Annotation::Number { x, y, r, .. } => (
+                x - r - base_margin,
+                y - r - base_margin,
+                x + r + base_margin,
+                y + r + base_margin,
+            ),
         }
     }
 }
@@ -452,7 +535,7 @@ mod tests {
         a.translate(5, -3);
         a.set_color(AnnotRgb::new(10, 132, 255));
         a.set_width(9);
-        assert_eq!(a.color(), AnnotRgb::new(10, 132, 255));
+        assert_eq!(a.color(), Some(AnnotRgb::new(10, 132, 255)));
         assert_eq!(a.stroke_width(), Some(9));
         assert_eq!(a.bounds(18, 1.0).0, 1);
         let mut f = Annotation::Freehand { points: vec![(1, 2), (3, 4)], color: RED, width: 2 };
@@ -489,5 +572,74 @@ mod tests {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    #[test]
+    fn mosaic_hits_its_whole_area_and_scales_block_size_and_rect() {
+        let mut m = Annotation::Mosaic { x0: 60, y0: 40, x1: 10, y1: 20, block: 8 };
+        // 马赛克是实心遮挡：内部任一点都可点选，范围外不命中。
+        assert!(m.hit_test(35, 30, 4, 18));
+        assert!(m.hit_test(10, 20, 4, 18));
+        assert!(!m.hit_test(5, 30, 4, 18));
+        // 不携带画笔颜色，但线宽即格子大小。
+        assert_eq!(m.color(), None);
+        assert_eq!(m.stroke_width(), Some(8));
+        m.translate(5, -5);
+        assert_eq!(m, Annotation::Mosaic { x0: 65, y0: 35, x1: 15, y1: 15, block: 8 });
+        m.set_width(14);
+        assert_eq!(m.stroke_width(), Some(14));
+        m.set_color(AnnotRgb::new(10, 132, 255));
+        assert_eq!(m.color(), None);
+        m.scale_between((15.0, 15.0, 65.0, 35.0), (0.0, 0.0, 100.0, 40.0));
+        assert_eq!(m, Annotation::Mosaic { x0: 100, y0: 40, x1: 0, y1: 0, block: 14 });
+        let b = m.bounds(18, 1.0);
+        assert!(b.0 < 0 && b.1 < 0 && b.2 > 100 && b.3 > 40);
+    }
+
+    #[test]
+    fn number_badge_round_hits_scales_radius_and_keeps_readable_contrast() {
+        let mut n = Annotation::Number { x: 50, y: 50, r: 12, n: 1, color: RED };
+        assert!(n.hit_test(50, 50, 4, 18));
+        assert!(n.hit_test(63, 50, 4, 18));
+        assert!(!n.hit_test(80, 50, 4, 18));
+        assert_eq!(n.color(), Some(RED));
+        assert_eq!(n.stroke_width(), None);
+        n.translate(10, -5);
+        assert_eq!(n, Annotation::Number { x: 60, y: 45, r: 12, n: 1, color: RED });
+        // 宽 24→48、高不变：圆心保持 (60,45)，半径按平均缩放 1.5 倍放大到 18。
+        n.scale_between((48.0, 33.0, 72.0, 57.0), (36.0, 33.0, 84.0, 57.0));
+        assert!(n.hit_test(60, 45, 4, 18));
+        let Annotation::Number { x, y, r, .. } = n else { panic!("still number") };
+        assert_eq!((x, y), (60, 45));
+        assert_eq!(r, 18);
+        n.set_width(99);
+        assert_eq!(n.stroke_width(), None);
+        // 深色底用白字，浅色/黄色底用深字。
+        assert_eq!(contrast_text_rgb(RED), AnnotRgb::new(255, 255, 255));
+        assert_eq!(contrast_text_rgb(AnnotRgb::new(255, 204, 0)), AnnotRgb::new(20, 24, 32));
+        // 位数越多字号越小，避免多位数溢出圆面。
+        assert!(number_font_px(12, 9) > number_font_px(12, 10));
+        assert!(number_font_px(12, 99) > number_font_px(12, 100));
+    }
+
+    #[test]
+    fn number_badge_radius_grows_with_brush_stroke_and_dpi_scale() {
+        assert_eq!(number_radius(4, 1.0), 12);
+        assert!(number_radius(1, 1.0) >= 8);
+        assert!(number_radius(16, 1.0) > number_radius(4, 1.0));
+        assert!(number_radius(6, 1.5) > number_radius(4, 1.0));
+        assert!(number_radius(500, 1.0) <= 64);
+    }
+
+    #[test]
+    fn next_number_continues_from_highest_existing_badge() {
+        assert_eq!(next_number(&[]), 1);
+        let text = Annotation::Text { x: 0, y: 0, text: "a".into(), color: RED };
+        let n1 = Annotation::Number { x: 0, y: 0, r: 10, n: 1, color: RED };
+        let n3 = Annotation::Number { x: 0, y: 0, r: 10, n: 3, color: RED };
+        assert_eq!(next_number(&[text.clone(), n1.clone(), n3.clone()]), 4);
+        // 删掉中间序号后不复用旧号。
+        assert_eq!(next_number(&[n1.clone(), n3]), 4);
+        assert_eq!(next_number(&[text]), 1);
     }
 }

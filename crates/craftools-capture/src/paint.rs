@@ -475,6 +475,77 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// 把标注坐标下的矩形区域按 `block` 像素方块做马赛克遮挡。
+    ///
+    /// `src` 为未绘制标注的原始屏幕像素；`dst_origin` 是标注坐标到画布像素的平移
+    /// （浮层为 (0,0)，导出为 `(-sel.x, -sel.y)`），`src_off` 是画布像素到源像素的平移
+    /// （浮层为 (0,0)，导出为 `(sel.x, sel.y)`）。方块按矩形左上角对齐，块内取源像素
+    /// 平均值后整块填充；马赛克始终采样原始截图而不是当前画布，保证浮层预览与导出
+    /// 结果一致，且叠在其他标注之上时不会把标注本身一起像素化。
+    pub fn apply_mosaic(
+        &mut self,
+        ann: &Annotation,
+        src: &[u8],
+        src_w: i32,
+        src_h: i32,
+        dst_origin: (i32, i32),
+        src_off: (i32, i32),
+    ) {
+        let Annotation::Mosaic { x0, y0, x1, y1, block } = ann else {
+            return;
+        };
+        if src_w <= 0 || src_h <= 0 || src.len() < (src_w as usize) * (src_h as usize) * 4 {
+            return;
+        }
+        let (l, t, r, b) = annot::normalize(*x0, *y0, *x1, *y1);
+        let dl = (l + dst_origin.0).max(0);
+        let dt = (t + dst_origin.1).max(0);
+        let dr = (r + dst_origin.0).min(self.w);
+        let db = (b + dst_origin.1).min(self.h);
+        if dr <= dl || db <= dt {
+            return;
+        }
+        let block = (*block).max(2);
+        let mut by = dt;
+        while by < db {
+            let y_end = (by + block).min(db);
+            let mut bx = dl;
+            while bx < dr {
+                let x_end = (bx + block).min(dr);
+                let mut sums = [0u64; 3];
+                let mut count = 0u64;
+                for sy in by..y_end {
+                    let src_y = (sy + src_off.1).clamp(0, src_h - 1) as usize;
+                    for sx in bx..x_end {
+                        let src_x = (sx + src_off.0).clamp(0, src_w - 1) as usize;
+                        let idx = (src_y * src_w as usize + src_x) * 4;
+                        sums[0] += src[idx] as u64;
+                        sums[1] += src[idx + 1] as u64;
+                        sums[2] += src[idx + 2] as u64;
+                        count += 1;
+                    }
+                }
+                let count = count.max(1);
+                let avg = [
+                    (sums[0] / count) as u8,
+                    (sums[1] / count) as u8,
+                    (sums[2] / count) as u8,
+                    255,
+                ];
+                for dy in by..y_end {
+                    for dx in bx..x_end {
+                        let idx = ((dy * self.w + dx) * 4) as usize;
+                        if idx + 3 < self.data.len() {
+                            self.data[idx..idx + 4].copy_from_slice(&avg);
+                        }
+                    }
+                }
+                bx = x_end;
+            }
+            by = y_end;
+        }
+    }
+
     /// 用抗锯齿 SDF 绘制形状标注（矩形、椭圆、箭头、自由画笔）。文本返回 `false`，
     /// 仍由调用方交给 GDI 以复用系统字体抗锯齿渲染。
     pub fn draw_annotation_aa(&mut self, ann: &Annotation, ox: i32, oy: i32, scale: f32) -> bool {
@@ -535,6 +606,25 @@ impl<'a> Canvas<'a> {
                 true
             }
             Annotation::Text { .. } => false,
+            Annotation::Mosaic { .. } => true, // 马赛克由 apply_mosaic 直接写底图
+            Annotation::Number { x, y, r, color, .. } => {
+                let c = annot_rgba(*color);
+                let cx = (*x + ox) as f32;
+                let cy = (*y + oy) as f32;
+                let radius = (*r).max(3) as f32;
+                self.fill_circle(cx, cy, radius, c);
+                // 浅色圆面加一圈深色细边，避免在浅色截图上边界消失。
+                if annot::contrast_text_rgb(*color).r < 128 {
+                    self.stroke_circle(
+                        cx,
+                        cy,
+                        radius,
+                        (1.0 * scale).max(1.0),
+                        Rgba::new(0, 0, 0, 70),
+                    );
+                }
+                true
+            }
         }
     }
 }
@@ -701,5 +791,109 @@ mod tests {
         );
         assert!(!drawn);
         assert!(data.as_chunks::<4>().0.iter().all(|p| p[2] == 0));
+    }
+
+    #[test]
+    fn mosaic_fills_each_block_with_the_average_of_its_own_source_pixels() {
+        // 源图左侧 8×8 为纯红、右侧 8×8 为纯蓝；马赛克块 8px 时每块应各自取本块均值。
+        let w = 16;
+        let mut src = vec![0u8; (w * w * 4) as usize];
+        for y in 0..w {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let (b, g, r) = if x < 8 { (0, 0, 200) } else { (200, 0, 0) };
+                src[i] = b;
+                src[i + 1] = g;
+                src[i + 2] = r;
+                src[i + 3] = 255;
+            }
+        }
+        let mut dst = src.clone();
+        let ann = Annotation::Mosaic { x0: 0, y0: 0, x1: 16, y1: 16, block: 8 };
+        let mut c = Canvas::new(&mut dst, w, w);
+        c.apply_mosaic(&ann, &src, w, w, (0, 0), (0, 0));
+        // 左块整块为红均值，右块整块为蓝均值，块内任意像素相同。
+        assert_eq!(px(&dst, w, 0, 0), [200, 0, 0]);
+        assert_eq!(px(&dst, w, 7, 7), [200, 0, 0]);
+        assert_eq!(px(&dst, w, 8, 0), [0, 0, 200]);
+        assert_eq!(px(&dst, w, 15, 15), [0, 0, 200]);
+
+        // 块内混合颜色取平均：4px 块跨红蓝边界时得到 (100,0,100)。
+        let mut dst2 = src.clone();
+        let ann2 = Annotation::Mosaic { x0: 6, y0: 0, x1: 10, y1: 4, block: 4 };
+        let mut c2 = Canvas::new(&mut dst2, w, w);
+        c2.apply_mosaic(&ann2, &src, w, w, (0, 0), (0, 0));
+        assert_eq!(px(&dst2, w, 6, 1), [100, 0, 100]);
+        // 马赛克矩形之外保持原图。
+        assert_eq!(px(&dst2, w, 5, 1), [200, 0, 0]);
+        assert_eq!(px(&dst2, w, 10, 1), [0, 0, 200]);
+    }
+
+    #[test]
+    fn exported_mosaic_matches_overlay_preview_at_the_same_screen_position() {
+        let (w, h) = (40i32, 30i32);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                src[i] = (x * 7 % 256) as u8;
+                src[i + 1] = (y * 11 % 256) as u8;
+                src[i + 2] = ((x + y) * 5 % 256) as u8;
+                src[i + 3] = 255;
+            }
+        }
+        let ann = Annotation::Mosaic { x0: 10, y0: 8, x1: 34, y1: 26, block: 5 };
+        // 浮层：整屏画布，dst_origin 与 src_off 都是 (0,0)。
+        let mut overlay = src.clone();
+        Canvas::new(&mut overlay, w, h).apply_mosaic(&ann, &src, w, h, (0, 0), (0, 0));
+        // 导出：裁出 sel=(5,5,40,30) 的局部画布，坐标平移后必须得到与浮层一致的像素。
+        let sel_x = 5;
+        let sel_y = 5;
+        let (ew, eh) = (35i32, 25i32);
+        let mut export = vec![0u8; (ew * eh * 4) as usize];
+        for y in 0..eh {
+            for x in 0..ew {
+                let s = (((y + sel_y) * w + (x + sel_x)) * 4) as usize;
+                let d = ((y * ew + x) * 4) as usize;
+                export[d..d + 4].copy_from_slice(&src[s..s + 4]);
+            }
+        }
+        Canvas::new(&mut export, ew, eh).apply_mosaic(
+            &ann,
+            &src,
+            w,
+            h,
+            (-sel_x, -sel_y),
+            (sel_x, sel_y),
+        );
+        for y in 0..eh {
+            for x in 0..ew {
+                let sx = x + sel_x;
+                let sy = y + sel_y;
+                let o = ((sy * w + sx) * 4) as usize;
+                let d = ((y * ew + x) * 4) as usize;
+                assert_eq!(
+                    &export[d..d + 3],
+                    &overlay[o..o + 3],
+                    "preview/export mismatch at ({sx},{sy})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn number_badge_fills_a_colored_disc_behind_gdi_digits() {
+        let w = 40;
+        let mut data = blank(w, w, [0, 0, 0]);
+        let mut c = Canvas::new(&mut data, w, w);
+        let drawn = c.draw_annotation_aa(
+            &Annotation::Number { x: 20, y: 20, r: 10, n: 7, color: AnnotRgb::new(255, 0, 0) },
+            0,
+            0,
+            1.0,
+        );
+        assert!(drawn);
+        assert_eq!(px(&data, w, 20, 20), [255, 0, 0]);
+        assert_eq!(px(&data, w, 2, 2), [0, 0, 0]);
     }
 }

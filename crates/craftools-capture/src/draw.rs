@@ -2,11 +2,12 @@
 
 use std::ptr;
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 
 use crate::annot::{self, Annotation, AnnotRgb};
-use crate::wutil::rgb;
+use crate::wutil::{self, rgb};
 
 fn colorref(c: AnnotRgb) -> COLORREF {
     rgb(c.r, c.g, c.b)
@@ -34,7 +35,56 @@ pub unsafe fn draw_annotation(hdc: HDC, ann: &Annotation, ox: i32, oy: i32, font
         Annotation::Text { x, y, text, color } => {
             draw_text_line(hdc, *x + ox, *y + oy, text, font, colorref(*color))
         }
+        Annotation::Mosaic { .. } => {} // 马赛克由像素级处理直接写底图
+        Annotation::Number { x, y, r, n, color } => {
+            draw_number_badge(hdc, *x + ox, *y + oy, *r, *n, *color)
+        }
     }
+}
+
+/// 在圆心上绘制序号数字（彩色圆面本身由抗锯齿画布填充），按圆面明暗选对比字色。
+///
+/// # Safety
+/// `hdc` 必须是有效的 DC。
+pub unsafe fn draw_number_badge(hdc: HDC, cx: i32, cy: i32, radius: i32, n: u32, fill: AnnotRgb) {
+    let px = annot::number_font_px(radius, n);
+    let face = wutil::wide("Microsoft YaHei UI");
+    let badge_font = CreateFontW(
+        -px.max(8),
+        0,
+        0,
+        0,
+        FW_BOLD.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        ANTIALIASED_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 as u32) | (FF_DONTCARE.0 as u32),
+        PCWSTR(face.as_ptr()),
+    );
+    if badge_font.0.is_null() {
+        return;
+    }
+    let fg = annot::contrast_text_rgb(fill);
+    let mut wide: Vec<u16> = n.to_string().encode_utf16().collect();
+    let r = radius.max(3);
+    let mut rc = RECT { left: cx - r, top: cy - r, right: cx + r + 1, bottom: cy + r + 1 };
+    let old_font = SelectObject(hdc, HGDIOBJ(badge_font.0));
+    let old_mode = SetBkMode(hdc, TRANSPARENT);
+    let old_color = SetTextColor(hdc, colorref(fg));
+    let _ = DrawTextW(
+        hdc,
+        &mut wide,
+        &mut rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
+    );
+    let _ = SetTextColor(hdc, old_color);
+    let _ = SetBkMode(hdc, BACKGROUND_MODE(old_mode as u32));
+    SelectObject(hdc, old_font);
+    let _ = DeleteObject(HGDIOBJ(badge_font.0));
 }
 
 unsafe fn draw_circle(hdc: HDC, ax: i32, ay: i32, bx: i32, by: i32, stroke: i32, color: COLORREF) {
