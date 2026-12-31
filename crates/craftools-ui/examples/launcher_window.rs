@@ -91,6 +91,7 @@ fn sample_model(empty: bool) -> LauncherModel {
                 previewable: true,
                 pinned: false,
                 shell_icon: None,
+                ..Default::default()
             },
             LauncherRow {
                 kind: RowKind::File,
@@ -102,6 +103,7 @@ fn sample_model(empty: bool) -> LauncherModel {
                 previewable: true,
                 pinned: false,
                 shell_icon: None,
+                ..Default::default()
             },
             LauncherRow {
                 kind: RowKind::Note,
@@ -113,6 +115,7 @@ fn sample_model(empty: bool) -> LauncherModel {
                 previewable: false,
                 pinned: false,
                 shell_icon: None,
+                ..Default::default()
             },
             LauncherRow {
                 kind: RowKind::App,
@@ -124,6 +127,7 @@ fn sample_model(empty: bool) -> LauncherModel {
                 previewable: false,
                 pinned: false,
                 shell_icon: None,
+                ..Default::default()
             },
             LauncherRow {
                 kind: RowKind::Calculator,
@@ -135,6 +139,7 @@ fn sample_model(empty: bool) -> LauncherModel {
                 previewable: false,
                 pinned: false,
                 shell_icon: None,
+                ..Default::default()
             },
         ]
     };
@@ -254,6 +259,8 @@ fn spawn_responder(bridge: Arc<LauncherBridge>, theme_sync: Arc<ThemeSync>) {
                                 });
                                 changed = true;
                             }
+                            LauncherCommand::ToggleQuickPin { .. }
+                            | LauncherCommand::ReorderQuick { .. } => {}
                             LauncherCommand::CopySelectedPath => {
                                 model.status = Some(StatusLine {
                                     text: "已复制路径".to_string(),

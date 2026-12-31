@@ -274,6 +274,8 @@ impl std::fmt::Debug for DropStartOutcome {
 pub enum AppEvent {
     /// 后台线程完成开始菜单 / AppsFolder 应用枚举后回传，避免阻塞冷启动与托盘。
     AppsLoaded(Vec<crate::launcher::AppEntry>),
+    /// 打包应用官方卸载（PackageManager）完成，携带结果用于提示并刷新应用列表。
+    PackagedUninstalled { name: String, result: Result<(), String> },
     ToggleSearch,
     Screenshot,
     PinClipboard,

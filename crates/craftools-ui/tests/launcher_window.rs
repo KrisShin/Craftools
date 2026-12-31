@@ -104,6 +104,77 @@ impl Harness {
         });
     }
 
+    fn right_click(&mut self, x: f32, y: f32) {
+        let _ = self.render(&FrameInput {
+            events: vec![
+                InputEvent::PointerMove { x, y },
+                InputEvent::PointerDown {
+                    button: PointerButton::Right,
+                    x,
+                    y,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            pointer: Some((x, y)),
+            pointer_down: false,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+        let _ = self.render(&FrameInput {
+            events: vec![InputEvent::PointerUp {
+                button: PointerButton::Right,
+                x,
+                y,
+                modifiers: Modifiers::NONE,
+            }],
+            pointer: Some((x, y)),
+            pointer_down: false,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+    }
+
+    /// 左键按下后拖到目标点再松开（用于常用行拖拽排序）。
+    fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        let _ = self.render(&FrameInput {
+            events: vec![
+                InputEvent::PointerMove { x: from.0, y: from.1 },
+                InputEvent::PointerDown {
+                    button: PointerButton::Left,
+                    x: from.0,
+                    y: from.1,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            pointer: Some(from),
+            pointer_down: true,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+        let _ = self.render(&FrameInput {
+            events: vec![InputEvent::PointerMove { x: to.0, y: to.1 }],
+            pointer: Some(to),
+            pointer_down: true,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+        let _ = self.render(&FrameInput {
+            events: vec![
+                InputEvent::PointerMove { x: to.0, y: to.1 },
+                InputEvent::PointerUp {
+                    button: PointerButton::Left,
+                    x: to.0,
+                    y: to.1,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            pointer: Some(to),
+            pointer_down: false,
+            modifiers: Modifiers::NONE,
+            focused: true,
+        });
+    }
+
     fn take_commands(&mut self) -> Vec<LauncherCommand> {
         self.state.take_commands()
     }
@@ -125,6 +196,12 @@ fn base_model() -> LauncherModel {
                 previewable: true,
                 pinned: false,
                 shell_icon: None,
+                menu_actions: vec![
+                    RowAction::Open,
+                    RowAction::ToggleQuickPin,
+                    RowAction::Reveal,
+                    RowAction::Copy,
+                ],
             },
             LauncherRow {
                 kind: RowKind::Note,
@@ -136,6 +213,11 @@ fn base_model() -> LauncherModel {
                 previewable: false,
                 pinned: false,
                 shell_icon: None,
+                menu_actions: vec![
+                    RowAction::Open,
+                    RowAction::ToggleQuickPin,
+                    RowAction::Copy,
+                ],
             },
             LauncherRow {
                 kind: RowKind::Calculator,
@@ -147,6 +229,7 @@ fn base_model() -> LauncherModel {
                 previewable: false,
                 pinned: false,
                 shell_icon: None,
+                menu_actions: vec![RowAction::Open],
             },
         ],
         selected: 0,
@@ -378,6 +461,7 @@ fn long_result_list_scrolls_with_wheel_and_keeps_row_hit_test_aligned() {
             previewable: true,
             pinned: false,
             shell_icon: None,
+            menu_actions: vec![RowAction::Open],
         })
         .collect();
     model.pinned_notes.clear();
@@ -568,8 +652,8 @@ fn empty_query_main_screen_renders_frequent_and_recent_rows_and_click_activates_
     model.pinned_notes.clear();
     model.status = None;
     model.frequent_items = vec![
-        LauncherQuickTile { key: "cmd:Settings".to_string(), row: quick_row("打开设置") },
-        LauncherQuickTile { key: "app:c:/fake/code.exe".to_string(), row: quick_row("Code") },
+        LauncherQuickTile { key: "cmd:Settings".to_string(), row: quick_row("打开设置"), pinned: false },
+        LauncherQuickTile { key: "app:c:/fake/code.exe".to_string(), row: quick_row("Code"), pinned: false },
     ];
     model.recent_items = vec![LauncherQuickTile {
         key: "file:c:/docs/report.pdf".to_string(),
@@ -579,6 +663,7 @@ fn empty_query_main_screen_renders_frequent_and_recent_rows_and_click_activates_
             name: "report.pdf".to_string(),
             ..Default::default()
         },
+        pinned: false,
     }];
     let mut h = Harness::new(model);
     h.idle();
@@ -586,10 +671,10 @@ fn empty_query_main_screen_renders_frequent_and_recent_rows_and_click_activates_
     // 空查询无置顶笔记时 body 起点：顶栏 10+42、搜索框 48+8、面板内边距 12、分类行 32+4。
     let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
     let first_tile_cx = PAD + 14.0 + craftools_ui::launcher::QUICK_TILE_W * 0.5;
-    // 第一行「常用」格子中心位于 body 起点 + 标题 20 + 格子半高 41。
-    let frequent_cy = body_y + 20.0 + 41.0;
-    // 第二行「最近」紧跟第一行（标题 20 + 格子 82 + 间距 8）。
-    let recent_cy = frequent_cy + 110.0;
+    // 第一行「常用」格子中心位于 body 起点 + 标题 16 + 格子半高 31。
+    let frequent_cy = body_y + 16.0 + 31.0;
+    // 第二行「最近」紧跟第一行（标题 16 + 格子 62 + 行尾 4）。
+    let recent_cy = frequent_cy + 82.0;
 
     h.click(first_tile_cx, frequent_cy);
     assert_eq!(
@@ -621,13 +706,14 @@ fn quick_rows_hide_when_disabled_by_settings() {
             shell_icon: None,
             ..Default::default()
         },
+        pinned: false,
     }];
     let mut h = Harness::new(model);
     h.idle();
     let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
     let cx = PAD + 14.0 + craftools_ui::launcher::QUICK_TILE_W * 0.5;
-    // 「最近」行上移到第一行位置，点击应命中。
-    h.click(cx, body_y + 20.0 + 41.0);
+    // 「最近」行上移到第一行位置（标题 16 + 格子半高 31），点击应命中。
+    h.click(cx, body_y + 16.0 + 31.0);
     assert_eq!(
         h.take_commands(),
         vec![LauncherCommand::ActivateQuick { key: "cmd:Settings".to_string() }]
@@ -687,6 +773,7 @@ fn shell_icon_loading_is_deferred_to_background_and_consumed_next_frames() {
             is_dir: false,
             is_app: false,
         }),
+        menu_actions: vec![RowAction::Open],
     }];
     model.pinned_notes.clear();
     model.status = None;
@@ -714,4 +801,222 @@ fn shell_icon_loading_is_deferred_to_background_and_consumed_next_frames() {
         "后台提取完成后应在后续帧被上传消费，而不是长期挂起"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn quick_tile_row(name: &str) -> LauncherRow {
+    LauncherRow {
+        kind: RowKind::App,
+        glyph: LauncherGlyph::App,
+        name: name.to_string(),
+        shell_icon: None,
+        ..Default::default()
+    }
+}
+
+fn quick_row_model(tiles: Vec<craftools_ui::launcher::LauncherQuickTile>) -> LauncherModel {
+    let mut model = base_model();
+    model.query = String::new();
+    model.items.clear();
+    model.pinned_notes.clear();
+    model.status = None;
+    model.frequent_items = tiles;
+    model
+}
+
+#[test]
+fn dragging_pinned_quick_tile_emits_reorder_while_plain_click_activates() {
+    use craftools_ui::launcher::{LauncherQuickTile, PAD, QUICK_TILE_W};
+    let model = quick_row_model(vec![
+        LauncherQuickTile { key: "cmd:Settings".into(), row: quick_tile_row("打开设置"), pinned: true },
+        LauncherQuickTile { key: "cmd:Theme".into(), row: quick_tile_row("切换主题"), pinned: true },
+        LauncherQuickTile { key: "cmd:Quit".into(), row: quick_tile_row("退出"), pinned: true },
+    ]);
+    let mut h = Harness::new(model);
+    h.idle();
+    let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
+    let body_x = PAD + 14.0;
+    let cy = body_y + 16.0 + 31.0;
+    let step = QUICK_TILE_W + 8.0;
+    let first_x = body_x + QUICK_TILE_W * 0.5;
+    let third_x = body_x + 2.0 * step + QUICK_TILE_W * 0.5;
+    h.drag((first_x, cy), (third_x, cy));
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ReorderQuick { key: "cmd:Settings".into(), to: 2 }],
+        "把第一个固定格子拖到第三格中心应请求移动到第 2 位，且不触发打开"
+    );
+    h.click(body_x + step + QUICK_TILE_W * 0.5, cy);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ActivateQuick { key: "cmd:Theme".into() }],
+        "未拖动的单击仍直接打开对应条目"
+    );
+}
+
+#[test]
+fn hover_pin_button_on_quick_tile_toggles_pin_and_right_click_does_not() {
+    use craftools_ui::launcher::{quick_pin_rect, LauncherQuickTile, PAD, QUICK_TILE_W};
+    let mut model = quick_row_model(vec![
+        LauncherQuickTile { key: "cmd:Settings".into(), row: quick_tile_row("打开设置"), pinned: true },
+        LauncherQuickTile { key: "file:c:/docs/report.pdf".into(), row: quick_tile_row("report.pdf"), pinned: false },
+    ]);
+    model.recent_items = vec![LauncherQuickTile {
+        key: "cmd:Theme".into(),
+        row: quick_tile_row("切换主题"),
+        pinned: false,
+    }];
+    let mut h = Harness::new(model);
+    h.idle();
+    let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
+    let body_x = PAD + 14.0;
+    let tile = |k: usize, row_y: f32| {
+        craftools_ui::Rect::new(body_x + k as f32 * (QUICK_TILE_W + 8.0), row_y + 16.0, QUICK_TILE_W, 62.0)
+    };
+    let first_pin = quick_pin_rect(tile(0, body_y));
+    h.click(first_pin.center().0, first_pin.center().1);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ToggleQuickPin { key: "cmd:Settings".into() }],
+        "点击已固定格子右上角图钉应取消固定，且不触发打开"
+    );
+    let second_pin = quick_pin_rect(tile(1, body_y));
+    h.click(second_pin.center().0, second_pin.center().1);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ToggleQuickPin { key: "file:c:/docs/report.pdf".into() }],
+        "点击未固定格子右上角图钉应请求固定"
+    );
+    let recent_pin = quick_pin_rect(tile(0, body_y + 82.0));
+    h.click(recent_pin.center().0, recent_pin.center().1);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ToggleQuickPin { key: "cmd:Theme".into() }],
+        "最近行格子右上角图钉同样可固定"
+    );
+    // 右键快捷格子不切换固定、不发出命令。
+    let first_center = tile(0, body_y).center();
+    h.right_click(first_center.0, first_center.1);
+    assert!(h.take_commands().is_empty(), "右键快捷格子不应再切换固定");
+}
+
+#[test]
+fn right_click_on_result_row_opens_in_window_menu_and_item_click_emits_row_action() {
+    let mut model = base_model();
+    model.pinned_notes.clear();
+    let mut h = Harness::new(model);
+    h.idle();
+    let rect = h.state.last_row_rects[1];
+    let anchor = (rect.x + 40.0, rect.y + rect.h * 0.5);
+    h.right_click(anchor.0, anchor.1);
+    let menu = h
+        .state
+        .context_menu
+        .clone()
+        .expect("右键结果行应在窗口内打开自绘菜单");
+    assert_eq!(menu.index, 1, "菜单应绑定被右键的那一行");
+    assert!(h.take_commands().is_empty(), "打开菜单本身不应执行任何命令");
+    // 第二条为 ToggleQuickPin，前面有 Open 分组的分隔线：项高 32、分隔 9、上边距 6。
+    let item_y = anchor.1 + 6.0 + 32.0 + 9.0 + 16.0;
+    h.click(anchor.0 + 60.0, item_y);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::RowAction {
+            index: 1,
+            action: RowAction::ToggleQuickPin,
+        }],
+        "点击菜单项应执行对应 RowAction 并关闭菜单"
+    );
+    assert!(h.state.context_menu.is_none(), "执行后菜单应关闭");
+}
+
+#[test]
+fn clicking_outside_in_window_context_menu_dismisses_without_activating_underlying_row() {
+    let mut model = base_model();
+    model.pinned_notes.clear();
+    let mut h = Harness::new(model);
+    h.idle();
+    let rect = h.state.last_row_rects[1];
+    h.right_click(rect.x + 40.0, rect.y + rect.h * 0.5);
+    assert!(h.state.context_menu.is_some());
+    // 点菜单外的结果行区域：菜单关闭且底层行不被激活/选中。
+    let other = h.state.last_row_rects[0];
+    h.click(other.x + 60.0, other.y + other.h * 0.5);
+    assert!(h.state.context_menu.is_none(), "点击菜单外应关闭菜单");
+    assert!(
+        h.take_commands().is_empty(),
+        "点击菜单外不应穿透触发底层行操作"
+    );
+}
+
+#[test]
+fn context_menu_keyboard_navigation_selects_action_and_escape_only_closes_menu() {
+    let mut model = base_model();
+    model.pinned_notes.clear();
+    let mut h = Harness::new(model);
+    h.idle();
+    h.keys(vec![key_down(0x5D, false, false)]);
+    let menu = h
+        .state
+        .context_menu
+        .clone()
+        .expect("菜单键应为选中行打开窗口内菜单");
+    assert_eq!(menu.index, 0);
+    h.keys(vec![key_down(0x1B, false, false)]);
+    assert!(
+        h.state.context_menu.is_none(),
+        "Esc 应先关闭菜单"
+    );
+    assert!(
+        h.take_commands().is_empty(),
+        "关闭菜单的 Esc 不应同时请求隐藏启动器"
+    );
+    h.keys(vec![key_down(0x79, false, true)]);
+    assert!(
+        h.state.context_menu.is_some(),
+        "Shift+F10 应等同菜单键打开菜单"
+    );
+    // 第一次下移高亮首项，继续下移到 Copy（Open → ToggleQuickPin → Reveal → Copy）并回车执行。
+    for _ in 0..4 {
+        h.keys(vec![key_down(0x28, false, false)]);
+    }
+    assert_eq!(h.state.context_menu.as_ref().unwrap().hover, Some(3));
+    h.keys(vec![key_down(0x0D, false, false)]);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::RowAction {
+            index: 0,
+            action: RowAction::Copy,
+        }],
+        "Enter 应执行当前悬停的菜单项"
+    );
+    assert!(h.state.context_menu.is_none(), "回车执行后菜单应关闭");
+}
+
+#[test]
+fn recent_row_stays_visible_after_its_only_item_is_pinned() {
+    use craftools_ui::launcher::{LauncherQuickTile, PAD, QUICK_TILE_W};
+    let pinned_tile = LauncherQuickTile {
+        key: "cmd:Theme".into(),
+        row: quick_tile_row("切换主题"),
+        pinned: true,
+    };
+    // 常用行是该固定项，最近行仍保留同一个最近项（pinned=true 只用于显示图钉状态）。
+    let mut model = quick_row_model(vec![pinned_tile.clone()]);
+    model.recent_items = vec![LauncherQuickTile { pinned: true, ..pinned_tile }];
+    let mut h = Harness::new(model);
+    h.idle();
+    let body_y = 10.0 + 42.0 + 6.0 + 48.0 + 8.0 + 12.0 + 32.0 + 4.0;
+    let cx = PAD + 14.0 + QUICK_TILE_W * 0.5;
+    let frequent_cy = body_y + 16.0 + 31.0;
+    h.click(cx, frequent_cy);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ActivateQuick { key: "cmd:Theme".into() }]
+    );
+    h.click(cx, frequent_cy + 82.0);
+    assert_eq!(
+        h.take_commands(),
+        vec![LauncherCommand::ActivateQuick { key: "cmd:Theme".into() }],
+        "固定后最近行仍然存在且可点击，不会消失让首页布局回退"
+    );
 }

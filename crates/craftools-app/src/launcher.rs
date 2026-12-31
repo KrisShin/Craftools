@@ -315,8 +315,15 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
+/// 官方卸载通道目标：Win32 应用为注册表 UninstallString，打包应用为包族名（走 PackageManager）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UninstallTarget {
+    Shell(String),
+    PackageFamily(String),
+}
+
 /// 开始菜单应用条目（.lnk / .url / WindowsApps 别名 / AppsFolder 打包应用）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AppEntry {
     pub name: String,
     /// 普通应用为快捷方式/别名/可执行文件路径；打包应用为 `aumid:<AUMID>`。
@@ -324,6 +331,63 @@ pub struct AppEntry {
     pub group: String,
     /// 搜索别名（中英文同义词、旧称或执行别名），不直接展示。
     pub keywords: String,
+    /// 解析到的官方卸载通道；None 表示未找到官方卸载入口，不展示卸载菜单项。
+    pub uninstall: Option<UninstallTarget>,
+}
+
+/// 脚本类文件扩展名：这些文件在右键菜单中提供「以管理员身份运行」与「编辑」。
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "py",
+];
+
+fn file_ext_lower(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+}
+
+/// 是否为脚本类文件（按扩展名判断，目录不算）。
+pub fn is_script_file(path: &Path, is_dir: bool) -> bool {
+    !is_dir
+        && file_ext_lower(path)
+            .is_some_and(|ext| SCRIPT_EXTENSIONS.contains(&ext.as_str()))
+}
+
+/// PowerShell 脚本需要显式提权启动 powershell.exe，其余脚本使用系统 runas 动词。
+pub fn is_powershell_script(path: &Path) -> bool {
+    file_ext_lower(path).is_some_and(|ext| ext == "ps1")
+}
+
+/// Win32 应用是否支持「以管理员身份运行」：快捷方式/可执行文件，排除打包应用 AUMID 与
+/// WindowsApps 执行别名（MSIX 应用无法提权）。
+pub fn app_can_run_as_admin(path: &Path) -> bool {
+    if aumid_from_path(path).is_some() {
+        return false;
+    }
+    let Some(ext) = file_ext_lower(path) else {
+        return false;
+    };
+    if ext != "lnk" && ext != "exe" {
+        return false;
+    }
+    let lower = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    !lower.contains(r"\microsoft\windowsapps\") && !lower.contains(r"\program files\windowsapps\")
+}
+
+/// 解析快捷方式的目标路径（调用方最好已初始化 COM；未初始化时会自动初始化）。
+pub(crate) fn shortcut_target_path(path: &Path) -> Option<PathBuf> {
+    let _com = ComInitGuard::new();
+    resolve_lnk_target(path)
+}
+
+/// 查找应用条目对应的官方卸载通道（仅应用条目且加载应用列表时解析到通道才返回）。
+pub fn app_uninstall_target(item: &LauncherItem, apps: &[AppEntry]) -> Option<UninstallTarget> {
+    if item.kind != ItemKind::App {
+        return None;
+    }
+    apps.iter()
+        .find(|app| app.path == item.path)
+        .and_then(|app| app.uninstall.clone())
 }
 
 impl AppEntry {
@@ -390,6 +454,22 @@ pub fn load_app_entries() -> Vec<AppEntry> {
             })
     });
     out.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
+    let uninstall_entries = crate::uninstall::load_uninstall_entries();
+    let removable_families = crate::uninstall::removable_packaged_families();
+    for app in &mut out {
+        if let Some(aumid) = aumid_from_path(&app.path) {
+            let family = aumid.split('!').next().unwrap_or("");
+            if !family.is_empty() && removable_families.contains(&family.to_ascii_lowercase()) {
+                app.uninstall = Some(UninstallTarget::PackageFamily(family.to_string()));
+            }
+        } else if let Some(command) = crate::uninstall::resolve_win32_uninstall(
+            &app.name,
+            &app.path,
+            &uninstall_entries,
+        ) {
+            app.uninstall = Some(UninstallTarget::Shell(command));
+        }
+    }
     out
 }
 
@@ -489,6 +569,7 @@ fn collect_app_execution_aliases(dir: &Path, out: &mut Vec<AppEntry>) {
             path,
             group: "Windows 应用".to_string(),
             keywords: app_keywords_for_alias(&stem),
+            uninstall: None,
         });
     }
 }
@@ -533,6 +614,7 @@ unsafe fn collect_apps_folder_inner() -> windows::core::Result<Vec<AppEntry>> {
             path: PathBuf::from(format!("{AUMID_PREFIX}{aumid}")),
             group: "Windows 应用".to_string(),
             keywords: app_keywords_for_aumid(&aumid),
+            uninstall: None,
         });
     }
     Ok(out)
@@ -601,6 +683,7 @@ fn collect_apps(dir: &Path, group: Option<&str>, out: &mut Vec<AppEntry>, depth:
                         path,
                         group: group.unwrap_or("开始菜单").to_string(),
                         keywords,
+                        uninstall: None,
                     });
                 }
             }
@@ -1214,15 +1297,11 @@ pub fn usage_entry_item(
     None
 }
 
-/// 汇总「常用」或「最近」快捷行条目：按累计次数或最近使用时间排序，跳过已失效记录。
-pub fn quick_items(
+/// 把常用命中记录按累计次数或最近使用时间排序（仅保留 count > 0 的记录）。
+fn sorted_usage_entries(
     usage: &UsageStats,
     order: QuickRowOrder,
-    apps: &[AppEntry],
-    bookmarks: &[Bookmark],
-    notes: &[Note],
-    limit: usize,
-) -> Vec<LauncherItem> {
+) -> Vec<(&String, &UsageEntry)> {
     let mut entries: Vec<(&String, &UsageEntry)> = usage
         .entries
         .iter()
@@ -1243,15 +1322,256 @@ pub fn quick_items(
         }),
     }
     entries
-        .into_iter()
-        .filter_map(|(key, entry)| usage_entry_item(key, entry, apps, bookmarks, notes))
-        .take(limit)
-        .collect()
+}
+
+/// 快捷行条目：`pinned` 表示该 key 已固定在「常用」行（固定项在常用行排最前，最近行也保留固定标记）。
+#[derive(Clone, Debug)]
+pub struct QuickRowEntry {
+    pub key: String,
+    pub item: LauncherItem,
+    pub pinned: bool,
+}
+
+/// 把启动器条目转成可固定的快照；计算器结果与「保存为新笔记」这类查询瞬时产物不可固定。
+pub fn pinned_snapshot(item: &LauncherItem) -> Option<crate::quick_pins::PinnedQuickItem> {
+    if matches!(item.note_action, Some(NoteAction::Create(_))) || item.kind == ItemKind::Calculator {
+        return None;
+    }
+    let key = item.usage_key()?;
+    Some(crate::quick_pins::PinnedQuickItem {
+        key,
+        name: item.name.clone(),
+        detail: item.detail.clone(),
+        path: item.path.to_string_lossy().into_owned(),
+        is_dir: item.is_dir,
+    })
+}
+
+/// 解析固定项对应的当前条目：优先按实时数据解析（文件/应用存在性、书签/笔记内容），
+/// 文件或应用已失效时退回固定时的快照，让用户在「常用」行仍能看到并取消固定。
+pub fn resolve_pinned_item(
+    pin: &crate::quick_pins::PinnedQuickItem,
+    apps: &[AppEntry],
+    bookmarks: &[Bookmark],
+    notes: &[Note],
+) -> Option<LauncherItem> {
+    let entry = UsageEntry {
+        count: 1,
+        last_used: 0,
+        name: pin.name.clone(),
+        detail: pin.detail.clone(),
+        path: pin.path.clone(),
+        is_dir: pin.is_dir,
+    };
+    if let Some(item) = usage_entry_item(&pin.key, &entry, apps, bookmarks, notes) {
+        return Some(item);
+    }
+    let snapshot_path = |rest: &str| -> PathBuf {
+        if pin.path.is_empty() {
+            PathBuf::from(rest)
+        } else {
+            PathBuf::from(&pin.path)
+        }
+    };
+    if let Some(rest) = pin.key.strip_prefix("file:") {
+        let path = snapshot_path(rest);
+        let name = if pin.name.is_empty() {
+            path.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        } else {
+            pin.name.clone()
+        };
+        let mut item = LauncherItem::from_result(&SearchResult {
+            path,
+            name,
+            is_dir: pin.is_dir,
+            size: 0,
+            modified: 0,
+        });
+        if !pin.detail.is_empty() {
+            item.detail = pin.detail.clone();
+        }
+        return Some(item);
+    }
+    if let Some(rest) = pin.key.strip_prefix("app:") {
+        let path = snapshot_path(rest);
+        let name = if pin.name.is_empty() {
+            path.file_stem().map(|s| s.to_string_lossy().into_owned())?
+        } else {
+            pin.name.clone()
+        };
+        return Some(LauncherItem {
+            kind: ItemKind::App,
+            name,
+            detail: pin.detail.clone(),
+            path,
+            is_dir: false,
+            size: 0,
+            modified: 0,
+            icon: Icon::App,
+            command: None,
+            previewable: false,
+            note_action: None,
+            pinned: false,
+            clipboard_text: None,
+        });
+    }
+    None
+}
+
+/// 按 key 解析快捷格子指向的当前条目：固定项优先用固定快照，其余走常用命中记录。
+pub fn resolve_quick_key(
+    key: &str,
+    pins: &crate::quick_pins::QuickPins,
+    usage: &UsageStats,
+    apps: &[AppEntry],
+    bookmarks: &[Bookmark],
+    notes: &[Note],
+) -> Option<LauncherItem> {
+    if let Some(pin) = pins.get(key) {
+        return resolve_pinned_item(pin, apps, bookmarks, notes);
+    }
+    let entry = usage.entries.get(key)?;
+    usage_entry_item(key, entry, apps, bookmarks, notes)
+}
+
+/// 生成快捷行条目列表：
+/// - 「常用」行：固定项按用户排序排在最前（`pinned = true`），其后用命中次数补齐到 `limit`；
+///   固定项即使从未点击过（例如新通过搜索结果右键固定的文件夹）也会出现；
+/// - 「最近」行：按最近使用时间排序，与固定状态无关（固定某条最近项后它仍留在最近行，
+///   不会因为固定而让最近行消失），`pinned` 仅用于在最近行显示固定的图钉状态。
+pub fn quick_row_entries(
+    pins: &crate::quick_pins::QuickPins,
+    usage: &UsageStats,
+    order: QuickRowOrder,
+    apps: &[AppEntry],
+    bookmarks: &[Bookmark],
+    notes: &[Note],
+    limit: usize,
+) -> Vec<QuickRowEntry> {
+    match order {
+        QuickRowOrder::Frequent => {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for pin in &pins.items {
+                if out.len() >= limit {
+                    break;
+                }
+                if !seen.insert(pin.key.clone()) {
+                    continue;
+                }
+                if let Some(item) = resolve_pinned_item(pin, apps, bookmarks, notes) {
+                    out.push(QuickRowEntry {
+                        key: pin.key.clone(),
+                        item,
+                        pinned: true,
+                    });
+                }
+            }
+            for (key, entry) in sorted_usage_entries(usage, order) {
+                if out.len() >= limit {
+                    break;
+                }
+                if seen.contains(key) {
+                    continue;
+                }
+                if let Some(item) = usage_entry_item(key, entry, apps, bookmarks, notes) {
+                    seen.insert(key.clone());
+                    out.push(QuickRowEntry {
+                        key: key.clone(),
+                        item,
+                        pinned: false,
+                    });
+                }
+            }
+            out
+        }
+        QuickRowOrder::Recent => sorted_usage_entries(usage, order)
+            .into_iter()
+            .filter_map(|(key, entry)| {
+                let item = usage_entry_item(key, entry, apps, bookmarks, notes)?;
+                Some(QuickRowEntry {
+                    key: key.clone(),
+                    item,
+                    pinned: pins.is_pinned(key),
+                })
+            })
+            .take(limit)
+            .collect(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app_entry_without_uninstall(name: &str, path: &str) -> AppEntry {
+        AppEntry {
+            name: name.to_string(),
+            path: PathBuf::from(path),
+            group: "测试".to_string(),
+            keywords: String::new(),
+            uninstall: None,
+        }
+    }
+
+    #[test]
+    fn script_extensions_are_detected_case_insensitively_and_directories_are_excluded() {
+        for path in ["a.bat", "B.CMD", r"C:\x\run.ps1", "x.vbs", "x.js", "x.py"] {
+            assert!(is_script_file(Path::new(path), false), "{path}");
+            assert!(!is_script_file(Path::new(path), true), "目录不算脚本: {path}");
+        }
+        for path in ["a.txt", "a.exe", "a.ps1.txt", "a"] {
+            assert!(!is_script_file(Path::new(path), false), "{path}");
+        }
+        assert!(is_powershell_script(Path::new(r"C:\x\Run.PS1")));
+        assert!(!is_powershell_script(Path::new(r"C:\x\run.bat")));
+    }
+
+    #[test]
+    fn run_as_admin_is_limited_to_win32_apps_outside_windowsapps_aliases() {
+        assert!(app_can_run_as_admin(Path::new(r"C:\Apps\demo.exe")));
+        assert!(app_can_run_as_admin(Path::new(r"C:\Start\Demo.lnk")));
+        assert!(!app_can_run_as_admin(Path::new(
+            "aumid:Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+        )));
+        assert!(!app_can_run_as_admin(Path::new(
+            r"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\wt.exe"
+        )));
+        assert!(!app_can_run_as_admin(Path::new(r"C:\Docs\readme.txt")));
+    }
+
+    #[test]
+    fn app_uninstall_target_requires_matching_app_entry_with_resolved_channel() {
+        let mut item = LauncherItem {
+            kind: ItemKind::App,
+            name: "Demo".into(),
+            detail: String::new(),
+            path: PathBuf::from(r"C:\Apps\demo.exe"),
+            is_dir: false,
+            size: 0,
+            modified: 0,
+            icon: Icon::App,
+            command: None,
+            previewable: false,
+            note_action: None,
+            pinned: false,
+            clipboard_text: None,
+        };
+        let entries = vec![app_entry_without_uninstall("Demo", r"C:\Apps\demo.exe")];
+        assert_eq!(app_uninstall_target(&item, &entries), None);
+        let with_channel = vec![AppEntry {
+            uninstall: Some(UninstallTarget::Shell(r"C:\Apps\uninstall.exe".into())),
+            ..entries[0].clone()
+        }];
+        assert_eq!(
+            app_uninstall_target(&item, &with_channel),
+            Some(UninstallTarget::Shell(r"C:\Apps\uninstall.exe".into()))
+        );
+        item.kind = ItemKind::File;
+        assert_eq!(app_uninstall_target(&item, &with_channel), None);
+    }
 
     #[test]
     fn store_app_alias_names_become_searchable_display_names() {
@@ -1287,6 +1607,7 @@ mod tests {
             path: PathBuf::from("C:/fake/Claude.exe"),
             group: "Windows 应用".into(),
             keywords: String::new(),
+            uninstall: None,
         }];
         let all = query_items("claude", Category::All, None, &apps, &[], &[], 50, None);
         assert!(all.iter().any(|it| it.name == "Claude Desktop" && it.kind == ItemKind::App));
@@ -1305,6 +1626,7 @@ mod tests {
             path: PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\微信\微信.lnk"),
             group: "微信".into(),
             keywords,
+            uninstall: None,
         }];
         let items = query_items("weixin", Category::All, None, &apps, &[], &[], 50, None);
         assert_eq!(items.len(), 1);
@@ -1421,12 +1743,14 @@ mod tests {
                 path: PathBuf::from(format!("{AUMID_PREFIX}{sticky_id}")),
                 group: "Windows 应用".into(),
                 keywords: app_keywords_for_aumid(sticky_id),
+                uninstall: None,
             },
             AppEntry {
                 name: "终端".into(),
                 path: PathBuf::from(format!("{AUMID_PREFIX}{terminal_id}")),
                 group: "Windows 应用".into(),
                 keywords: app_keywords_for_aumid(terminal_id),
+                uninstall: None,
             },
         ];
         for query in ["sticky", "Sticky Notes", "便笺", "便签"] {
@@ -1466,6 +1790,7 @@ mod tests {
             path: PathBuf::from("C:/fake/Claude.exe"),
             group: "Windows 应用".into(),
             keywords: String::new(),
+            uninstall: None,
         }];
         let notes = vec![Note {
             id: 1,
@@ -1487,6 +1812,7 @@ mod tests {
             path: PathBuf::from(format!("{AUMID_PREFIX}{terminal_id}")),
             group: "Windows 应用".into(),
             keywords: app_keywords_for_aumid(terminal_id),
+            uninstall: None,
         }];
         for query in ["zd", "zhongduan", "zhong duan", "terminal 终端"] {
             let items = query_items(query, Category::Apps, None, &apps, &[], &[], 50, None);
@@ -1526,12 +1852,14 @@ mod tests {
                 path: PathBuf::from("C:/fake/report.exe"),
                 group: "测试".into(),
                 keywords: String::new(),
+            uninstall: None,
             },
             AppEntry {
                 name: "Windows PowerShell".into(),
                 path: PathBuf::from("C:/fake/pwsh.exe"),
                 group: "测试".into(),
                 keywords: String::new(),
+            uninstall: None,
             },
         ];
         let exact = query_items("report", Category::Apps, None, &apps, &[], &[], 50, None);
@@ -1549,12 +1877,14 @@ mod tests {
                 path: PathBuf::from("C:/fake/code.exe"),
                 group: "测试".into(),
                 keywords: String::new(),
+            uninstall: None,
             },
             AppEntry {
                 name: "Code Editor".into(),
                 path: PathBuf::from("C:/fake/code-editor.exe"),
                 group: "测试".into(),
                 keywords: String::new(),
+            uninstall: None,
             },
         ];
         let plain = query_items("code", Category::Apps, None, &apps, &[], &[], 50, None);
@@ -1675,6 +2005,7 @@ mod tests {
             path: PathBuf::from("C:/Fake/Code.exe"),
             group: "测试".into(),
             keywords: String::new(),
+            uninstall: None,
         }];
         let app_item = &query_items("code", Category::Apps, None, &apps, &[], &[], 50, None)[0];
         assert_eq!(app_item.usage_key().as_deref(), Some("app:c:/fake/code.exe"));
@@ -1711,6 +2042,7 @@ mod tests {
             path: PathBuf::from("C:/fake/terminal.exe"),
             group: "测试".into(),
             keywords: String::new(),
+            uninstall: None,
         }];
         let bookmarks = vec![Bookmark {
             name: "文档".into(),
@@ -1763,14 +2095,14 @@ mod tests {
         usage.record_with("note:999", 120, None);
         usage.record_with("bm:https://gone.example", 130, None);
 
-        let frequent = quick_items(
-            &usage,
-            QuickRowOrder::Frequent,
-            &apps,
-            &bookmarks,
-            &notes,
-            10,
-        );
+        let no_pins = crate::quick_pins::QuickPins::default();
+        let quick_items = |order, limit| -> Vec<LauncherItem> {
+            quick_row_entries(&no_pins, &usage, order, &apps, &bookmarks, &notes, limit)
+                .into_iter()
+                .map(|e| e.item)
+                .collect()
+        };
+        let frequent = quick_items(QuickRowOrder::Frequent, 10);
         let names: Vec<&str> = frequent.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1785,13 +2117,13 @@ mod tests {
         // 文件条目重新读取元数据供展示/预览。
         assert_eq!(frequent[0].size, 1);
 
-        let recent = quick_items(&usage, QuickRowOrder::Recent, &apps, &bookmarks, &notes, 10);
+        let recent = quick_items(QuickRowOrder::Recent, 10);
         let recent_names: Vec<&str> = recent.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
             recent_names,
             vec!["打开设置", "常用笔记", "文档", "终端", "beta.txt", "alpha.txt"]
         );
-        let capped = quick_items(&usage, QuickRowOrder::Frequent, &apps, &bookmarks, &notes, 2);
+        let capped = quick_items(QuickRowOrder::Frequent, 2);
         assert_eq!(capped.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1809,6 +2141,144 @@ mod tests {
         assert!(!listed[1].pinned);
         assert!(query_items("", Category::All, None, &[], &[], &notes, 50, None).is_empty());
         assert!(query_items("", Category::Files, None, &[], &[], &notes, 50, None).is_empty());
+    }
+
+    #[test]
+    fn pinned_entries_lead_frequent_row_in_pin_order_and_leave_recent_row() {
+        use crate::quick_pins::{PinnedQuickItem, QuickPins};
+        let notes = vec![Note {
+            id: 3,
+            text: "常用笔记".into(),
+            created_at: 1,
+            pinned: false,
+            pin_explicit: true,
+            description: String::new(),
+        }];
+        let mut usage = UsageStats::default();
+        usage.record_with("cmd:Settings", 90, None);
+        usage.record_with("cmd:Settings", 95, None);
+        usage.record_with("cmd:Theme", 80, None);
+        usage.record_with("note:3", 70, None);
+
+        let mut pins = QuickPins::default();
+        assert!(pins.pin(PinnedQuickItem {
+            key: "cmd:Quit".into(),
+            name: "退出 Craftools".into(),
+            detail: "停止索引与托盘常驻".into(),
+            path: String::new(),
+            is_dir: false,
+        }));
+        assert!(pins.pin(PinnedQuickItem {
+            key: "note:3".into(),
+            name: "常用笔记".into(),
+            detail: String::new(),
+            path: String::new(),
+            is_dir: false,
+        }));
+        assert!(pins.pin(PinnedQuickItem {
+            key: "cmd:Settings".into(),
+            name: "打开设置".into(),
+            detail: String::new(),
+            path: String::new(),
+            is_dir: false,
+        }));
+
+        let frequent = quick_row_entries(&pins, &usage, QuickRowOrder::Frequent, &[], &[], &notes, 10);
+        let keys: Vec<&str> = frequent.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["cmd:Quit", "note:3", "cmd:Settings", "cmd:Theme"],
+            "固定项按固定顺序排最前（含从未用过的 cmd:Quit），其后按命中次数补齐且不重复"
+        );
+        assert_eq!(
+            frequent.iter().map(|e| e.pinned).collect::<Vec<_>>(),
+            vec![true, true, true, false]
+        );
+
+        let recent = quick_row_entries(&pins, &usage, QuickRowOrder::Recent, &[], &[], &notes, 10);
+        let recent_keys: Vec<&str> = recent.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            recent_keys,
+            vec!["cmd:Settings", "cmd:Theme", "note:3"],
+            "最近行独立于固定状态：已固定的最近项仍留在最近行，最近行不会因固定而消失"
+        );
+        assert_eq!(
+            recent.iter().map(|e| e.pinned).collect::<Vec<_>>(),
+            vec![true, false, true],
+            "最近行仍显示哪些条目已固定"
+        );
+
+        let capped = quick_row_entries(&pins, &usage, QuickRowOrder::Frequent, &[], &[], &notes, 2);
+        assert_eq!(capped.len(), 2, "常用行仍受总条数上限约束");
+        assert_eq!(capped[0].key, "cmd:Quit");
+        assert_eq!(capped[1].key, "note:3");
+    }
+
+    #[test]
+    fn pinned_folder_without_usage_resolves_from_pin_snapshot_and_survives_deletion() {
+        use crate::quick_pins::QuickPins;
+        let dir = std::env::temp_dir().join(format!("craftools-pinned-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("项目资料");
+        std::fs::create_dir_all(&folder).unwrap();
+        let item = LauncherItem::from_result(&SearchResult {
+            path: folder.clone(),
+            name: "项目资料".into(),
+            is_dir: true,
+            size: 0,
+            modified: 0,
+        });
+        let snapshot = pinned_snapshot(&item).expect("文件夹应可固定");
+        let expected_key = format!("file:{}", folder.to_string_lossy().to_lowercase());
+        assert_eq!(snapshot.key, expected_key);
+        assert!(snapshot.is_dir);
+        let mut pins = QuickPins::default();
+        assert!(pins.pin(snapshot));
+        let usage = UsageStats::default();
+
+        let resolved = resolve_quick_key(&expected_key, &pins, &usage, &[], &[], &[]).expect("未使用过的固定文件夹也应可解析");
+        assert_eq!(resolved.kind, ItemKind::File);
+        assert!(resolved.is_dir);
+        assert_eq!(resolved.icon, Icon::Folder);
+        assert_eq!(resolved.path, folder);
+
+        let recent = quick_row_entries(&pins, &usage, QuickRowOrder::Recent, &[], &[], &[], 10);
+        assert!(recent.is_empty(), "未使用过的固定文件夹不应出现在最近行");
+
+        std::fs::remove_dir_all(&folder).unwrap();
+        let fallback = resolve_quick_key(&expected_key, &pins, &usage, &[], &[], &[]).expect("已删除的固定文件夹仍应保留快照以便取消固定");
+        assert_eq!(fallback.name, "项目资料");
+        assert!(fallback.is_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_snapshot_skips_calculator_and_create_note_actions() {
+        let calc = LauncherItem {
+            kind: ItemKind::Calculator,
+            name: "7".into(),
+            detail: String::new(),
+            path: PathBuf::new(),
+            is_dir: false,
+            size: 0,
+            modified: 0,
+            icon: Icon::Doc,
+            command: None,
+            previewable: false,
+            note_action: None,
+            pinned: false,
+            clipboard_text: Some("7".into()),
+        };
+        assert!(pinned_snapshot(&calc).is_none());
+        let mut create = calc.clone();
+        create.kind = ItemKind::Note;
+        create.note_action = Some(NoteAction::Create("新笔记".into()));
+        assert!(pinned_snapshot(&create).is_none());
+        let mut copy_note = calc;
+        copy_note.kind = ItemKind::Note;
+        copy_note.note_action = Some(NoteAction::Copy(42));
+        let snap = pinned_snapshot(&copy_note).expect("已有笔记可固定");
+        assert_eq!(snap.key, "note:42");
     }
 
 }

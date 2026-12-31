@@ -190,6 +190,10 @@ pub enum IconSlot {
     RowActionEdit,
     RowActionPin,
     RowActionDelete,
+    /// 右键菜单：终端、管理员运行、卸载。
+    RowActionTerminal,
+    RowActionAdmin,
+    RowActionUninstall,
     /// 识别结果窗口标题图标（强调玻璃底上的前景色）。
     RecognizeText,
     RecognizeQr,
@@ -331,6 +335,9 @@ pub fn icon_def(slot: IconSlot) -> IconDef {
         IconSlot::RowActionEdit => def(Icon::Text, IconTone::Secondary, 13.5),
         IconSlot::RowActionPin => def(Icon::Pin, IconTone::Accent, 13.5),
         IconSlot::RowActionDelete => def(Icon::Trash, IconTone::Danger, 13.5),
+        IconSlot::RowActionTerminal => def(Icon::Command, IconTone::Secondary, 13.5),
+        IconSlot::RowActionAdmin => def(Icon::Shield, IconTone::Secondary, 13.5),
+        IconSlot::RowActionUninstall => def(Icon::Trash, IconTone::Danger, 13.5),
         IconSlot::RecognizeText => def(Icon::Scan, IconTone::Brand, 18.0),
         IconSlot::RecognizeQr => def(Icon::QrCode, IconTone::Brand, 18.0),
         IconSlot::RowDoc => def(Icon::Doc, IconTone::Doc, 16.0),

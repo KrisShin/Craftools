@@ -29,7 +29,7 @@ use crate::gallery::draw_wallpaper_bitmap;
 use crate::gfx::Canvas;
 use crate::glass;
 use crate::icon::{IconCache, IconSlot, ShellIconRef};
-use crate::input::{CursorKind, FrameInput, InputEvent};
+use crate::input::{CursorKind, FrameInput, InputEvent, PointerButton};
 use crate::material::Material;
 use crate::palette::Palette;
 use crate::theme_sync::{ThemeSnapshot, ThemeSync};
@@ -46,7 +46,7 @@ pub const LAUNCHER_WINDOW_TITLE: &str = "Craftools · 启动器";
 pub const DEFAULT_WIDTH: f32 = 860.0;
 pub const DEFAULT_HEIGHT: f32 = 580.0;
 pub const MIN_WIDTH: f32 = 640.0;
-pub const MIN_HEIGHT: f32 = 420.0;
+pub const MIN_HEIGHT: f32 = 560.0;
 pub const PAD: f32 = 12.0;
 pub const TOP_BAR_H: f32 = 44.0;
 pub const SEARCH_H: f32 = 48.0;
@@ -169,6 +169,165 @@ pub enum RowAction {
     Pin,
     Edit,
     Delete,
+    /// 固定到「常用」/取消固定（搜索结果右键菜单与行内动作共用）。
+    ToggleQuickPin,
+    /// 以管理员身份运行（Win32 应用、脚本文件）。
+    RunAsAdmin,
+    /// 在此位置打开终端（文件所在目录 / 文件夹自身）。
+    OpenTerminal,
+    /// 走官方卸载通道卸载应用。
+    Uninstall,
+}
+
+impl RowAction {
+    /// 窗口内右键菜单项文字（按条目状态变化，如固定/取消固定、复制路径/复制）。
+    pub fn menu_label(self, row: &LauncherRow) -> &'static str {
+        match self {
+            RowAction::Open => "打开",
+            RowAction::Reveal => "定位到文件",
+            RowAction::Copy => {
+                if row.kind == RowKind::File {
+                    "复制路径"
+                } else {
+                    "复制"
+                }
+            }
+            RowAction::ToggleQuickPin => {
+                if row.pinned {
+                    "取消固定"
+                } else {
+                    "固定到常用"
+                }
+            }
+            RowAction::Pin => {
+                if row.pinned {
+                    "取消置顶"
+                } else {
+                    "置顶笔记"
+                }
+            }
+            RowAction::Edit => {
+                if row.kind == RowKind::File {
+                    "编辑"
+                } else {
+                    "编辑笔记"
+                }
+            }
+            RowAction::Delete => "删除笔记",
+            RowAction::RunAsAdmin => "以管理员身份运行",
+            RowAction::OpenTerminal => "在此位置打开终端",
+            RowAction::Uninstall => "卸载",
+        }
+    }
+
+    /// 右键菜单项左侧图标（沿用结果行操作图标）。
+    pub fn menu_icon_slot(self) -> IconSlot {
+        match self {
+            RowAction::Open => IconSlot::RowActionOpen,
+            RowAction::Reveal => IconSlot::RowActionReveal,
+            RowAction::Copy => IconSlot::RowActionCopy,
+            RowAction::ToggleQuickPin | RowAction::Pin => IconSlot::RowActionPin,
+            RowAction::Edit => IconSlot::RowActionEdit,
+            RowAction::Delete => IconSlot::RowActionDelete,
+            RowAction::RunAsAdmin => IconSlot::RowActionAdmin,
+            RowAction::OpenTerminal => IconSlot::RowActionTerminal,
+            RowAction::Uninstall => IconSlot::RowActionUninstall,
+        }
+    }
+
+    /// 菜单分组：同组项目之间不画分隔线，组间画分隔线（打开 | 固定 | 定位/复制）。
+    fn menu_group(self) -> u8 {
+        match self {
+            RowAction::Open => 0,
+            RowAction::ToggleQuickPin | RowAction::Pin => 1,
+            RowAction::Reveal
+            | RowAction::Copy
+            | RowAction::Edit
+            | RowAction::Delete
+            | RowAction::RunAsAdmin
+            | RowAction::OpenTerminal => 2,
+            RowAction::Uninstall => 3,
+        }
+    }
+}
+
+/// 结果条目的类型徽章：在混排结果列表中显式区分文件/文件夹/应用/命令/书签/笔记/计算，
+/// 避免只靠图标形状与副标题猜测条目类别。所有类型都带文字标签（不仅靠颜色区分）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RowTypeBadge {
+    File,
+    Folder,
+    App,
+    Command,
+    Bookmark,
+    Note,
+    Calculator,
+}
+
+impl RowTypeBadge {
+    /// 徽章文字（中文源文案，界面绘制时经 i18n 翻译）。
+    pub fn label(self) -> &'static str {
+        match self {
+            RowTypeBadge::File => "文件",
+            RowTypeBadge::Folder => "文件夹",
+            RowTypeBadge::App => "应用",
+            RowTypeBadge::Command => "命令",
+            RowTypeBadge::Bookmark => "书签",
+            RowTypeBadge::Note => "笔记",
+            RowTypeBadge::Calculator => "计算",
+        }
+    }
+
+    /// 类型专属强调色（统一取自 Palette 的图标语义色，保证深/浅主题对比度）。
+    pub fn accent_color(self, p: &Palette) -> Color {
+        match self {
+            RowTypeBadge::File => p.icon_file,
+            RowTypeBadge::Folder => p.icon_folder,
+            RowTypeBadge::App => p.icon_app,
+            RowTypeBadge::Command => p.warning,
+            RowTypeBadge::Bookmark => p.success,
+            RowTypeBadge::Note => p.icon_doc,
+            RowTypeBadge::Calculator => p.accent,
+        }
+    }
+
+    /// 当前界面语言下的徽章文字。徽章使用单数类型名词（File/Folder/App…），
+    /// 与分类页签复数的译名表词条（Files/Folders/Apps…）刻意区分，因此不走通用词条表。
+    pub fn localized_label(self) -> &'static str {
+        match craftools_core::i18n::current() {
+            craftools_core::i18n::Language::SimplifiedChinese => self.label(),
+            craftools_core::i18n::Language::English => match self {
+                RowTypeBadge::File => "File",
+                RowTypeBadge::Folder => "Folder",
+                RowTypeBadge::App => "App",
+                RowTypeBadge::Command => "Command",
+                RowTypeBadge::Bookmark => "Bookmark",
+                RowTypeBadge::Note => "Note",
+                RowTypeBadge::Calculator => "Calc",
+            },
+        }
+    }
+}
+
+/// 由结果行推导类型徽章：文件类按是否为文件夹细分，其余按条目类别。
+pub fn row_type_badge(row: &LauncherRow) -> RowTypeBadge {
+    match row.kind {
+        RowKind::App => RowTypeBadge::App,
+        RowKind::Note => RowTypeBadge::Note,
+        RowKind::Calculator => RowTypeBadge::Calculator,
+        RowKind::File => {
+            if row.glyph == LauncherGlyph::Folder {
+                RowTypeBadge::Folder
+            } else {
+                RowTypeBadge::File
+            }
+        }
+        RowKind::Other => match row.glyph {
+            LauncherGlyph::Command => RowTypeBadge::Command,
+            LauncherGlyph::Bookmark => RowTypeBadge::Bookmark,
+            _ => RowTypeBadge::File,
+        },
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -183,6 +342,8 @@ pub struct LauncherRow {
     pub pinned: bool,
     /// 系统 Shell 图标来源；None 或提取失败时回退到 `glyph` 对应的 SVG 图标。
     pub shell_icon: Option<ShellIconRef>,
+    /// 右键菜单项（按条目类型与状态由应用侧计算，菜单由启动器窗口自绘）。
+    pub menu_actions: Vec<RowAction>,
 }
 
 /// 主界面「常用 / 最近」快捷区的一个格子（复用顶部应用格子布局：图标在上、名称在下）。
@@ -191,6 +352,8 @@ pub struct LauncherRow {
 pub struct LauncherQuickTile {
     pub key: String,
     pub row: LauncherRow,
+    /// 已固定到「常用」：固定在常用行最前、顺序由用户拖拽决定，不参与自动淘汰/重排。
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +392,7 @@ pub struct LauncherModel {
     /// 空查询主界面顶部「常用」快捷行（按累计命中次数排序）；空表示隐藏该行。
     pub frequent_items: Vec<LauncherQuickTile>,
     /// 空查询主界面顶部「最近」快捷行（按最近打开/执行排序）；空表示隐藏该行。
+    /// 最近行独立于固定状态：固定某条最近项后它仍留在最近行，行不会因固定而消失。
     pub recent_items: Vec<LauncherQuickTile>,
     pub selected: usize,
     /// 每次应用要求聚焦搜索框时递增；启动器据此重置选区、列表模式并聚焦输入框。
@@ -283,6 +447,10 @@ pub enum LauncherCommand {
     ActivateItem(usize),
     RevealItem(usize),
     RowAction { index: usize, action: RowAction },
+    /// 点击快捷格子右上角图钉按钮：切换该条目的固定状态。
+    ToggleQuickPin { key: String },
+    /// 常用快捷行内拖拽重排固定项：把 key 移动到固定序第 to 位。
+    ReorderQuick { key: String, to: usize },
     CopySelectedPath,
     TogglePreview,
     SaveQueryAsNote,
@@ -334,6 +502,9 @@ pub fn app_tile_id(index: usize) -> WidgetId {
 fn quick_tile_id(tag: &str, index: usize) -> WidgetId {
     WidgetId::new(&format!("launcher_quick_tile_{tag}_{index}"))
 }
+fn quick_pin_btn_id(tag: &str, index: usize) -> WidgetId {
+    WidgetId::new(&format!("launcher_quick_pin_{tag}_{index}"))
+}
 fn row_action_id(index: usize, action: RowAction) -> WidgetId {
     WidgetId::new(&format!("launcher_row_{index}_{action:?}"))
 }
@@ -356,7 +527,39 @@ fn note_cancel_id() -> WidgetId {
     WidgetId::new("launcher_note_cancel")
 }
 
+/// 「常用」快捷行内拖拽排序状态：按下固定项后移动超过阈值才进入 active，松手时发出重排命令。
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuickDragState {
+    pub key: String,
+    /// 起始固定序下标。
+    pub from: usize,
+    pub start: (f32, f32),
+    pub pointer: (f32, f32),
+    pub active: bool,
+    /// 当前拖拽目标插入位置（固定序下标）。
+    pub target: usize,
+}
+
 /// 启动器本地界面状态（文本编辑器、选区、待发命令）。
+/// 搜索结果窗口内右键菜单的状态（菜单直接绘制在启动器窗口内，不弹系统原生菜单）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextMenuState {
+    pub index: usize,
+    /// 触发右键时的指针位置（窗口 DIP 坐标），作为菜单左上角锚点，绘制时夹在窗口内。
+    pub anchor: (f32, f32),
+    /// 当前悬停项在菜单项列表中的序号（鼠标或键盘 Up/Down 设置）。
+    pub hover: Option<usize>,
+}
+
+/// 菜单尺寸常量（DIP）：项高、上下内边距、分隔线高度与图标/文字布局。
+const MENU_ITEM_H: f32 = 32.0;
+const MENU_PAD_Y: f32 = 6.0;
+const MENU_SEP_H: f32 = 9.0;
+const MENU_ICON_COL: f32 = 32.0;
+const MENU_PAD_RIGHT: f32 = 18.0;
+const MENU_MIN_W: f32 = 176.0;
+const MENU_MAX_W: f32 = 280.0;
+
 pub struct LauncherState {
     pub editor: TextEditor,
     pub note_text_editor: TextEditor,
@@ -382,6 +585,14 @@ pub struct LauncherState {
     pub visible_app_count: usize,
     /// 最近一次选中的应用格子原始下标，从列表首项按上键时回到它，而不是丢回第一个应用。
     pub last_app_selected: Option<usize>,
+    /// 「常用」快捷行拖拽排序状态。
+    pub quick_drag: Option<QuickDragState>,
+    /// 本帧「常用」快捷行各固定格子的屏幕矩形（与下标一致），用于计算拖拽目标位置。
+    pub quick_pinned_rects: Vec<Rect>,
+    /// 最近一次按下落在快捷格子右上角图钉按钮上的条目 key（抬起前用于抑制格子单击打开）。
+    pub quick_pin_press: Option<String>,
+    /// 搜索结果/应用格子的右键菜单（窗口内自绘）。
+    pub context_menu: Option<ContextMenuState>,
 }
 
 impl Default for LauncherState {
@@ -412,6 +623,10 @@ impl LauncherState {
             visible_items: Vec::new(),
             visible_app_count: 0,
             last_app_selected: None,
+            quick_drag: None,
+            quick_pinned_rects: Vec::new(),
+            quick_pin_press: None,
+            context_menu: None,
         }
     }
 
@@ -653,10 +868,21 @@ pub fn app_grid_columns(body_w: f32) -> usize {
 /// 「常用 / 最近」快捷格子的固定宽度、高度、间距与图标尺寸。
 /// 格子不随窗口拉伸：图标与格子宽度恒定，窗口变宽时只在同一排多放几个格子，
 /// 变窄时少放几个（此前按宽度均分列宽，拉宽窗口会先把格子与图标撑大而不是多容纳条目）。
+/// 加入常用/最近固定行后行高与图标收紧，让首页在保留完整欢迎区提示的前提下仍无需滚动。
 pub const QUICK_TILE_W: f32 = 72.0;
-const QUICK_TILE_H: f32 = 82.0;
+const QUICK_TILE_H: f32 = 62.0;
 const QUICK_TILE_GAP: f32 = 8.0;
-const QUICK_ICON_SZ: f32 = 40.0;
+const QUICK_ICON_SZ: f32 = 30.0;
+const QUICK_HEADER_H: f32 = 16.0;
+const QUICK_ROW_TAIL: f32 = 4.0;
+const QUICK_DRAG_THRESHOLD: f32 = 6.0;
+/// 快捷格子右上角悬浮图钉按钮的边长（命中区）。
+const QUICK_PIN_BTN: f32 = 18.0;
+
+/// 快捷格子右上角图钉按钮的矩形：悬浮在格子右上角内侧。
+pub fn quick_pin_rect(tile: Rect) -> Rect {
+    Rect::new(tile.right() - QUICK_PIN_BTN - 2.0, tile.y + 2.0, QUICK_PIN_BTN, QUICK_PIN_BTN)
+}
 
 /// 按固定格子宽度加间距的步进计算快捷行可容纳的列数，至少 1 列。
 pub fn quick_grid_columns(body_w: f32) -> usize {
@@ -773,10 +999,36 @@ fn row_actions_for(kind: RowKind, pinned: bool) -> Vec<(RowAction, IconSlot, boo
     .collect()
 }
 
+/// 结果列表列几何：按行右边界与名称起点返回 `(time_right, size_right, name_max)`。
+/// 行尾动作区固定预留最多 4 个按钮（4 × 26px）+ 12px 间隔，大小与修改时间列各 104px，
+/// 名称/路径列宽止于大小列左侧 8px；列标题与所有结果行共用，保证不同类型行与标题对齐。
+fn result_column_edges(row_right: f32, text_x: f32) -> (f32, f32, f32) {
+    let time_right = row_right - 8.0 - 104.0 - 12.0;
+    let size_right = time_right - 104.0;
+    let name_max = (size_right - 104.0 - text_x - 8.0).max(40.0);
+    (time_right, size_right, name_max)
+}
+
+/// 拖拽时按固定格子中心计算目标插入位置：落在某格右半区 → 该格之后，左半区 → 之前；结果夹在 `0..=len-1`。
+pub fn quick_drag_target_index(rects: &[Rect], pointer_x: f32) -> usize {
+    if rects.is_empty() {
+        return 0;
+    }
+    let mut target = 0usize;
+    for r in rects {
+        if pointer_x > r.x + r.w * 0.5 {
+            target += 1;
+        }
+    }
+    target.min(rects.len() - 1)
+}
+
 /// 绘制「常用 / 最近」快捷行并返回占用高度：标题行 + 单排格子。
 /// 格子使用固定尺寸（`QUICK_TILE_W` × `QUICK_TILE_H`、固定图标 `QUICK_ICON_SZ`），
 /// 图标在上、名称在下；每排列数由可用宽度按固定步进算出，窗口越宽显示越多条目。
-/// 单击即执行（`ActivateQuick`），不参与搜索结果选区。
+/// 单击即执行（`ActivateQuick`），不参与搜索结果选区；每个格子右上角悬浮图钉按钮切换固定状态
+/// （`ToggleQuickPin`；已固定的格子为强调色实底，未固定为弱化图标，悬停时高亮），不再用右键固定；
+/// 「常用」行的固定项可拖拽调整顺序（松手发 `ReorderQuick`）。
 #[allow(clippy::too_many_arguments)]
 fn draw_quick_tile_row(
     ui: &mut Ui<'_, '_>,
@@ -789,7 +1041,7 @@ fn draw_quick_tile_row(
     title: &str,
     tiles: &[LauncherQuickTile],
 ) -> f32 {
-    let header_h = 20.0;
+    let header_h = QUICK_HEADER_H;
     let gap = QUICK_TILE_GAP;
     let tile_w = QUICK_TILE_W;
     let icon_sz = QUICK_ICON_SZ;
@@ -799,7 +1051,7 @@ fn draw_quick_tile_row(
         title,
         x + 2.0,
         y,
-        w,
+        w.max(40.0),
         header_h,
         12.0,
         SEMI,
@@ -807,21 +1059,154 @@ fn draw_quick_tile_row(
         TextAlign::Leading,
     );
     let tiles_y = y + header_h;
+    let shown = tiles.len().min(cols);
+    let rects: Vec<Rect> = (0..shown)
+        .map(|k| Rect::new(x + k as f32 * (tile_w + gap), tiles_y, tile_w, tile_h))
+        .collect();
+    // 图钉按钮按下标记：按下发生在图钉按钮上的那一次抬起不应被当作单击打开格子。
+    let pin_down = ui.input.events.iter().find_map(|ev| match ev {
+        InputEvent::PointerDown { button: PointerButton::Left, x: px, y: py, .. } => Some((*px, *py)),
+        _ => None,
+    });
+    if let Some((px, py)) = pin_down {
+        if let Some(k) = rects
+            .iter()
+            .position(|r| quick_pin_rect(*r).contains(px, py))
+        {
+            state.quick_pin_press = Some(tiles[k].key.clone());
+        }
+    }
+    if ui.input.left_released() {
+        state.quick_pin_press = None;
+    }
+    let mut suppress_click_key: Option<String> = state.quick_pin_press.clone();
+    // 「常用」行固定项拖拽排序状态机（仅 pinned 前缀项可拖拽）。
+    state.quick_pinned_rects.clear();
+    if tag == "frequent" {
+        let pinned_rects = rects
+            .iter()
+            .zip(tiles.iter())
+            .filter(|(_, t)| t.pinned)
+            .map(|(r, _)| *r)
+            .collect::<Vec<_>>();
+        state.quick_pinned_rects = pinned_rects.clone();
+        if state.quick_drag.is_none() {
+            if let Some((px, py)) = pin_down {
+                if let Some(k) = rects.iter().position(|r| r.contains(px, py)) {
+                    if tiles[k].pinned && !quick_pin_rect(rects[k]).contains(px, py) {
+                        state.quick_drag = Some(QuickDragState {
+                            key: tiles[k].key.clone(),
+                            from: k,
+                            start: (px, py),
+                            pointer: (px, py),
+                            active: false,
+                            target: k,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(drag) = state.quick_drag.as_mut() {
+            if let Some((px, py)) = ui.input.pointer {
+                drag.pointer = (px, py);
+            }
+            if !drag.active {
+                let dx = drag.pointer.0 - drag.start.0;
+                let dy = drag.pointer.1 - drag.start.1;
+                if dx * dx + dy * dy > QUICK_DRAG_THRESHOLD * QUICK_DRAG_THRESHOLD {
+                    drag.active = true;
+                    ui.state.focus = None;
+                }
+            }
+            if drag.active {
+                drag.target = quick_drag_target_index(&pinned_rects, drag.pointer.0);
+            }
+            if ui.input.left_released() {
+                let drag = state.quick_drag.take().expect("checked above");
+                suppress_click_key = Some(drag.key.clone());
+                if drag.active {
+                    if drag.target != drag.from {
+                        state.push(LauncherCommand::ReorderQuick {
+                            key: drag.key,
+                            to: drag.target,
+                        });
+                    }
+                } else {
+                    state.push(LauncherCommand::ActivateQuick { key: drag.key });
+                }
+            }
+        }
+    }
+    let dragging_key = state
+        .quick_drag
+        .as_ref()
+        .filter(|d| d.active)
+        .map(|d| d.key.clone());
+    let drag_target = state
+        .quick_drag
+        .as_ref()
+        .filter(|d| d.active && d.target != d.from)
+        .map(|d| d.target);
     for (k, tile) in tiles.iter().take(cols).enumerate() {
-        let rect = Rect::new(x + k as f32 * (tile_w + gap), tiles_y, tile_w, tile_h);
+        let rect = rects[k];
         let it = ui.interact(quick_tile_id(tag, k), rect, true);
         if it.pressed_this_frame {
             ui.state.focus = None;
         }
-        if it.hovered {
+        let is_dragged = dragging_key.as_deref() == Some(tile.key.as_str());
+        if it.hovered || is_dragged {
             ui.state.cursor = CursorKind::Hand;
             let fill = Color::lerp(p.glass.control_hover.top, p.accent, 0.12);
             let stroke = Color::lerp(p.glass.control_active.rim_b, p.accent, 0.45);
             ui.fill_rounded(rect, 12.0, fill);
             ui.stroke_rounded(rect, 12.0, stroke, 1.0);
         }
+        if is_dragged {
+            ui.stroke_rounded(rect, 12.0, p.accent, 1.5);
+        }
+        if tag == "frequent" {
+            if let Some(target) = drag_target {
+                if let Some(r) = rects.get(target) {
+                    if k == target {
+                        ui.stroke_rounded(*r, 12.0, p.accent, 1.5);
+                    }
+                }
+            }
+        }
+        // 右上角悬浮图钉按钮：始终显示（已固定为强调色实底，未固定为弱化图标，悬停时高亮）。
+        let pin_rect = quick_pin_rect(rect);
+        let pin_it = ui.interact(quick_pin_btn_id(tag, k), pin_rect, true);
+        if tile.pinned || pin_it.hovered {
+            let fill = if tile.pinned {
+                Color::from_rgba_unmultiplied(p.accent.r, p.accent.g, p.accent.b, 48)
+            } else {
+                p.glass.control_hover.top
+            };
+            ui.fill_rounded(pin_rect, 6.0, fill);
+            if pin_it.hovered {
+                ui.stroke_rounded(pin_rect, 6.0, Color::lerp(p.glass.control_active.rim_b, p.accent, 0.5), 1.0);
+            }
+        } else if it.hovered {
+            ui.fill_rounded(pin_rect, 6.0, p.glass.control_hover.top);
+        }
+        {
+            let d = crate::icon::icon_def(IconSlot::RowActionPin);
+            let color = if tile.pinned {
+                p.accent
+            } else if pin_it.hovered || it.hovered {
+                p.text_secondary
+            } else {
+                p.text_muted
+            };
+            ui.icon(d.icon, pin_rect.x + pin_rect.w * 0.5, pin_rect.y + pin_rect.h * 0.5, 11.5, color);
+        }
+        if pin_it.clicked {
+            ui.state.focus = None;
+            state.push(LauncherCommand::ToggleQuickPin { key: tile.key.clone() });
+            continue;
+        }
         let cx = rect.x + tile_w * 0.5;
-        let icon_cy = rect.y + 10.0 + icon_sz * 0.5;
+        let icon_cy = rect.y + 6.0 + icon_sz * 0.5;
         let drew = tile
             .row
             .shell_icon
@@ -830,27 +1215,92 @@ fn draw_quick_tile_row(
             .unwrap_or(false);
         if !drew {
             let d = crate::icon::icon_def(tile.row.glyph.icon_slot());
-            ui.icon(d.icon, cx, icon_cy, icon_sz * 0.78, d.color(p));
+            ui.icon(d.icon, cx, icon_cy, icon_sz * 0.8, d.color(p));
         }
-        let shown = elide_raw(ui, &tile.row.name, 12.0, SEMI, (tile_w - 8.0).max(20.0));
+        let shown = elide_raw(ui, &tile.row.name, 11.0, SEMI, (tile_w - 8.0).max(20.0));
         ui.text_row_raw(
             &shown,
             rect.x + 2.0,
-            rect.y + 10.0 + icon_sz + 4.0,
+            rect.y + 6.0 + icon_sz + 3.0,
             tile_w - 4.0,
-            18.0,
-            12.0,
+            15.0,
+            11.0,
             SEMI,
             p.text,
             TextAlign::Center,
         );
+        if suppress_click_key.as_deref() == Some(tile.key.as_str()) {
+            continue;
+        }
         if it.clicked || it.double_clicked {
             state.push(LauncherCommand::ActivateQuick {
                 key: tile.key.clone(),
             });
         }
     }
-    header_h + tile_h + 8.0
+    if tiles.is_empty() {
+        header_h + QUICK_ROW_TAIL
+    } else {
+        header_h + tile_h + QUICK_ROW_TAIL
+    }
+}
+
+/// 首页欢迎区（空查询）紧凑程度：始终保留 Logo、标题、副标题、语法提示胶囊、分隔线与快捷动作按钮，
+/// 只按可用高度在「宽松」与「紧凑」两档字号/间距之间切换，并配合垂直居中，绝不隐藏内容或滚动。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmptyStatePlan {
+    /// 紧凑档：图标+标题+副标题排成一行横向组合，胶囊与按钮更小，适配最小窗口高度。
+    pub compact: bool,
+    pub logo_size: f32,
+    pub tagline_size: f32,
+    pub tagline_h: f32,
+    pub subtitle_size: f32,
+    pub subtitle_h: f32,
+    pub pill_h: f32,
+    pub pill_pad_x: f32,
+    pub pill_gap_x: f32,
+    pub pill_gap_y: f32,
+    pub action_h: f32,
+    pub action_pad_x: f32,
+    pub action_gap_x: f32,
+}
+
+/// 按空状态可用高度（DIP）选择欢迎区排版档位；两档都展示全部内容（Logo/标题/副标题/语法提示/
+/// 分隔线/快捷动作），不再按高度删减提示内容。
+pub fn empty_state_plan(avail_h: f32) -> EmptyStatePlan {
+    if avail_h >= 250.0 {
+        EmptyStatePlan {
+            compact: false,
+            logo_size: 46.0,
+            tagline_size: 19.0,
+            tagline_h: 26.0,
+            subtitle_size: 12.5,
+            subtitle_h: 20.0,
+            pill_h: 28.0,
+            pill_pad_x: 13.0,
+            pill_gap_x: 6.0,
+            pill_gap_y: 6.0,
+            action_h: 32.0,
+            action_pad_x: 14.0,
+            action_gap_x: 8.0,
+        }
+    } else {
+        EmptyStatePlan {
+            compact: true,
+            logo_size: 36.0,
+            tagline_size: 16.0,
+            tagline_h: 21.0,
+            subtitle_size: 11.5,
+            subtitle_h: 17.0,
+            pill_h: 25.0,
+            pill_pad_x: 10.0,
+            pill_gap_x: 5.0,
+            pill_gap_y: 5.0,
+            action_h: 28.0,
+            action_pad_x: 10.0,
+            action_gap_x: 6.0,
+        }
+    }
 }
 
 /// 绘制并处理启动器窗口的一帧。
@@ -868,6 +1318,9 @@ pub fn draw_launcher_window(
     let width = canvas.width;
     let height = canvas.height;
     let dpi = canvas.dpi;
+    // 右键菜单由窗口自绘：帧初取出旧菜单，列表/应用格子在右键时写入新菜单。
+    let prior_context_menu = state.context_menu.take();
+    let context_menu_open = prior_context_menu.is_some();
     unsafe {
         if draw_wallpaper {
             draw_wallpaper_bitmap(canvas);
@@ -889,15 +1342,25 @@ pub fn draw_launcher_window(
             .events
             .iter()
             .any(|ev| matches!(ev, InputEvent::ImeCompose { .. }));
-    let filtered_space_input = suppress_space.then(|| {
+    // 右键菜单打开时屏蔽底层左键与滚轮事件，避免点击菜单项/空白处误触发行、格子与控件。
+    let filtered_input = (suppress_space || context_menu_open).then(|| {
         let mut fi = input.clone();
         fi.events.retain(|ev| {
-            !matches!(ev, InputEvent::KeyDown { vk, .. } if *vk == VK_SPACE.0 as u32)
-                && !matches!(ev, InputEvent::Char { ch } if *ch == b' ' as u16)
+            let drop_space = suppress_space
+                && (matches!(ev, InputEvent::KeyDown { vk, .. } if *vk == VK_SPACE.0 as u32)
+                    || matches!(ev, InputEvent::Char { ch } if *ch == b' ' as u16));
+            let drop_pointer = context_menu_open
+                && matches!(
+                    ev,
+                    InputEvent::PointerDown { button: PointerButton::Left, .. }
+                        | InputEvent::PointerUp { button: PointerButton::Left, .. }
+                        | InputEvent::Wheel { .. }
+                );
+            !drop_space && !drop_pointer
         });
         fi
     });
-    let ui_input = filtered_space_input.as_ref().unwrap_or(input);
+    let ui_input = filtered_input.as_ref().unwrap_or(input);
     let mut ui = Ui::new(canvas, palette, icons, ui_input, ui_state);
     let p = palette;
 
@@ -1272,7 +1735,9 @@ pub fn draw_launcher_window(
             );
         }
     } else if model.query.trim().is_empty() && !model.notes_listing {
-        // 空查询主界面：顶部可独立开关的「常用」「最近」两行快捷格子，下方保留空状态与快捷操作。
+        // 空查询主界面：顶部「常用」「最近」两行快捷格子（某行为空时隐藏该行），下方欢迎区完整保留
+        // Logo/标题/副标题/语法提示胶囊/分隔线/快捷动作，按剩余高度在宽松/紧凑两档排版间切换并垂直居中；
+        // 直接绘制而不使用滚动区域——首页任何窗口尺寸下都不出现滚动条，也不删减提示内容。
         let mut quick_bottom = body.y;
         if !model.frequent_items.is_empty() {
             quick_bottom += draw_quick_tile_row(
@@ -1300,67 +1765,143 @@ pub fn draw_launcher_window(
                 &model.recent_items,
             );
         }
-        // 空状态
-        let content_h = 330.0;
-        let empty_clip = Rect::new(
-            body.x,
-            quick_bottom,
-            body.w,
-            (body.bottom() - quick_bottom).max(40.0),
-        );
-        let area_y = quick_bottom;
-        ui.scroll_area(empty_scroll_id(), empty_clip, content_h, |ui, _content| {
-            let center_x = body.x + body.w * 0.5;
-            let mut y = area_y + 14.0;
-            let tile = Rect::new(center_x - 26.0, y, 52.0, 52.0);
-            ui.brand_logo(tile);
-            y += 60.0;
+        let avail_h = (body.bottom() - quick_bottom).max(0.0);
+        let plan = empty_state_plan(avail_h);
+        let center_x = body.x + body.w * 0.5;
+        let tagline = "秒搜 · 预览 · 截图 · 录屏";
+        let subtitle = "输入关键词即时检索文件、应用与笔记，支持前缀过滤、快捷笔记与算术计算";
+        let header_h = if plan.compact {
+            (plan.tagline_h + plan.subtitle_h).max(plan.logo_size)
+        } else {
+            plan.logo_size + 6.0 + plan.tagline_h + 2.0 + plan.subtitle_h
+        };
+        let syntaxes = [
+            ("ext:pdf", "按扩展名"),
+            ("content:关键词", "全文检索"),
+            ("app:微信", "查找应用"),
+            ("cmd:截图", "执行命令"),
+            ("bm:文档", "打开书签"),
+            ("note:内容", "保存 / 搜索笔记"),
+            ("1+2*3", "快捷计算"),
+        ];
+        let pill_sizes: Vec<(f32, f32)> = syntaxes
+            .iter()
+            .map(|(s, d)| {
+                let label = format!("{s}  ·  {d}");
+                (
+                    ui.measure(&label, 12.5, NORMAL) + plan.pill_pad_x * 2.0,
+                    plan.pill_h,
+                )
+            })
+            .collect();
+        let (pill_rects, pills_total_h) =
+            flow_layout(&pill_sizes, body.w, plan.pill_gap_x, plan.pill_gap_y);
+        let actions = [
+            (QuickAction::Screenshot, "截图", Some(IconSlot::ButtonScreenshotBrand), true),
+            (QuickAction::Pin, "贴图", Some(IconSlot::ButtonPinText), false),
+            (QuickAction::Record, "录屏", Some(IconSlot::ButtonRecordText), false),
+            (QuickAction::Awake, "保持唤醒", Some(IconSlot::ButtonAwakeText), false),
+            (QuickAction::Settings, "设置", Some(IconSlot::ButtonSettingsText), false),
+        ];
+        let action_sizes: Vec<(f32, f32)> = actions
+            .iter()
+            .map(|(_, label, icon, _)| {
+                let tw = ui.measure(label, 12.5, SEMI);
+                let iw = icon
+                    .map(|s| crate::icon::icon_def(s).draw_size() + 6.0)
+                    .unwrap_or(0.0);
+                (tw + plan.action_pad_x * 2.0 + iw, plan.action_h)
+            })
+            .collect();
+        let (action_rects, actions_total_h) =
+            flow_layout(&action_sizes, body.w, plan.action_gap_x, 6.0);
+        // 各段间距（紧凑档收紧，不删减任何内容）。
+        let (top_gap, header_gap, pills_gap, sep_gap, bottom_gap) = if plan.compact {
+            (4.0, 8.0, 8.0, 6.0, 4.0)
+        } else {
+            (8.0, 8.0, 10.0, 8.0, 4.0)
+        };
+        let sep_h = 1.0;
+        let total_h = top_gap
+            + header_h
+            + header_gap
+            + pills_total_h
+            + pills_gap
+            + sep_h
+            + sep_gap
+            + actions_total_h
+            + bottom_gap;
+        let mut y = quick_bottom + ((avail_h - total_h) * 0.5).max(top_gap * 0.5);
+        // 1) 头部：宽松档 Logo/标题/副标题居中纵向堆叠；紧凑档排成一行（Logo 在左，标题与副标题在右）。
+        if plan.compact {
+            let text_w = ui
+                .measure(tagline, plan.tagline_size, SEMI)
+                .max(ui.measure(subtitle, plan.subtitle_size, NORMAL));
+            let text_block_h = plan.tagline_h + plan.subtitle_h;
+            let group_w = plan.logo_size + 10.0 + text_w;
+            let gx = center_x - group_w * 0.5;
+            let logo_y = y + (header_h - plan.logo_size) * 0.5;
+            ui.brand_logo(Rect::new(gx, logo_y, plan.logo_size, plan.logo_size));
+            let tx = gx + plan.logo_size + 10.0;
+            let ty = y + (header_h - text_block_h) * 0.5;
             ui.text_row(
-                "秒搜 · 预览 · 截图 · 录屏",
+                tagline,
+                tx,
+                ty,
+                text_w + 4.0,
+                plan.tagline_h,
+                plan.tagline_size,
+                SEMI,
+                p.text,
+                TextAlign::Leading,
+            );
+            ui.text_row(
+                subtitle,
+                tx,
+                ty + plan.tagline_h,
+                text_w + 4.0,
+                plan.subtitle_h,
+                plan.subtitle_size,
+                NORMAL,
+                p.text_secondary,
+                TextAlign::Leading,
+            );
+        } else {
+            let tx = center_x - plan.logo_size * 0.5;
+            ui.brand_logo(Rect::new(tx, y, plan.logo_size, plan.logo_size));
+            let mut ty = y + plan.logo_size + 6.0;
+            ui.text_row(
+                tagline,
                 body.x,
-                y,
+                ty,
                 body.w,
-                28.0,
-                20.0,
+                plan.tagline_h,
+                plan.tagline_size,
                 SEMI,
                 p.text,
                 TextAlign::Center,
             );
-            y += 32.0;
+            ty += plan.tagline_h + 2.0;
             ui.text_row(
-                "输入关键词即时检索文件、应用与笔记，支持前缀过滤、快捷笔记与算术计算",
+                subtitle,
                 body.x,
-                y,
+                ty,
                 body.w,
-                22.0,
-                12.5,
+                plan.subtitle_h,
+                plan.subtitle_size,
                 NORMAL,
                 p.text_secondary,
                 TextAlign::Center,
             );
-            y += 34.0;
-            let syntaxes = [
-                ("ext:pdf", "按扩展名"),
-                ("content:关键词", "全文检索"),
-                ("app:微信", "查找应用"),
-                ("cmd:截图", "执行命令"),
-                ("bm:文档", "打开书签"),
-                ("note:内容", "保存 / 搜索笔记"),
-                ("1+2*3", "快捷计算"),
-            ];
-            let sizes: Vec<(f32, f32)> = syntaxes
-                .iter()
-                .map(|(s, d)| {
-                    let label = format!("{s}  ·  {d}");
-                    (ui.measure(&label, 12.5, NORMAL) + 26.0, 28.0)
-                })
-                .collect();
-            let (rects, total_h) = flow_layout(&sizes, body.w, 6.0, 6.0);
-            for (i, (syntax, _)) in syntaxes.iter().enumerate() {
-                let rel = rects[i];
-                let r = Rect::new(body.x + rel.x, y + rel.y, rel.w, rel.h);
-                let label = format!("{syntax}  ·  {}", syntaxes[i].1);
-                if ui.pill(
+        }
+        y += header_h + header_gap;
+        // 2) 语法提示胶囊（完整保留 7 项，点击填入查询）。
+        for (i, (syntax, _)) in syntaxes.iter().enumerate() {
+            let rel = pill_rects[i];
+            let r = Rect::new(body.x + rel.x, y + rel.y, rel.w, rel.h);
+            let label = format!("{syntax}  ·  {}", syntaxes[i].1);
+            if ui
+                .pill(
                     WidgetId::new(&format!("launcher_syntax_{i}")),
                     r,
                     &label,
@@ -1368,52 +1909,35 @@ pub fn draw_launcher_window(
                     false,
                 )
                 .clicked
-                {
-                    state.editor.set_text(syntax);
-                    state.pending_query = Some((*syntax).to_string());
-                    state.pending_selection = Some(0);
-                    state.selected = 0;
-                    state.list_mode = false;
-                    state.push(LauncherCommand::FillQuery((*syntax).to_string()));
-                    ui.state.focus = Some(search_id());
-                }
+            {
+                state.editor.set_text(syntax);
+                state.pending_query = Some((*syntax).to_string());
+                state.pending_selection = Some(0);
+                state.selected = 0;
+                state.list_mode = false;
+                state.push(LauncherCommand::FillQuery((*syntax).to_string()));
+                ui.state.focus = Some(search_id());
             }
-            y += total_h + 12.0;
-            let sep_w = 520.0f32.min(body.w - 16.0);
-            let sep_x = center_x - sep_w * 0.5;
-            ui.separator(sep_x, sep_x + sep_w, y, p.text_muted);
-            y += 12.0;
-            let actions = [
-                (QuickAction::Screenshot, "截图", Some(IconSlot::ButtonScreenshotBrand), true),
-                (QuickAction::Pin, "贴图", Some(IconSlot::ButtonPinText), false),
-                (QuickAction::Record, "录屏", Some(IconSlot::ButtonRecordText), false),
-                (QuickAction::Awake, "保持唤醒", Some(IconSlot::ButtonAwakeText), false),
-                (QuickAction::Settings, "设置", Some(IconSlot::ButtonSettingsText), false),
-            ];
-            let sizes: Vec<(f32, f32)> = actions
-                .iter()
-                .map(|(_, label, icon, _)| {
-                    let tw = ui.measure(label, 12.5, SEMI);
-                    let iw = icon
-                        .map(|s| crate::icon::icon_def(s).draw_size() + 6.0)
-                        .unwrap_or(0.0);
-                    (tw + 28.0 + iw, 32.0)
-                })
-                .collect();
-            let (rects, _) = flow_layout(&sizes, body.w, 8.0, 6.0);
-            for (i, (action, label, icon, primary)) in actions.iter().enumerate() {
-                let rel = rects[i];
-                let r = Rect::new(body.x + rel.x, y + rel.y, rel.w, rel.h);
-                let style = if *primary {
-                    ButtonStyle::Primary
-                } else {
-                    ButtonStyle::Secondary
-                };
-                if ui.button(quick_action_id(*action), r, label, style, *icon, true).clicked {
-                    state.push(LauncherCommand::QuickAction(*action));
-                }
+        }
+        y += pills_total_h + pills_gap;
+        // 3) 分隔线
+        let sep_w = 520.0f32.min(body.w - 16.0);
+        let sep_x = center_x - sep_w * 0.5;
+        ui.separator(sep_x, sep_x + sep_w, y, p.text_muted);
+        y += sep_h + sep_gap;
+        // 4) 快捷动作按钮（完整保留 5 项）
+        for (i, (action, label, icon, primary)) in actions.iter().enumerate() {
+            let rel = action_rects[i];
+            let r = Rect::new(body.x + rel.x, y + rel.y, rel.w, rel.h);
+            let style = if *primary {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Secondary
+            };
+            if ui.button(quick_action_id(*action), r, label, style, *icon, true).clicked {
+                state.push(LauncherCommand::QuickAction(*action));
             }
-        });
+        }
     } else if model.items.is_empty() {
         // 无结果状态
         let center_y = body.y + 60.0;
@@ -1488,6 +2012,25 @@ pub fn draw_launcher_window(
                 let rect = Rect::new(body.x + k as f32 * (tile_w + gap), body.y, tile_w, tile_h);
                 app_rects.push(rect);
                 let it = ui.interact(app_tile_id(item_idx), rect, true);
+                // 右键应用格子：在窗口内打开该应用的右键菜单（不触发打开）。
+                let right_click_on_tile = ui.input.events.iter().find_map(|ev| match ev {
+                    InputEvent::PointerDown { button: PointerButton::Right, x, y, .. }
+                        if rect.contains(*x, *y) =>
+                    {
+                        Some((*x, *y))
+                    }
+                    _ => None,
+                });
+                if let Some((rx, ry)) = right_click_on_tile {
+                    state.pending_selection = Some(item_idx);
+                    state.selected = item_idx;
+                    state.list_mode = true;
+                    state.context_menu = Some(ContextMenuState {
+                        index: item_idx,
+                        anchor: (rx, ry),
+                        hover: None,
+                    });
+                }
                 if it.pressed_this_frame {
                     ui.state.focus = None;
                 }
@@ -1551,13 +2094,27 @@ pub fn draw_launcher_window(
             // 列标题
             let header_h = 24.0;
             let row_w = (body.w - 6.0).max(80.0);
-            let size_right = body.x + row_w - 8.0 - 104.0 - 104.0 - 26.0 - 8.0;
-            let time_right = size_right + 104.0;
+            // 类型徽章固定列宽：按本页出现的最宽标签计算，保证各行名称左对齐。
+            let badge_col_w = list_indices
+                .iter()
+                .map(|&i| {
+                    let label = row_type_badge(&model.items[i]).localized_label();
+                    ui.measure_raw(label, 10.0, SEMI)
+                })
+                .fold(0.0_f32, f32::max)
+                .max(30.0)
+                + 16.0;
+            let badge_x = body.x + 1.0 + 10.0 + 26.0 + 8.0;
+            let name_x = badge_x + badge_col_w + 8.0;
+            // 与结果行使用同一列右边界：行尾动作区固定预留最多 4 个按钮（4 × 26px）+ 12px 间隔，
+            // 大小 / 修改时间各占 104px，名称与路径列止于大小列左侧 8px，避免长路径压到大小列。
+            let (time_right, size_right, header_name_max) =
+                result_column_edges(body.x + 1.0 + row_w, name_x);
             ui.text_row(
                 "名称 / 位置",
-                body.x + 10.0 + 26.0 + 10.0,
+                name_x,
                 list_top,
-                (size_right - body.x - 60.0).max(40.0),
+                header_name_max,
                 header_h,
                 11.0,
                 NORMAL,
@@ -1606,6 +2163,25 @@ pub fn draw_launcher_window(
                         let rect = Rect::new(content.x + 1.0, y, row_w, ROW_H);
                         row_rects.push(rect);
                         let it = ui.interact(row_id(item_idx), rect, true);
+                        // 右键结果行：选中并在窗口内打开右键菜单（坐标按滚动内容换算）。
+                        let right_clicked = ui.input.events.iter().find_map(|ev| match ev {
+                            InputEvent::PointerDown { button: PointerButton::Right, x, y, .. } => {
+                                let (cx, cy_pt) = ui.content_point(*x, *y);
+                                (viewport.contains(cx, cy_pt) && rect.contains(cx, cy_pt))
+                                    .then_some((*x, *y))
+                            }
+                            _ => None,
+                        });
+                        if let Some((rx, ry)) = right_clicked {
+                            state_ref.pending_selection = Some(item_idx);
+                            state_ref.selected = item_idx;
+                            state_ref.list_mode = true;
+                            state_ref.context_menu = Some(ContextMenuState {
+                                index: item_idx,
+                                anchor: (rx, ry),
+                                hover: None,
+                            });
+                        }
                         if it.pressed_this_frame {
                             ui.state.focus = None;
                         }
@@ -1650,13 +2226,29 @@ pub fn draw_launcher_window(
                         }
 
                         let actions = row_actions_for(item.kind, item.pinned);
-                        let actions_w = actions.len() as f32 * 26.0;
                         let actions_right = rect.right() - 8.0;
-                        let actions_left = actions_right - actions_w;
-                        let time_right = actions_left - 12.0;
-                        let size_right = time_right - 104.0;
-                        let text_x = icon_tile.right() + 10.0;
-                        let name_max = (size_right - text_x - 8.0).max(40.0);
+                        let actions_left = actions_right - actions.len() as f32 * 26.0;
+                        // 列边界不随条目类型（动作按钮数量）变化，与列标题固定对齐。
+                        let (time_right, size_right, _) =
+                            result_column_edges(rect.right(), icon_tile.right() + 10.0);
+                        // 类型徽章：图标右侧固定列，彩色浅底 + 同色文字，颜色之外还有文字标签。
+                        let badge = row_type_badge(item);
+                        let badge_color = badge.accent_color(p);
+                        let badge_label = badge.localized_label();
+                        let badge_w = (ui.measure_raw(badge_label, 10.0, SEMI) + 14.0).min(badge_col_w);
+                        let badge_rect = Rect::new(icon_tile.right() + 8.0, cy - 9.0, badge_w, 18.0);
+                        let badge_fill = Color::from_rgba_unmultiplied(badge_color.r, badge_color.g, badge_color.b, 34);
+                        let badge_stroke = Color::from_rgba_unmultiplied(badge_color.r, badge_color.g, badge_color.b, 78);
+                        ui.fill_rounded(badge_rect, 9.0, badge_fill);
+                        ui.stroke_rounded(badge_rect, 9.0, badge_stroke, 1.0);
+                        let badge_fg = if selected {
+                            Color::lerp(badge_color, p.selection_text, 0.35)
+                        } else {
+                            Color::lerp(badge_color, p.text, 0.18)
+                        };
+                        ui.text_row_raw(badge_label, badge_rect.x, badge_rect.y, badge_rect.w, 18.0, 10.0, SEMI, badge_fg, TextAlign::Center);
+                        let text_x = name_x;
+                        let (_, _, name_max) = result_column_edges(rect.right(), text_x);
                         let name = elide_raw(ui, &item.name, 13.0, SEMI, name_max);
                         let detail = elide_middle_raw(ui, &item.detail, 11.0, NORMAL, name_max);
                         let name_fg = if selected { p.selection_text } else { p.text };
@@ -1776,6 +2368,20 @@ pub fn draw_launcher_window(
         ui.text_row(&shown, rect.x + 42.0, cy - 9.0, rect.w - 52.0, 18.0, 12.5, NORMAL, p.text, TextAlign::Leading);
     }
 
+    // 6.5) 窗口内右键菜单：最后绘制保证在最上层，始终位于置顶启动器窗口内不被遮挡。
+    let menu_fresh = state.context_menu.is_some();
+    draw_context_menu(
+        &mut ui,
+        state,
+        &model.items,
+        p,
+        input,
+        width,
+        height,
+        prior_context_menu,
+        menu_fresh,
+    );
+
     ui.end_frame();
     let editor_focused = ui.state.is_focused(search_id());
 
@@ -1814,6 +2420,70 @@ pub fn draw_launcher_window(
         return;
     }
 
+    // 窗口内右键菜单打开时优先处理菜单键盘操作：Esc 只关闭菜单（不隐藏启动器），
+    // 上下键在菜单项间移动悬停，Enter 执行；其它按键关闭菜单后交回常规快捷键/输入处理。
+    if let Some(menu) = state.context_menu.clone() {
+        if let Some(row) = model
+            .items
+            .get(menu.index)
+            .filter(|row| !row.menu_actions.is_empty())
+        {
+            let actions = &row.menu_actions;
+            let mut consumed = false;
+            for ev in &input.events {
+                let InputEvent::KeyDown { vk, modifiers } = ev else {
+                    continue;
+                };
+                let plain = !modifiers.ctrl && !modifiers.shift && !modifiers.alt;
+                if *vk == VK_ESCAPE.0 as u32 && plain {
+                    state.context_menu = None;
+                    return;
+                }
+                if *vk == 0x5D
+                    || (*vk == 0x79 && modifiers.shift && !modifiers.ctrl && !modifiers.alt)
+                {
+                    state.context_menu = None;
+                    return;
+                }
+                if plain && *vk == VK_DOWN.0 as u32 {
+                    let next = menu
+                        .hover
+                        .map(|h| (h + 1).min(actions.len() - 1))
+                        .unwrap_or(0);
+                    if let Some(m) = state.context_menu.as_mut() {
+                        m.hover = Some(next);
+                    }
+                    consumed = true;
+                    break;
+                }
+                if plain && *vk == VK_UP.0 as u32 {
+                    let prev = menu.hover.map(|h| h.saturating_sub(1)).unwrap_or(0);
+                    if let Some(m) = state.context_menu.as_mut() {
+                        m.hover = Some(prev);
+                    }
+                    consumed = true;
+                    break;
+                }
+                if *vk == VK_RETURN.0 as u32 && plain && !ime_composing {
+                    let idx = menu.hover.unwrap_or(0).min(actions.len() - 1);
+                    let action = actions[idx];
+                    state.context_menu = None;
+                    state.push(LauncherCommand::RowAction {
+                        index: menu.index,
+                        action,
+                    });
+                    return;
+                }
+                state.context_menu = None;
+            }
+            if consumed {
+                return;
+            }
+        } else {
+            state.context_menu = None;
+        }
+    }
+
     let mut esc = false;
     let mut down = false;
     let mut up = false;
@@ -1826,11 +2496,19 @@ pub fn draw_launcher_window(
     let mut copy_path = false;
     let mut tab = false;
     let mut space = false;
+    let mut menu_key = false;
     for ev in &input.events {
         let InputEvent::KeyDown { vk, modifiers } = ev else {
             continue;
         };
         let plain = !modifiers.ctrl && !modifiers.shift && !modifiers.alt;
+        // 菜单键（VK_APPS = 0x5D）或 Shift+F10（VK_F10 = 0x79）唤出当前选中项的右键菜单。
+        let is_menu_key = *vk == 0x5D
+            || (*vk == 0x79 && modifiers.shift && !modifiers.ctrl && !modifiers.alt);
+        if is_menu_key && !ime_composing {
+            menu_key = true;
+            continue;
+        }
         if *vk == VK_ESCAPE.0 as u32 && plain && !ime_composing {
             esc = true;
             continue;
@@ -1881,6 +2559,22 @@ pub fn draw_launcher_window(
         if tab || space {
             state.push(LauncherCommand::TogglePreview);
         }
+        return;
+    }
+    if menu_key {
+        let idx = state.selected.min(n_items - 1);
+        if model.items[idx].menu_actions.is_empty() {
+            return;
+        }
+        // 键盘菜单键：在指针位置（无指针时用窗口中部）打开选中行的窗口内右键菜单。
+        let anchor = input
+            .pointer
+            .unwrap_or((width * 0.5, height * 0.45));
+        state.context_menu = Some(ContextMenuState {
+            index: idx,
+            anchor,
+            hover: None,
+        });
         return;
     }
     let page = 8usize;
@@ -1944,6 +2638,170 @@ pub fn draw_launcher_window(
     }
 }
 
+/// 计算窗口内右键菜单的几何：按最长项文字宽度确定菜单宽，按动作分组在组间插入分隔线，
+/// 菜单左上角取锚点并整体夹在窗口内（留 8px 边距），返回 (菜单矩形, 各项矩形, 分隔线 y 列表)。
+fn context_menu_layout(
+    actions: &[RowAction],
+    text_widths: &[f32],
+    anchor: (f32, f32),
+    win_w: f32,
+    win_h: f32,
+) -> (Rect, Vec<Rect>, Vec<f32>) {
+    let max_text = text_widths.iter().copied().fold(0.0_f32, f32::max);
+    let w = (MENU_ICON_COL + max_text + MENU_PAD_RIGHT).clamp(MENU_MIN_W, MENU_MAX_W);
+    let mut sep_before = vec![false; actions.len()];
+    let mut sep_count = 0usize;
+    for (i, action) in actions.iter().enumerate() {
+        if i > 0 && action.menu_group() != actions[i - 1].menu_group() {
+            sep_before[i] = true;
+            sep_count += 1;
+        }
+    }
+    let h = MENU_PAD_Y * 2.0
+        + actions.len() as f32 * MENU_ITEM_H
+        + sep_count as f32 * MENU_SEP_H;
+    let margin = 8.0;
+    let x = anchor.0.clamp(margin, (win_w - w - margin).max(margin));
+    let y = anchor.1.clamp(margin, (win_h - h - margin).max(margin));
+    let rect = Rect::new(x, y, w, h);
+    let mut item_rects = Vec::with_capacity(actions.len());
+    let mut sep_ys = Vec::new();
+    let mut cy = y + MENU_PAD_Y;
+    for (i, _) in actions.iter().enumerate() {
+        if sep_before[i] {
+            sep_ys.push(cy + MENU_SEP_H * 0.5);
+            cy += MENU_SEP_H;
+        }
+        item_rects.push(Rect::new(x + 4.0, cy, w - 8.0, MENU_ITEM_H));
+        cy += MENU_ITEM_H;
+    }
+    (rect, item_rects, sep_ys)
+}
+
+/// 绘制并交互窗口内右键菜单：深色圆角面板 + 左侧图标 + 分组分隔线 + 悬停高亮；
+/// 左键点菜单项发出 `RowAction` 并关闭，点菜单外或右键菜单外关闭。
+/// 菜单直接绘制在置顶启动器窗口内，因此不会出现原生菜单跨线程不触发或被窗口遮挡的问题。
+#[allow(clippy::too_many_arguments)]
+fn draw_context_menu(
+    ui: &mut Ui<'_, '_>,
+    state: &mut LauncherState,
+    items: &[LauncherRow],
+    p: &Palette,
+    input: &FrameInput,
+    win_w: f32,
+    win_h: f32,
+    prior: Option<ContextMenuState>,
+    fresh: bool,
+) {
+    let menu = state.context_menu.take().or(prior);
+    let Some(mut menu) = menu else {
+        return;
+    };
+    let Some(row) = items.get(menu.index) else {
+        return;
+    };
+    if row.menu_actions.is_empty() {
+        return;
+    }
+    let actions = row.menu_actions.clone();
+    let labels: Vec<String> = actions
+        .iter()
+        .map(|a| craftools_core::i18n::translate(a.menu_label(row)).into_owned())
+        .collect();
+    let widths: Vec<f32> = labels
+        .iter()
+        .map(|l| ui.measure_raw(l, 12.5, NORMAL))
+        .collect();
+    let (rect, item_rects, sep_ys) =
+        context_menu_layout(&actions, &widths, menu.anchor, win_w, win_h);
+
+    // 鼠标悬停优先于键盘高亮，但只在指针位于菜单项上或发生指针移动时更新，
+    // 否则静止的鼠标会在下一帧清掉 Up/Down 选中的项。
+    let pointer_over = input.pointer.and_then(|(px, py)| {
+        item_rects.iter().position(|r| r.contains(px, py))
+    });
+    if let Some(i) = pointer_over {
+        menu.hover = Some(i);
+    } else if input
+        .events
+        .iter()
+        .any(|ev| matches!(ev, InputEvent::PointerMove { .. }))
+    {
+        menu.hover = None;
+    }
+    let mut chosen: Option<RowAction> = None;
+    let mut dismiss = false;
+    for ev in &input.events {
+        match ev {
+            InputEvent::PointerDown { button: PointerButton::Left, x, y, .. } => {
+                if let Some(i) = item_rects.iter().position(|r| r.contains(*x, *y)) {
+                    chosen = Some(actions[i]);
+                } else if !rect.contains(*x, *y) {
+                    dismiss = true;
+                }
+            }
+            InputEvent::PointerDown { button: PointerButton::Right, x, y, .. }
+                if !fresh && !rect.contains(*x, *y) =>
+            {
+                // 本帧刚由右键打开的新菜单忽略这次右键；已打开的旧菜单在菜单外右键时关闭。
+                dismiss = true;
+            }
+            _ => {}
+        }
+    }
+
+    // 柔和投影 + 深色不透明感面板（沿用 Ember 调色板，接近系统深色菜单结构）。
+    let shadow = Rect::new(rect.x, rect.y + 4.0, rect.w, rect.h);
+    ui.fill_rounded(shadow, 12.0, Color::from_rgba_unmultiplied(0, 0, 0, 72));
+    let mut spec = p.glass.floating.clone();
+    spec.top = Color::lerp(spec.top, p.surface, 0.78);
+    spec.bottom = Color::lerp(spec.bottom, p.surface, 0.78);
+    ui.glass(rect, 12.0, &spec);
+    ui.stroke_rounded(rect, 12.0, p.glass_edge, 1.0);
+
+    for (i, action) in actions.iter().enumerate() {
+        let r = item_rects[i];
+        let hovered = menu.hover == Some(i);
+        if hovered {
+            ui.fill_rounded(
+                r,
+                8.0,
+                Color::lerp(p.glass.control_hover.top, p.accent, 0.12),
+            );
+        }
+        let fg = if hovered { p.text } else { p.text_secondary };
+        let d = crate::icon::icon_def(action.menu_icon_slot());
+        ui.icon(d.icon, r.x + 16.0, r.y + r.h * 0.5, 14.0, fg);
+        ui.text_row_raw(
+            &labels[i],
+            r.x + MENU_ICON_COL,
+            r.y,
+            r.w - MENU_ICON_COL - 4.0,
+            r.h,
+            12.5,
+            NORMAL,
+            fg,
+            TextAlign::Leading,
+        );
+    }
+    for sy in sep_ys {
+        ui.fill_rounded(
+            Rect::new(rect.x + 10.0, sy - 0.5, rect.w - 20.0, 1.0),
+            0.5,
+            p.glass_edge,
+        );
+    }
+
+    if let Some(action) = chosen {
+        state.push(LauncherCommand::RowAction {
+            index: menu.index,
+            action,
+        });
+    } else if !dismiss {
+        state.context_menu = Some(menu);
+    }
+}
+
 // ---------- 窗口线程 ----------
 
 struct LauncherHandler {
@@ -1956,6 +2814,8 @@ struct LauncherHandler {
     state: LauncherState,
     model: LauncherModel,
     model_gen: u64,
+    /// 本次绘制后键盘处理又改变了右键菜单状态（打开/关闭/移动悬停），需要再补一帧刷新画面。
+    repaint_after_paint: bool,
 }
 
 impl LauncherHandler {
@@ -1974,6 +2834,7 @@ impl LauncherHandler {
             state: LauncherState::new(),
             model,
             model_gen,
+            repaint_after_paint: false,
         }
     }
 
@@ -2007,6 +2868,7 @@ impl WindowHandler for LauncherHandler {
         self.sync_theme();
         self.sync_model();
         let model = self.model.clone();
+        let menu_before = self.state.context_menu.clone();
         draw_launcher_window(
             canvas,
             &self.palette,
@@ -2017,6 +2879,9 @@ impl WindowHandler for LauncherHandler {
             &model,
             false,
         );
+        // 键盘处理在绘制之后运行：菜单键打开、方向键移动悬停、Esc 关闭都发生在这一帧绘制后，
+        // 必须请求下一帧，否则画面要等到下一次输入事件才会更新。
+        self.repaint_after_paint = self.state.context_menu != menu_before;
         for cmd in self.state.take_commands() {
             self.bridge.push_command(cmd);
         }
@@ -2031,7 +2896,7 @@ impl WindowHandler for LauncherHandler {
     }
 
     fn wants_repaint(&self) -> bool {
-        self.icons.has_pending_shell_icons()
+        self.icons.has_pending_shell_icons() || self.repaint_after_paint
     }
 
     fn on_hidden(&mut self) {
@@ -2165,6 +3030,12 @@ mod tests {
                     previewable: true,
                     pinned: false,
                     shell_icon: None,
+                    menu_actions: vec![
+                        RowAction::Open,
+                        RowAction::ToggleQuickPin,
+                        RowAction::Reveal,
+                        RowAction::Copy,
+                    ],
                 },
                 LauncherRow {
                     kind: RowKind::Note,
@@ -2176,11 +3047,88 @@ mod tests {
                     previewable: false,
                     pinned: false,
                     shell_icon: None,
+                    menu_actions: vec![
+                        RowAction::Open,
+                        RowAction::ToggleQuickPin,
+                        RowAction::Copy,
+                    ],
                 },
             ],
             selected: 0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn context_menu_layout_clamps_inside_window_and_separates_action_groups() {
+        let actions = vec![
+            RowAction::Open,
+            RowAction::ToggleQuickPin,
+            RowAction::Reveal,
+            RowAction::Copy,
+        ];
+        let widths = vec![40.0, 70.0, 70.0, 60.0];
+        let (rect, item_rects, seps) =
+            context_menu_layout(&actions, &widths, (100.0, 100.0), 860.0, 580.0);
+        assert_eq!(item_rects.len(), 4);
+        assert_eq!(seps.len(), 2, "打开 | 固定 | 定位/复制 三组之间两条分隔线");
+        assert!(rect.x >= 8.0 && rect.y >= 8.0);
+        assert!(rect.right() <= 852.0 && rect.bottom() <= 572.0);
+        for r in &item_rects {
+            assert!(rect.contains(r.x, r.y) && r.right() <= rect.right());
+        }
+        // 锚点在右下角时整体夹回窗口内。
+        let (rect2, _, _) =
+            context_menu_layout(&actions, &widths, (850.0, 570.0), 860.0, 580.0);
+        assert!(rect2.right() <= 852.0 && rect2.bottom() <= 572.0);
+    }
+
+    #[test]
+    fn context_menu_labels_and_groups_cover_terminal_admin_edit_and_uninstall() {
+        let file = LauncherRow {
+            kind: RowKind::File,
+            ..Default::default()
+        };
+        let note = LauncherRow {
+            kind: RowKind::Note,
+            ..Default::default()
+        };
+        assert_eq!(RowAction::Edit.menu_label(&file), "编辑");
+        assert_eq!(RowAction::Edit.menu_label(&note), "编辑笔记");
+        assert_eq!(RowAction::OpenTerminal.menu_label(&file), "在此位置打开终端");
+        assert_eq!(RowAction::RunAsAdmin.menu_label(&file), "以管理员身份运行");
+        assert_eq!(RowAction::Uninstall.menu_label(&file), "卸载");
+        assert_eq!(RowAction::OpenTerminal.menu_icon_slot(), IconSlot::RowActionTerminal);
+        assert_eq!(RowAction::RunAsAdmin.menu_icon_slot(), IconSlot::RowActionAdmin);
+        assert_eq!(RowAction::Uninstall.menu_icon_slot(), IconSlot::RowActionUninstall);
+        let actions = vec![
+            RowAction::Open,
+            RowAction::ToggleQuickPin,
+            RowAction::Reveal,
+            RowAction::Copy,
+            RowAction::OpenTerminal,
+            RowAction::Edit,
+            RowAction::RunAsAdmin,
+            RowAction::Uninstall,
+        ];
+        let widths = vec![80.0; actions.len()];
+        let (rect, items, seps) =
+            context_menu_layout(&actions, &widths, (100.0, 100.0), 860.0, 580.0);
+        assert_eq!(items.len(), 8);
+        assert_eq!(seps.len(), 3, "打开 | 固定 | 定位/复制/终端/编辑/管理员 | 卸载 四组三条分隔线");
+        assert!(rect.bottom() <= 572.0, "长菜单仍应夹在窗口内");
+    }
+
+    #[test]
+    fn result_name_column_ends_before_size_column_for_header_and_rows() {
+        let (time_right, size_right, name_max) = result_column_edges(832.0, 100.0);
+        // 大小列占 [size_right - 104, size_right]，时间列紧接其右侧 [size_right, time_right]。
+        assert_eq!(time_right - size_right, 104.0);
+        assert!(100.0 + name_max <= size_right - 104.0 - 8.0 + 0.01);
+        assert!(name_max > 300.0, "默认宽度下路径列仍应有足够宽度: {name_max}");
+        // 最小窗口宽度（640）下仍保留可读的名称/路径宽度。
+        let (_, _, narrow_max) = result_column_edges(612.0, 100.0);
+        assert!(narrow_max >= 120.0, "窄窗口名称列宽过小: {narrow_max}");
     }
 
     #[test]
@@ -2337,6 +3285,87 @@ mod tests {
         assert!(!bridge.visible_requested());
         bridge.shutdown();
         assert!(bridge.is_shutdown());
+    }
+
+    #[test]
+    fn row_type_badges_distinguish_every_result_category() {
+        let badge = |kind, glyph| {
+            row_type_badge(&LauncherRow {
+                kind,
+                glyph,
+                ..Default::default()
+            })
+        };
+        assert_eq!(badge(RowKind::File, LauncherGlyph::Folder), RowTypeBadge::Folder);
+        assert_eq!(badge(RowKind::File, LauncherGlyph::Doc), RowTypeBadge::File);
+        assert_eq!(badge(RowKind::File, LauncherGlyph::Image), RowTypeBadge::File);
+        assert_eq!(badge(RowKind::App, LauncherGlyph::App), RowTypeBadge::App);
+        assert_eq!(badge(RowKind::Other, LauncherGlyph::Command), RowTypeBadge::Command);
+        assert_eq!(badge(RowKind::Other, LauncherGlyph::Bookmark), RowTypeBadge::Bookmark);
+        assert_eq!(badge(RowKind::Note, LauncherGlyph::Note), RowTypeBadge::Note);
+        assert_eq!(badge(RowKind::Calculator, LauncherGlyph::Calculator), RowTypeBadge::Calculator);
+        // 每种类型都有非空文字标签且互不相同，不只靠颜色区分。
+        let labels: Vec<&str> = [
+            RowTypeBadge::File,
+            RowTypeBadge::Folder,
+            RowTypeBadge::App,
+            RowTypeBadge::Command,
+            RowTypeBadge::Bookmark,
+            RowTypeBadge::Note,
+            RowTypeBadge::Calculator,
+        ]
+        .iter()
+        .map(|b| b.label())
+        .collect();
+        for (i, a) in labels.iter().enumerate() {
+            assert!(!a.is_empty());
+            for b in &labels[i + 1..] {
+                assert_ne!(a, b, "类型徽章标签必须互不相同");
+            }
+        }
+    }
+
+    #[test]
+    fn quick_drag_target_index_maps_pointer_x_to_tile_slot_clamped() {
+        let rects = vec![
+            Rect::new(0.0, 0.0, 72.0, 66.0),
+            Rect::new(80.0, 0.0, 72.0, 66.0),
+            Rect::new(160.0, 0.0, 72.0, 66.0),
+        ];
+        assert_eq!(quick_drag_target_index(&[], 10.0), 0, "空列表返回 0 不 panic");
+        assert_eq!(quick_drag_target_index(&rects, 0.0), 0);
+        assert_eq!(quick_drag_target_index(&rects, 35.0), 0, "第一格左半区停在最前");
+        assert_eq!(quick_drag_target_index(&rects, 40.0), 1, "越过第一格中心即插到其后");
+        assert_eq!(quick_drag_target_index(&rects, 116.0), 1, "恰在第二格中心仍算在其前");
+        assert_eq!(quick_drag_target_index(&rects, 120.0), 2);
+        assert_eq!(quick_drag_target_index(&rects, 999.0), 2, "超出最右格夹到末位");
+    }
+
+    #[test]
+    fn empty_state_plan_switches_density_but_keeps_all_welcome_content_visible() {
+        let tall = empty_state_plan(360.0);
+        assert!(!tall.compact, "高窗口使用宽松档");
+        assert!(tall.logo_size >= 40.0);
+        let compact = empty_state_plan(120.0);
+        assert!(compact.compact, "矮窗口收紧为紧凑档");
+        assert!(compact.logo_size > 0.0, "紧凑档仍保留 Logo，不删减内容");
+        assert!(compact.pill_h > 0.0 && compact.action_h > 0.0);
+        assert!(compact.pill_h < tall.pill_h && compact.action_h < tall.action_h);
+        // 极矮可用高度同样走紧凑档而不是隐藏任何元素（首页不滚动、不裁掉提示）。
+        let tiny = empty_state_plan(0.0);
+        assert_eq!(tiny, compact);
+        // 最小窗口高度 560 下：两行快捷行（每行 16+62+4）+ 置顶笔记条（24+8）后剩余高度仍够紧凑档完整欢迎区。
+        let body_h = MIN_HEIGHT - 202.0;
+        let avail = body_h - 32.0 - 2.0 * (QUICK_HEADER_H + QUICK_TILE_H + QUICK_ROW_TAIL);
+        let plan = empty_state_plan(avail);
+        assert!(plan.compact);
+        let header_h = (plan.tagline_h + plan.subtitle_h).max(plan.logo_size);
+        // 最窄窗口（最小宽 640 → 内容宽 588）语法胶囊折两行、动作一行时的高度上限。
+        let min_total = 4.0 + header_h + 8.0 + (plan.pill_h * 2.0 + plan.pill_gap_y) + 8.0 + 1.0 + 6.0 + plan.action_h + 4.0;
+        assert!(
+            avail >= min_total,
+            "最小窗口高度下紧凑欢迎区仍完整可见: avail={avail}, need={min_total}"
+        );
     }
 
     #[test]

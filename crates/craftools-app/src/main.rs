@@ -13,6 +13,7 @@ mod ocr_result;
 mod preview;
 mod preview_heavy;
 mod preview_window;
+mod quick_pins;
 mod record_manager;
 mod record_ui;
 #[cfg(any(test, feature = "render"))]
@@ -20,6 +21,7 @@ mod render;
 mod settings;
 mod settings_window;
 mod theme;
+mod uninstall;
 mod usage;
 mod util;
 mod winutil;

@@ -73,6 +73,7 @@ fn mock_row(
         previewable: true,
         pinned: false,
         shell_icon: None,
+        ..Default::default()
     }
 }
 
@@ -318,15 +319,6 @@ fn mock_packs_view() -> Vec<PackView> {
             size_label: "25.3 MB".to_string(),
             description: "PP-OCRv6 Mobile 离线文字识别模型（small 检测 + 识别，字符字典内嵌），支持中英/多语种识别，用于截图取字等 OCR 功能；安装时自动安装 onnxruntime-cpu。".to_string(),
             status: bundled("6.0.0", "25.3 MB"),
-        },
-        PackView {
-            id: "mi-gan-inpaint".to_string(),
-            name: "MI-GAN 图像修补模型".to_string(),
-            version: "1.0.0".to_string(),
-            kind: "model".to_string(),
-            size_label: "23.4 MB".to_string(),
-            description: "MI-GAN 图像修补（inpainting）ONNX 模型（流水线 v2），可选组件，用于擦除截图/贴图中的多余内容。".to_string(),
-            status: bundled("1.0.0", "23.4 MB"),
         },
     ]
 }

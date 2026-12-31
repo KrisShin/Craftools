@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_GETDLGCODE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUIT,
-    WM_MOUSEACTIVATE, WM_SETFOCUS, WM_SYSKEYDOWN,
+    WM_MOUSEACTIVATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SYSKEYDOWN,
     WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
@@ -933,6 +933,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let (x, y) = client_dip(lp, inner.scale);
                 inner.input.push(InputEvent::PointerUp {
                     button: PointerButton::Left,
+                    x,
+                    y,
+                    modifiers: current_modifiers(),
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            // 右键按下/抬起只作为输入事件转发，不弹系统窗口菜单（由界面按条目自行弹出）。
+            WM_RBUTTONDOWN => {
+                if !inner.no_activate {
+                    let _ = SetFocus(hwnd);
+                }
+                let (x, y) = client_dip(lp, inner.scale);
+                inner.input.push(InputEvent::PointerDown {
+                    button: PointerButton::Right,
+                    x,
+                    y,
+                    modifiers: current_modifiers(),
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = client_dip(lp, inner.scale);
+                inner.input.push(InputEvent::PointerUp {
+                    button: PointerButton::Right,
                     x,
                     y,
                     modifiers: current_modifiers(),

@@ -66,6 +66,8 @@ pub struct CraftoolsApp {
     pub(crate) notes: Vec<Note>,
     /// 常用命中统计（`usage.json` 的内存副本），用于搜索结果排序加权。
     pub(crate) usage: UsageStats,
+    /// 首页「常用」固定项（`quick_pins.json` 的内存副本），顺序即用户拖拽后的顺序。
+    pub(crate) quick_pins: crate::quick_pins::QuickPins,
     pub(crate) selected: usize,
     pub(crate) scroll_to_selected: bool,
     pub(crate) last_search_us: u64,
@@ -207,6 +209,7 @@ impl CraftoolsApp {
         let apps = Vec::new();
         let notes = notes::load_notes();
         let usage = usage::load_usage();
+        let quick_pins = crate::quick_pins::load_quick_pins();
         let mut app = Self {
             config,
             engine,
@@ -226,6 +229,7 @@ impl CraftoolsApp {
             apps,
             notes,
             usage,
+            quick_pins,
             selected: 0,
             scroll_to_selected: false,
             last_search_us: 0,
@@ -302,52 +306,56 @@ impl CraftoolsApp {
             Category::Bookmarks => craftools_ui::LauncherCategory::Bookmarks,
             Category::Notes => craftools_ui::LauncherCategory::Notes,
         };
+        let apps = &self.apps;
         let items: Vec<craftools_ui::LauncherRow> = self
             .items
             .iter()
-            .map(launcher_row_from_item)
+            .map(|item| launcher_row_from_item(item, apps))
             .collect();
         // 空查询主界面顶部「常用 / 最近」两行：按设置开关独立下发，关闭时不下发（行隐藏）。
+        // 「常用」行 = 固定项（按用户排序排最前）+ 未固定命中项补齐；「最近」行按最近使用独立展示，不因固定而隐藏。
         let show_quick = self.query.trim().is_empty() && self.category != Category::Notes;
-        let to_quick_tile = |item: LauncherItem| -> Option<craftools_ui::launcher::LauncherQuickTile> {
-            let key = item.usage_key()?;
-            Some(craftools_ui::launcher::LauncherQuickTile {
-                key,
-                row: launcher_row_from_item(&item),
-            })
+        let show_frequent = show_quick && self.config.launcher_show_frequent;
+        let show_recent = show_quick && self.config.launcher_show_recent;
+        let to_quick_tile = |entry: launcher::QuickRowEntry| -> craftools_ui::launcher::LauncherQuickTile {
+            craftools_ui::launcher::LauncherQuickTile {
+                key: entry.key,
+                row: launcher_row_from_item(&entry.item, apps),
+                pinned: entry.pinned,
+            }
         };
-        let frequent_items: Vec<craftools_ui::launcher::LauncherQuickTile> =
-            if show_quick && self.config.launcher_show_frequent {
-                launcher::quick_items(
-                    &self.usage,
-                    launcher::QuickRowOrder::Frequent,
-                    &self.apps,
-                    &self.config.bookmarks,
-                    &self.notes,
-                    QUICK_ROW_LIMIT,
-                )
-                .into_iter()
-                .filter_map(to_quick_tile)
-                .collect()
-            } else {
-                Vec::new()
-            };
-        let recent_items: Vec<craftools_ui::launcher::LauncherQuickTile> =
-            if show_quick && self.config.launcher_show_recent {
-                launcher::quick_items(
-                    &self.usage,
-                    launcher::QuickRowOrder::Recent,
-                    &self.apps,
-                    &self.config.bookmarks,
-                    &self.notes,
-                    QUICK_ROW_LIMIT,
-                )
-                .into_iter()
-                .filter_map(to_quick_tile)
-                .collect()
-            } else {
-                Vec::new()
-            };
+        let frequent_items: Vec<craftools_ui::launcher::LauncherQuickTile> = if show_frequent {
+            launcher::quick_row_entries(
+                &self.quick_pins,
+                &self.usage,
+                launcher::QuickRowOrder::Frequent,
+                &self.apps,
+                &self.config.bookmarks,
+                &self.notes,
+                QUICK_ROW_LIMIT,
+            )
+            .into_iter()
+            .map(to_quick_tile)
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let recent_items: Vec<craftools_ui::launcher::LauncherQuickTile> = if show_recent {
+            launcher::quick_row_entries(
+                &self.quick_pins,
+                &self.usage,
+                launcher::QuickRowOrder::Recent,
+                &self.apps,
+                &self.config.bookmarks,
+                &self.notes,
+                QUICK_ROW_LIMIT,
+            )
+            .into_iter()
+            .map(to_quick_tile)
+            .collect()
+        } else {
+            Vec::new()
+        };
         let pinned_notes = self
             .notes
             .iter()
@@ -548,6 +556,8 @@ impl CraftoolsApp {
                     Act::Edit => {
                         if let Some(NoteAction::Copy(id)) = item.note_action {
                             self.open_note_editor(id);
+                        } else {
+                            self.edit_script_item(&item);
                         }
                     }
                     Act::Delete => {
@@ -555,8 +565,18 @@ impl CraftoolsApp {
                             self.delete_quick_note(id);
                         }
                     }
+                    Act::ToggleQuickPin => {
+                        let is_pinned = launcher::pinned_snapshot(&item)
+                            .is_some_and(|p| self.quick_pins.is_pinned(&p.key));
+                        self.set_item_pinned(&item, !is_pinned);
+                    }
+                    Act::RunAsAdmin => self.run_as_admin_item(&item),
+                    Act::OpenTerminal => self.open_terminal_for_item(&item),
+                    Act::Uninstall => self.uninstall_app_item(&item),
                 }
             }
+            Cmd::ToggleQuickPin { key } => self.toggle_quick_pin_by_key(&key),
+            Cmd::ReorderQuick { key, to } => self.reorder_quick_pin(&key, to),
             Cmd::CopySelectedPath => {
                 if let Some(item) = self.items.get(self.selected).cloned() {
                     if item.kind == launcher::ItemKind::File {
@@ -1247,14 +1267,12 @@ impl CraftoolsApp {
         self.open_path(&item.path);
     }
 
-    /// 点击主界面「常用 / 最近」快捷格子：按 stats key 解析回当前条目并执行。
+    /// 点击主界面「常用 / 最近」快捷格子：按 key 解析回当前条目（固定项优先走固定快照）并执行。
     fn activate_quick(&mut self, key: &str) {
-        let Some(entry) = self.usage.entries.get(key).cloned() else {
-            return;
-        };
-        let Some(item) = launcher::usage_entry_item(
+        let Some(item) = launcher::resolve_quick_key(
             key,
-            &entry,
+            &self.quick_pins,
+            &self.usage,
             &self.apps,
             &self.config.bookmarks,
             &self.notes,
@@ -1262,6 +1280,80 @@ impl CraftoolsApp {
             return;
         };
         self.execute_launcher_item(item);
+    }
+
+    /// 写盘 `quick_pins.json`；失败只记 WARN 并返回 false，由调用方决定是否保留内存状态。
+    fn persist_quick_pins(&mut self) -> bool {
+        match crate::quick_pins::save_quick_pins(&self.quick_pins) {
+            Ok(()) => true,
+            Err(e) => {
+                craftools_core::logging::write("WARN", &format!("quick pins save failed: {e:#}"));
+                self.set_status(format!("保存常用固定项失败: {e:#}"), false);
+                false
+            }
+        }
+    }
+
+    /// 固定 / 取消固定一个条目到首页「常用」行。固定项已经存在或达到上限时给出提示。
+    fn set_item_pinned(&mut self, item: &LauncherItem, pin: bool) {
+        let Some(snapshot) = launcher::pinned_snapshot(item) else {
+            return;
+        };
+        let name = if snapshot.name.is_empty() {
+            snapshot.key.clone()
+        } else {
+            snapshot.name.clone()
+        };
+        let key = snapshot.key.clone();
+        if pin {
+            if self.quick_pins.is_pinned(&key) {
+                return;
+            }
+            if self.quick_pins.pin(snapshot) {
+                self.persist_quick_pins();
+                self.set_status(format!("已固定到常用: {name}"), true);
+            } else {
+                self.set_status("常用固定项已达上限", false);
+            }
+        } else if self.quick_pins.unpin(&key) {
+            self.persist_quick_pins();
+            self.set_status(format!("已取消固定: {name}"), true);
+        }
+    }
+
+    /// 右键快捷格子切换固定状态：已固定则取消，未固定则从当前条目快照固定。
+    fn toggle_quick_pin_by_key(&mut self, key: &str) {
+        if self.quick_pins.is_pinned(key) {
+            let name = self
+                .quick_pins
+                .get(key)
+                .map(|p| p.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| key.to_string());
+            if self.quick_pins.unpin(key) {
+                self.persist_quick_pins();
+                self.set_status(format!("已取消固定: {name}"), true);
+            }
+            return;
+        }
+        let item = launcher::resolve_quick_key(
+            key,
+            &self.quick_pins,
+            &self.usage,
+            &self.apps,
+            &self.config.bookmarks,
+            &self.notes,
+        );
+        if let Some(item) = item {
+            self.set_item_pinned(&item, true);
+        }
+    }
+
+    /// 常用行拖拽重排：把固定项 `key` 移动到固定顺序第 `to` 位并写盘。
+    fn reorder_quick_pin(&mut self, key: &str, to: usize) {
+        if self.quick_pins.move_key_to_index(key, to) {
+            self.persist_quick_pins();
+        }
     }
 
     /// 记录一次常用命中并写盘；写盘失败只记 WARN，不打断打开动作。
@@ -1492,6 +1584,109 @@ impl CraftoolsApp {
         }
     }
 
+    /// 以管理员身份运行 Win32 应用或脚本文件（系统 UAC 提权，经短命代理启动）。
+    fn run_as_admin_item(&mut self, item: &LauncherItem) {
+        let result = if item.kind == launcher::ItemKind::File
+            && launcher::is_script_file(&item.path, item.is_dir)
+        {
+            if launcher::is_powershell_script(&item.path) {
+                winutil::runas_powershell(&item.path)
+            } else {
+                winutil::shell_run_as_admin(&item.path)
+            }
+        } else if item.kind == launcher::ItemKind::App
+            && launcher::app_can_run_as_admin(&item.path)
+        {
+            winutil::shell_run_as_admin(&item.path)
+        } else {
+            self.set_status("该条目无法以管理员身份运行", false);
+            return;
+        };
+        match result {
+            Ok(()) => {
+                self.set_status(format!("已请求以管理员身份运行: {}", item.name), true);
+                self.hide_window();
+            }
+            Err(e) => self.set_status(format!("以管理员身份运行失败: {e:#}"), false),
+        }
+    }
+
+    /// 用系统关联编辑器打开脚本文件；编辑动作不会执行脚本。
+    fn edit_script_item(&mut self, item: &LauncherItem) {
+        if item.kind != launcher::ItemKind::File
+            || !launcher::is_script_file(&item.path, item.is_dir)
+        {
+            return;
+        }
+        match winutil::shell_edit_file(&item.path) {
+            Ok(()) => {
+                self.set_status(format!("正在编辑: {}", item.name), true);
+                self.hide_window();
+            }
+            Err(e) => self.set_status(format!("打开编辑器失败: {e:#}"), false),
+        }
+    }
+
+    /// 在文件所在目录（文件夹自身）打开终端。
+    fn open_terminal_for_item(&mut self, item: &LauncherItem) {
+        if item.kind != launcher::ItemKind::File {
+            return;
+        }
+        let dir = if item.is_dir {
+            Some(item.path.clone())
+        } else {
+            item.path.parent().map(std::path::Path::to_path_buf)
+        };
+        let Some(dir) = dir.filter(|dir| !dir.as_os_str().is_empty()) else {
+            self.set_status("无法确定终端目录", false);
+            return;
+        };
+        if !dir.is_dir() {
+            self.set_status(format!("目录不存在: {}", dir.display()), false);
+            return;
+        }
+        match winutil::open_terminal_at(&dir) {
+            Ok(()) => {
+                self.set_status(format!("已在此位置打开终端: {}", dir.display()), true);
+                self.hide_window();
+            }
+            Err(e) => self.set_status(format!("打开终端失败: {e:#}"), false),
+        }
+    }
+
+    /// 走应用解析到的官方卸载通道：Win32 启动官方卸载程序，打包应用走 PackageManager。
+    fn uninstall_app_item(&mut self, item: &LauncherItem) {
+        match launcher::app_uninstall_target(item, &self.apps) {
+            Some(launcher::UninstallTarget::Shell(command)) => {
+                match winutil::uninstall_via_command(&command) {
+                    Ok(()) => {
+                        self.set_status(format!("已启动卸载程序: {}", item.name), true);
+                        self.hide_window();
+                    }
+                    Err(e) => self.set_status(format!("卸载失败: {e:#}"), false),
+                }
+            }
+            Some(launcher::UninstallTarget::PackageFamily(family)) => {
+                self.set_status(format!("正在卸载: {}", item.name), true);
+                self.hide_window();
+                let emitter = self.emitter.clone();
+                let name = item.name.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("craftools-app-uninstall".to_string())
+                    .spawn(move || {
+                        let result = crate::uninstall::remove_packaged_app(&family)
+                            .map_err(|e| format!("{e:#}"));
+                        emitter.send(AppEvent::PackagedUninstalled { name, result });
+                    });
+                if let Err(e) = spawned {
+                    craftools_core::log_warn!("打包应用卸载线程启动失败: {e}");
+                    self.set_status(format!("卸载失败: {e}"), false);
+                }
+            }
+            None => self.set_status("未找到官方卸载程序", false),
+        }
+    }
+
     fn execute_command(&mut self, cmd: CommandId) {
         match cmd {
             CommandId::Screenshot => self.handle_event(AppEvent::Screenshot),
@@ -1534,6 +1729,20 @@ impl CraftoolsApp {
                 if !self.query.trim().is_empty() || self.category == Category::Apps {
                     self.run_search();
                 }
+                self.launcher_dirty = true;
+            }
+            AppEvent::PackagedUninstalled { name, result } => {
+                let (ok, text) = match result {
+                    Ok(()) => {
+                        spawn_load_apps(self.emitter.clone());
+                        (true, format!("已卸载: {name}"))
+                    }
+                    Err(e) => (false, format!("卸载失败: {e}")),
+                };
+                if !self.window_visible {
+                    self.notify_tray("Craftools · 应用卸载", &text);
+                }
+                self.set_status(text, ok);
                 self.launcher_dirty = true;
             }
             AppEvent::ToggleSearch => {
@@ -2286,8 +2495,51 @@ impl CraftoolsApp {
 /// 窗口拉宽时需要更多条目补位，这里放宽到覆盖 2560 宽窗口并留余量，实际显示数仍由列数截断。
 const QUICK_ROW_LIMIT: usize = 32;
 
+/// 搜索结果右键菜单项（启动器窗口内自绘菜单按此顺序绘制）：打开、固定/取消固定、
+/// 定位/复制、终端/编辑/管理员运行、卸载（仅解析到官方卸载通道的应用）。
+fn launcher_menu_actions(
+    item: &LauncherItem,
+    apps: &[AppEntry],
+) -> Vec<craftools_ui::RowAction> {
+    use craftools_ui::RowAction as Act;
+    let is_aumid_app = item.kind == launcher::ItemKind::App
+        && launcher::aumid_from_path(&item.path).is_some();
+    let has_shell_path = matches!(item.kind, launcher::ItemKind::File | launcher::ItemKind::App)
+        && !is_aumid_app
+        && !item.path.as_os_str().is_empty();
+    let is_script = item.kind == launcher::ItemKind::File
+        && launcher::is_script_file(&item.path, item.is_dir);
+    let mut actions = vec![Act::Open];
+    if launcher::pinned_snapshot(item).is_some() {
+        actions.push(Act::ToggleQuickPin);
+    }
+    if has_shell_path {
+        actions.push(Act::Reveal);
+    }
+    let copyable = item.clipboard_text.is_some()
+        || matches!(item.note_action, Some(NoteAction::Copy(_)))
+        || item.kind == launcher::ItemKind::File;
+    if copyable {
+        actions.push(Act::Copy);
+    }
+    if item.kind == launcher::ItemKind::File && !item.path.as_os_str().is_empty() {
+        actions.push(Act::OpenTerminal);
+    }
+    if is_script {
+        actions.push(Act::Edit);
+        actions.push(Act::RunAsAdmin);
+    }
+    if item.kind == launcher::ItemKind::App && launcher::app_can_run_as_admin(&item.path) {
+        actions.push(Act::RunAsAdmin);
+    }
+    if item.kind == launcher::ItemKind::App && launcher::app_uninstall_target(item, apps).is_some() {
+        actions.push(Act::Uninstall);
+    }
+    actions
+}
+
 /// 把启动器条目映射为原生窗口使用的行快照（列表行与快捷格子共用图标/类型映射）。
-fn launcher_row_from_item(item: &LauncherItem) -> craftools_ui::LauncherRow {
+fn launcher_row_from_item(item: &LauncherItem, apps: &[AppEntry]) -> craftools_ui::LauncherRow {
     let (kind, glyph) = launcher_row_kind_glyph(item);
     let shell_icon = match item.kind {
         launcher::ItemKind::File => Some(craftools_ui::ShellIconRef {
@@ -2312,6 +2564,7 @@ fn launcher_row_from_item(item: &LauncherItem) -> craftools_ui::LauncherRow {
         previewable: item.previewable,
         pinned: item.pinned,
         shell_icon,
+        menu_actions: launcher_menu_actions(item, apps),
     }
 }
 
@@ -2458,12 +2711,67 @@ pub fn build_engine(config: &AppConfig) -> anyhow::Result<Arc<SearchEngine>> {
     Ok(engine)
 }
 
-/// 状态栏条目数缩写：千级以上取整为 `k`（如 774646 → `774k条目`），以下显示原数。
+/// 状态栏条目数缩写：最多四位数字或三位有效数字加一个小数点。
+/// 不足五位直接显示原数（如 9999 → `9999条目`）；万级以上按 k/M/B/T 取三位有效数字，
+/// 去掉多余的尾随 0 与小数点（774646 → `775k条目`、1145000 → `1.15M条目`）。
 fn compact_entries_label(entries: u64) -> String {
-    if entries >= 1000 {
-        format!("{}k条目", entries / 1000)
-    } else {
-        format!("{}条目", entries)
+    if entries < 10_000 {
+        return format!("{entries}条目");
+    }
+    const UNITS: [(&str, u64); 4] = [
+        ("k", 1_000),
+        ("M", 1_000_000),
+        ("B", 1_000_000_000),
+        ("T", 1_000_000_000_000),
+    ];
+    let mut idx = UNITS
+        .iter()
+        .position(|(_, d)| entries < d.saturating_mul(1000))
+        .unwrap_or(UNITS.len() - 1);
+    loop {
+        let (unit, divisor) = UNITS[idx];
+        let whole = entries / divisor;
+        // scale 为 10 的幂：1 → 取整，10 → 一位小数，100 → 两位小数，使结果最多三位有效数字。
+        let scale: u128 = if whole >= 100 {
+            1
+        } else if whole >= 10 {
+            10
+        } else {
+            100
+        };
+        let rounded =
+            (entries as u128 * scale + (divisor as u128) / 2) / divisor as u128;
+        // 四舍五入进位到四位数（如 999999 → 1000k）时升到下一个单位。
+        if rounded >= 1000 * scale && idx + 1 < UNITS.len() {
+            idx += 1;
+            continue;
+        }
+        return format!("{}条目", format_scaled_count(rounded, scale, unit));
+    }
+}
+
+/// 把按 `scale` 放大后的三位有效数字还原成文本并拼接单位，尾随 0 与小数点省略。
+fn format_scaled_count(rounded: u128, scale: u128, unit: &str) -> String {
+    match scale {
+        1 => format!("{rounded}{unit}"),
+        10 => {
+            let (whole, frac) = (rounded / 10, rounded % 10);
+            if frac == 0 {
+                format!("{whole}{unit}")
+            } else {
+                format!("{whole}.{frac}{unit}")
+            }
+        }
+        _ => {
+            let (whole, frac) = (rounded / 100, rounded % 100);
+            if frac == 0 {
+                format!("{whole}{unit}")
+            } else if frac % 10 == 0 {
+                format!("{whole}.{}{unit}", frac / 10)
+            } else {
+                format!("{whole}.{frac:02}{unit}")
+            }
+        }
     }
 }
 
@@ -2481,13 +2789,143 @@ fn awake_badge_text_for(lang: craftools_core::i18n::Language, minutes: Option<u3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craftools_ui::RowAction;
+
+    fn menu_test_item(kind: launcher::ItemKind, path: &str, is_dir: bool) -> LauncherItem {
+        LauncherItem {
+            kind,
+            name: "测试条目".to_string(),
+            detail: String::new(),
+            path: PathBuf::from(path),
+            is_dir,
+            size: 0,
+            modified: 0,
+            icon: craftools_icons::Icon::File,
+            command: None,
+            previewable: false,
+            note_action: None,
+            pinned: false,
+            clipboard_text: None,
+        }
+    }
+
+    fn app_entry(path: &str, uninstall: Option<launcher::UninstallTarget>) -> AppEntry {
+        AppEntry {
+            name: "测试应用".to_string(),
+            path: PathBuf::from(path),
+            group: "测试".to_string(),
+            keywords: String::new(),
+            uninstall,
+        }
+    }
 
     #[test]
-    fn entries_label_abbreviates_thousands_and_keeps_small_counts() {
-        assert_eq!(compact_entries_label(774_646), "774k条目");
-        assert_eq!(compact_entries_label(1000), "1k条目");
-        assert_eq!(compact_entries_label(999), "999条目");
+    fn script_files_expose_edit_and_run_as_admin_while_plain_files_only_get_terminal() {
+        let script = menu_test_item(launcher::ItemKind::File, r"C:\Tools\deploy.bat", false);
+        assert_eq!(
+            launcher_menu_actions(&script, &[]),
+            vec![
+                RowAction::Open,
+                RowAction::ToggleQuickPin,
+                RowAction::Reveal,
+                RowAction::Copy,
+                RowAction::OpenTerminal,
+                RowAction::Edit,
+                RowAction::RunAsAdmin,
+            ]
+        );
+        let plain = menu_test_item(launcher::ItemKind::File, r"C:\Docs\report.pdf", false);
+        assert_eq!(
+            launcher_menu_actions(&plain, &[]),
+            vec![
+                RowAction::Open,
+                RowAction::ToggleQuickPin,
+                RowAction::Reveal,
+                RowAction::Copy,
+                RowAction::OpenTerminal,
+            ],
+            "普通文件不应出现脚本专属的编辑/管理员运行项"
+        );
+        let folder = menu_test_item(launcher::ItemKind::File, r"C:\Tools\scripts", true);
+        assert_eq!(
+            launcher_menu_actions(&folder, &[]),
+            vec![
+                RowAction::Open,
+                RowAction::ToggleQuickPin,
+                RowAction::Reveal,
+                RowAction::Copy,
+                RowAction::OpenTerminal,
+            ],
+            "文件夹即使名字像脚本也不应出现编辑/管理员运行项"
+        );
+    }
+
+    #[test]
+    fn win32_apps_get_admin_run_and_uninstall_while_packaged_apps_cannot_run_as_admin() {
+        let app_path = r"C:\Program Files\Demo\demo.exe";
+        let win32 = menu_test_item(launcher::ItemKind::App, app_path, false);
+        let with_uninstall = vec![app_entry(
+            app_path,
+            Some(launcher::UninstallTarget::Shell(
+                r#""C:\Program Files\Demo\uninstall.exe""#.to_string(),
+            )),
+        )];
+        assert_eq!(
+            launcher_menu_actions(&win32, &with_uninstall),
+            vec![
+                RowAction::Open,
+                RowAction::ToggleQuickPin,
+                RowAction::Reveal,
+                RowAction::RunAsAdmin,
+                RowAction::Uninstall,
+            ]
+        );
+        let without_uninstall = vec![app_entry(app_path, None)];
+        assert!(
+            !launcher_menu_actions(&win32, &without_uninstall).contains(&RowAction::Uninstall),
+            "未解析到官方卸载通道的应用不展示卸载"
+        );
+
+        let aumid_path = "aumid:Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+        let packaged = menu_test_item(launcher::ItemKind::App, aumid_path, false);
+        let packaged_apps = vec![app_entry(
+            aumid_path,
+            Some(launcher::UninstallTarget::PackageFamily(
+                "Microsoft.WindowsTerminal_8wekyb3d8bbwe".to_string(),
+            )),
+        )];
+        assert_eq!(
+            launcher_menu_actions(&packaged, &packaged_apps),
+            vec![RowAction::Open, RowAction::ToggleQuickPin, RowAction::Uninstall],
+            "打包应用无法提权，只保留打开、固定与官方卸载"
+        );
+
+        let alias_path = r"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\claude.exe";
+        let alias = menu_test_item(launcher::ItemKind::App, alias_path, false);
+        let alias_apps = vec![app_entry(alias_path, None)];
+        assert!(
+            !launcher_menu_actions(&alias, &alias_apps).contains(&RowAction::RunAsAdmin),
+            "WindowsApps 执行别名是打包应用，不应展示管理员运行"
+        );
+    }
+
+    #[test]
+    fn entries_label_keeps_four_digits_and_rounds_large_counts_to_three_significant_digits() {
         assert_eq!(compact_entries_label(0), "0条目");
+        assert_eq!(compact_entries_label(999), "999条目");
+        assert_eq!(compact_entries_label(1000), "1000条目");
+        assert_eq!(compact_entries_label(9999), "9999条目");
+        assert_eq!(compact_entries_label(10_000), "10k条目");
+        assert_eq!(compact_entries_label(10_500), "10.5k条目");
+        assert_eq!(compact_entries_label(12_345), "12.3k条目");
+        assert_eq!(compact_entries_label(123_456), "123k条目");
+        assert_eq!(compact_entries_label(774_646), "775k条目");
+        assert_eq!(compact_entries_label(999_999), "1M条目");
+        assert_eq!(compact_entries_label(1_000_000), "1M条目");
+        assert_eq!(compact_entries_label(1_145_000), "1.15M条目");
+        assert_eq!(compact_entries_label(12_340_000), "12.3M条目");
+        assert_eq!(compact_entries_label(123_400_000), "123M条目");
+        assert_eq!(compact_entries_label(2_500_000_000), "2.5B条目");
     }
 
     #[test]
